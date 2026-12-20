@@ -1,0 +1,2098 @@
+//! The event loop. One thread owns all state: it applies input, engine
+//! events and timers, sends commands to mpv and redraws.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+
+use crate::actions::ActionId;
+use crate::command::{self, ChapterPick, Command, Editor, Panel, SeekTarget, TrackPick};
+use crate::config::{self, Controls, Settings};
+use crate::engine::{Chapter, Engine, EngineEvent, Prop, Track, TrackKind};
+use crate::kitty::{self, Frame, FramePixels, Transport};
+use crate::mpv::EndReason;
+use crate::render::{self, Renderer, Target};
+use crate::session::{EndKind, Events, Manifest, Outcome, Skip};
+use crate::term::{self, Out, TextSink};
+use crate::thumbs::{Thumb, Thumbnailer};
+use crate::ui::{self, Hit, Layout};
+
+pub enum AppEvent {
+    Input(TermEvent),
+    InputClosed,
+    Engine(EngineEvent),
+    Thumb(Thumb),
+}
+
+impl From<EngineEvent> for AppEvent {
+    fn from(e: EngineEvent) -> Self {
+        AppEvent::Engine(e)
+    }
+}
+
+impl From<Thumb> for AppEvent {
+    fn from(t: Thumb) -> Self {
+        AppEvent::Thumb(t)
+    }
+}
+
+/// The last values mpv reported.
+#[derive(Clone, Debug, Default)]
+pub struct Media {
+    pub loaded: bool,
+    pub paused: bool,
+    pub time: Option<f64>,
+    pub duration: Option<f64>,
+    pub seeking: bool,
+    pub buffering: bool,
+    pub seekable: bool,
+    pub volume: f64,
+    pub mute: bool,
+    pub speed: f64,
+    pub sub_delay: f64,
+    pub chapter: Option<usize>,
+    pub chapters: Vec<Chapter>,
+    pub tracks: Vec<Track>,
+    pub title: String,
+    pub cached: Vec<(f64, f64)>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub fps: Option<f64>,
+    pub hwdec: String,
+    pub cache_speed: f64,
+    pub idle: bool,
+    pub playlist_pos: Option<usize>,
+    pub playlist_count: usize,
+    pub path: String,
+}
+
+impl Media {
+    pub fn aspect(&self) -> Option<f64> {
+        match (self.width, self.height) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+            _ => None,
+        }
+    }
+
+    pub fn track(&self, kind: TrackKind) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.kind == kind && t.selected)
+    }
+
+    /// Seeking makes sense: a known duration and a seekable stream.
+    pub fn can_seek(&self) -> bool {
+        self.seekable && self.duration.is_some()
+    }
+}
+
+/// What the caller handed over, or the standalone defaults.
+pub struct Context {
+    pub sources: Vec<String>,
+    pub title: Option<String>,
+    pub headers: Vec<String>,
+    pub skips: Vec<Skip>,
+    pub auto_skip: Vec<String>,
+    pub qualities: Vec<(String, bool)>,
+    pub has_previous: bool,
+    pub has_next: bool,
+    pub start: Option<f64>,
+    pub sub_delay: Option<f64>,
+    pub audio_files: Vec<String>,
+    pub sub_files: Vec<crate::session::SubFile>,
+    pub chapter_marks: Vec<Chapter>,
+    pub result: Option<PathBuf>,
+    pub options: Vec<(String, String)>,
+    pub sharpen: Option<f64>,
+    pub events: Events,
+}
+
+impl Context {
+    pub fn standalone(sources: Vec<String>) -> Self {
+        Context {
+            sources,
+            title: None,
+            headers: Vec::new(),
+            skips: Vec::new(),
+            auto_skip: Vec::new(),
+            qualities: Vec::new(),
+            has_previous: false,
+            has_next: false,
+            start: None,
+            sub_delay: None,
+            audio_files: Vec::new(),
+            sub_files: Vec::new(),
+            chapter_marks: Vec::new(),
+            result: None,
+            options: Vec::new(),
+            sharpen: None,
+            events: Events::connect(None).expect("no socket means no failure"),
+        }
+    }
+
+    pub fn from_manifest(m: Manifest) -> Result<Self, String> {
+        let events = Events::connect(m.events.as_deref())?;
+        Ok(Context {
+            sources: vec![m.source],
+            title: (!m.title.is_empty()).then(|| crate::text::clean(&m.title)),
+            headers: m.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect(),
+            skips: m.skips,
+            auto_skip: m.auto_skip,
+            qualities: m
+                .qualities
+                .into_iter()
+                .map(|q| (crate::text::clean(&q.label), q.current))
+                .collect(),
+            has_previous: m.previous,
+            has_next: m.next,
+            start: m.start,
+            sub_delay: m.sub_delay,
+            audio_files: m.audio_files,
+            sub_files: m.sub_files,
+            chapter_marks: m
+                .chapters
+                .into_iter()
+                .map(|c| Chapter {
+                    title: c.title,
+                    time: c.time,
+                })
+                .collect(),
+            result: Some(m.result),
+            options: m.options.into_iter().collect(),
+            sharpen: m.sharpen,
+            events,
+        })
+    }
+
+    fn is_session(&self) -> bool {
+        self.result.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuKind {
+    Tracks,
+    Settings,
+    Quality,
+    Help,
+    Stats,
+}
+
+#[derive(Clone, Debug)]
+pub struct Menu {
+    pub kind: MenuKind,
+    pub cursor: usize,
+    pub scroll: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Info,
+    Error,
+}
+
+pub struct Message {
+    pub text: String,
+    pub tone: Tone,
+    pub until: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scrub {
+    pub target: f64,
+    pub last_sent: Option<Instant>,
+}
+
+/// A skip range currently under the play head.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveSkip {
+    pub index: usize,
+    pub label: String,
+    pub end: f64,
+}
+
+pub struct Ui {
+    pub size: term::Size,
+    pub prompt: Option<Editor>,
+    /// Text and target the prompt's preview showed at the last draw.
+    pub prompt_target: Option<(String, f64)>,
+    pub menus: Vec<Menu>,
+    pub reveal_until: Option<Instant>,
+    pub hover: Option<(u16, u16)>,
+    pub scrub: Option<Scrub>,
+    pub pending_seek: Option<f64>,
+    pub message: Option<Message>,
+    pub full_terminal: bool,
+    pub layout: Layout,
+    pub thumb_shown: Option<f64>,
+    pub thumb_asked: Option<(f64, Instant)>,
+    pub no_color: bool,
+    pub transport: Transport,
+    pub themes: Vec<String>,
+    pub last_click: Option<(Instant, u16, u16)>,
+}
+
+pub struct App {
+    pub settings: Settings,
+    pub config_file: Option<PathBuf>,
+    pub profile_arg: Option<String>,
+    pub overrides: Vec<String>,
+    pub media: Media,
+    pub ui: Ui,
+    pub ctx: Context,
+    pub skipped: Vec<bool>,
+    /// The automatic skip waiting for mpv's answer: request id and label.
+    auto_skip_seek: Option<(u64, String)>,
+    pub renderer_stats: Arc<render::Stats>,
+    pub started: Instant,
+    end: Option<(EndKind, Option<String>)>,
+    last_progress: Option<Instant>,
+    last_error: Option<String>,
+    engine: Arc<crate::mpv::Mpv>,
+    next_request: u64,
+    quality_pick: Option<String>,
+    previews: Previews,
+    reported_failure: Option<String>,
+}
+
+/// The preview decoder, started on the first hover over the timeline and
+/// replaced when the playing item changes.
+struct Previews {
+    worker: Option<Thumbnailer>,
+    source: String,
+    options: Vec<(String, String)>,
+    tx: Sender<AppEvent>,
+}
+
+/// Run a full playback session. Returns the outcome after the terminal is
+/// restored.
+pub fn run(
+    settings: Settings,
+    mut ctx: Context,
+    config_file: Option<PathBuf>,
+    profile_arg: Option<String>,
+    overrides: Vec<String>,
+) -> anyhow::Result<Outcome> {
+    use anyhow::Context as _;
+    let tty = term::open_tty().context("this player needs a terminal (/dev/tty)")?;
+    let mut session = term::Session::enter(&tty).context("cannot set up the terminal")?;
+    let mut probe_tty = tty.try_clone()?;
+    let allow_shm = std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("KINETTY_NO_SHM").is_none();
+    let transport = match kitty::probe(&mut probe_tty, allow_shm) {
+        Ok(t) => t,
+        Err(e) => {
+            drop(session);
+            anyhow::bail!(
+                "{e}.\nThis player draws video with the Kitty graphics protocol (kitty, Ghostty, WezTerm, Konsole).\nRun it in such a terminal, or play the file in a windowed player such as mpv."
+            );
+        }
+    };
+
+    let signals = Signals::install()?;
+    let (tx, rx) = mpsc::channel::<AppEvent>();
+    let writer = term::Writer::spawn(&tty)?;
+    let input = InputThread::spawn(tx.clone())?;
+
+    let mut options = crate::engine::base_options();
+    for (k, v) in &settings.engine.options {
+        options.push((k.clone(), v.clone()));
+    }
+    options.extend(subtitle_options(&settings));
+    if !settings.playback.audio_lang.is_empty() {
+        options.push(("alang".into(), settings.playback.audio_lang.clone()));
+    }
+    if !settings.playback.sub_lang.is_empty() {
+        options.push(("slang".into(), settings.playback.sub_lang.clone()));
+    }
+    if let Some(v) = settings.playback.volume {
+        options.push(("volume".into(), format!("{v}")));
+    }
+    options.extend(ctx.options.iter().cloned());
+    if let Some(t) = &ctx.title {
+        options.push(("force-media-title".into(), t.clone()));
+    }
+    if let Some(s) = ctx.start {
+        options.push(("start".into(), format!("{s:.3}")));
+    }
+    if let Some(d) = ctx.sub_delay {
+        options.push(("sub-delay".into(), format!("{d:.3}")));
+    }
+
+    let mut engine = Engine::start(&options, tx.clone()).map_err(|e| anyhow::anyhow!("mpv could not start: {e}"))?;
+    let mpv = engine.mpv.clone();
+    for h in &ctx.headers {
+        mpv.command(&["change-list", "http-header-fields", "append", h])
+            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    }
+    let mut renderer = Renderer::spawn(mpv.clone(), transport, writer.frames())
+        .map_err(|e| anyhow::anyhow!("video output could not start: {e}"))?;
+    // Sharpening makes up for the software scaler; the GPU path scales with
+    // mpv's own shaders and is left as mpv draws it.
+    let sharpen = ctx.sharpen.or(settings.engine.sharpen).filter(|s| *s > 0.0);
+    if let Some(s) = sharpen.filter(|_| !renderer.stats.gpu.load(std::sync::atomic::Ordering::SeqCst)) {
+        // A libmpv without the filter still plays, unsharpened.
+        if let Err(e) = mpv.command(&["vf", "append", &format!("cas={s:.2}")]) {
+            crate::text::trace(&format!("sharpening unavailable: {e}"));
+        }
+    }
+
+    let first = ctx.sources.first().cloned().unwrap_or_default();
+    // Paths travel as separate list items; no option string is built.
+    for a in &ctx.audio_files {
+        mpv.command(&["change-list", "audio-files", "append", a])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    mpv.command(&["loadfile", &first, "replace"])
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    for s in ctx.sources.iter().skip(1) {
+        mpv.command(&["loadfile", s, "append"])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+
+    let backend = CrosstermBackend::new(TextSink::new(writer.sender()));
+    let mut terminal = Terminal::new(backend)?;
+    let size = term::size(&tty)?;
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    ctx.events.send(&serde_json::json!({"event": "started"}));
+    let mut app = App::new(
+        settings,
+        ctx,
+        mpv.clone(),
+        renderer.stats.clone(),
+        size,
+        no_color,
+        transport,
+    );
+    app.previews = Previews {
+        worker: None,
+        source: String::new(),
+        options: options.clone(),
+        tx,
+    };
+    app.config_file = config_file;
+    app.profile_arg = profile_arg;
+    app.overrides = overrides;
+
+    let mut io = Io {
+        rx: &rx,
+        terminal: &mut terminal,
+        renderer: &renderer,
+        writer: &writer,
+        signals: &signals,
+        tty: &tty,
+        session: &mut session,
+    };
+    let result = app.event_loop(&mut io);
+
+    // Teardown order: output producers, the render context, the event
+    // thread, then the core, then the screen.
+    app.previews.worker = None;
+    input.stop();
+    renderer.shutdown();
+    engine.stop_events();
+    let outcome = app.outcome();
+    drop(app);
+    drop(renderer);
+    drop(engine);
+    drop(mpv);
+    drop(terminal);
+    drop(writer);
+    drop(session);
+    result?;
+    Ok(outcome)
+}
+
+fn subtitle_options(s: &Settings) -> Vec<(String, String)> {
+    let mut o = Vec::new();
+    if (s.subtitles.scale - 1.0).abs() > f64::EPSILON {
+        o.push(("sub-scale".into(), format!("{:.2}", s.subtitles.scale)));
+    }
+    if !s.subtitles.font.is_empty() {
+        o.push(("sub-font".into(), s.subtitles.font.clone()));
+    }
+    if let Some(b) = s.subtitles.border {
+        o.push(("sub-border-size".into(), format!("{b}")));
+    }
+    if let Some(p) = s.subtitles.position {
+        o.push(("sub-pos".into(), format!("{}", p.clamp(0.0, 150.0))));
+    }
+    o.push((
+        "sub-ass-override".into(),
+        if s.subtitles.keep_ass_style { "no" } else { "force" }.into(),
+    ));
+    o
+}
+
+/// Handles the event loop borrows while it runs.
+pub struct Io<'a> {
+    rx: &'a Receiver<AppEvent>,
+    terminal: &'a mut Terminal<CrosstermBackend<TextSink>>,
+    renderer: &'a Renderer,
+    writer: &'a term::Writer,
+    signals: &'a Signals,
+    tty: &'a std::fs::File,
+    session: &'a mut term::Session,
+}
+
+pub struct Signals {
+    term: Arc<AtomicBool>,
+    winch: Arc<AtomicBool>,
+}
+
+impl Signals {
+    fn install() -> std::io::Result<Self> {
+        let term = Arc::new(AtomicBool::new(false));
+        let winch = Arc::new(AtomicBool::new(false));
+        for sig in [
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGINT,
+            signal_hook::consts::SIGHUP,
+        ] {
+            signal_hook::flag::register(sig, term.clone())?;
+        }
+        signal_hook::flag::register(signal_hook::consts::SIGWINCH, winch.clone())?;
+        Ok(Signals { term, winch })
+    }
+}
+
+struct InputThread {
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+impl InputThread {
+    fn spawn(tx: Sender<AppEvent>) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::Builder::new().name("input".into()).spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                match crossterm::event::poll(Duration::from_millis(100)) {
+                    Ok(false) => continue,
+                    Ok(true) => match crossterm::event::read() {
+                        Ok(ev) => {
+                            if tx.send(AppEvent::Input(ev)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Err(_) => break,
+                }
+            }
+            if !flag.load(Ordering::SeqCst) {
+                let _ = tx.send(AppEvent::InputClosed);
+            }
+        })?;
+        Ok(InputThread { stop, handle })
+    }
+
+    fn stop(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.handle.join();
+    }
+}
+
+/// Turn a key event into the name used by bindings ("space", "shift-left").
+pub fn key_name(k: &KeyEvent) -> Option<String> {
+    let base = match k.code {
+        KeyCode::Char(' ') => "space".to_string(),
+        KeyCode::Char(c) => {
+            if k.modifiers.contains(KeyModifiers::CONTROL) {
+                return Some(format!("ctrl-{}", c.to_ascii_lowercase()));
+            }
+            if k.modifiers.contains(KeyModifiers::ALT) {
+                return Some(format!("alt-{c}"));
+            }
+            return Some(c.to_string());
+        }
+        KeyCode::Tab => "tab".into(),
+        KeyCode::BackTab => "backtab".into(),
+        KeyCode::Esc => "esc".into(),
+        KeyCode::Enter => "enter".into(),
+        KeyCode::Backspace => "backspace".into(),
+        KeyCode::Left => "left".into(),
+        KeyCode::Right => "right".into(),
+        KeyCode::Up => "up".into(),
+        KeyCode::Down => "down".into(),
+        KeyCode::Home => "home".into(),
+        KeyCode::End => "end".into(),
+        KeyCode::PageUp => "pageup".into(),
+        KeyCode::PageDown => "pagedown".into(),
+        KeyCode::Delete => "delete".into(),
+        KeyCode::Insert => "insert".into(),
+        KeyCode::F(n) => format!("f{n}"),
+        _ => return None,
+    };
+    let mut name = base;
+    if k.modifiers.contains(KeyModifiers::SHIFT) {
+        name = format!("shift-{name}");
+    }
+    if k.modifiers.contains(KeyModifiers::ALT) {
+        name = format!("alt-{name}");
+    }
+    if k.modifiers.contains(KeyModifiers::CONTROL) {
+        name = format!("ctrl-{name}");
+    }
+    Some(name)
+}
+
+fn list_themes() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(config::config_dir().join("themes"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".toml").map(str::to_string))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Words that mark a chapter as a skippable part.
+fn skip_kind(title: &str) -> Option<&'static str> {
+    let t = title.to_lowercase();
+    let has = |w: &[&str]| {
+        w.iter()
+            .any(|x| t == *x || t.starts_with(&format!("{x} ")) || t.contains(&format!(" {x}")))
+    };
+    if has(&["opening", "op", "intro", "openingsong"]) {
+        Some("opening")
+    } else if has(&["ending", "ed", "credits", "outro"]) {
+        Some("ending")
+    } else if has(&["recap"]) {
+        Some("recap")
+    } else if has(&["preview", "next episode"]) {
+        Some("preview")
+    } else {
+        None
+    }
+}
+
+pub fn skip_label(kind: &str) -> String {
+    match kind {
+        "opening" => "Skip opening".into(),
+        "ending" => "Skip ending".into(),
+        "recap" => "Skip recap".into(),
+        "preview" => "Skip preview".into(),
+        other => format!("Skip {}", crate::text::clean(other)),
+    }
+}
+
+impl App {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        settings: Settings,
+        ctx: Context,
+        engine: Arc<crate::mpv::Mpv>,
+        renderer_stats: Arc<render::Stats>,
+        size: term::Size,
+        no_color: bool,
+        transport: Transport,
+    ) -> Self {
+        let full = settings.ui.full_terminal;
+        let skipped = vec![false; ctx.skips.len()];
+        App {
+            settings,
+            config_file: None,
+            profile_arg: None,
+            overrides: Vec::new(),
+            media: Media {
+                volume: 100.0,
+                speed: 1.0,
+                ..Media::default()
+            },
+            ui: Ui {
+                size,
+                prompt: None,
+                prompt_target: None,
+                menus: Vec::new(),
+                reveal_until: Some(Instant::now() + Duration::from_secs(3)),
+                hover: None,
+                scrub: None,
+                pending_seek: None,
+                message: None,
+                full_terminal: full,
+                layout: Layout::default(),
+                thumb_shown: None,
+                thumb_asked: None,
+                no_color,
+                transport,
+                themes: list_themes(),
+                last_click: None,
+            },
+            ctx,
+            skipped,
+            auto_skip_seek: None,
+            renderer_stats,
+            started: Instant::now(),
+            end: None,
+            last_progress: None,
+            last_error: None,
+            engine,
+            next_request: 1,
+            quality_pick: None,
+            previews: Previews {
+                worker: None,
+                source: String::new(),
+                options: Vec::new(),
+                tx: mpsc::channel().0,
+            },
+            reported_failure: None,
+        }
+    }
+
+    // ---- derived state -------------------------------------------------
+
+    /// The time to show: a pending seek or scrub target, else mpv's clock.
+    pub fn shown_time(&self) -> Option<f64> {
+        self.ui
+            .scrub
+            .map(|s| s.target)
+            .or(self.ui.pending_seek)
+            .or(self.media.time)
+    }
+
+    pub fn controls_visible(&self, now: Instant) -> bool {
+        let layered = self.ui.prompt.is_some() || !self.ui.menus.is_empty() || self.ui.scrub.is_some();
+        match self.settings.ui.controls {
+            Controls::Always => true,
+            Controls::Hidden => layered,
+            Controls::OnInput => {
+                layered
+                    || self.media.paused
+                    || self.media.buffering
+                    || !self.media.loaded
+                    || self.ui.reveal_until.is_some_and(|t| now < t)
+            }
+        }
+    }
+
+    /// All skip ranges: from the caller, then from chapter titles.
+    pub fn skip_ranges(&self) -> Vec<Skip> {
+        let mut out = self.ctx.skips.clone();
+        if out.is_empty() {
+            let chapters = self.chapters();
+            for (i, c) in chapters.iter().enumerate() {
+                let Some(kind) = skip_kind(&c.title) else { continue };
+                let end = chapters.get(i + 1).map(|n| n.time).or(self.media.duration);
+                if let Some(end) = end.filter(|e| *e > c.time) {
+                    out.push(Skip {
+                        kind: kind.into(),
+                        start: c.time,
+                        end,
+                        label: String::new(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn chapters(&self) -> Vec<Chapter> {
+        if self.media.chapters.is_empty() {
+            self.ctx.chapter_marks.clone()
+        } else {
+            self.media.chapters.clone()
+        }
+    }
+
+    pub fn active_skip(&self) -> Option<ActiveSkip> {
+        let t = self.media.time?;
+        self.skip_ranges()
+            .iter()
+            .enumerate()
+            .find(|(_, s)| t >= s.start && t < s.end - 0.5)
+            .map(|(index, s)| ActiveSkip {
+                index,
+                label: if s.label.is_empty() {
+                    skip_label(&s.kind)
+                } else {
+                    crate::text::clean(&s.label)
+                },
+                end: s.end,
+            })
+    }
+
+    pub fn current_chapter_title(&self, at: f64) -> Option<String> {
+        let chapters = self.chapters();
+        chapters
+            .iter()
+            .rev()
+            .find(|c| c.time <= at)
+            .map(|c| crate::text::clean(&c.title))
+            .filter(|t| !t.is_empty())
+    }
+
+    pub fn display_title(&self) -> String {
+        self.ctx.title.clone().unwrap_or_else(|| self.media.title.clone())
+    }
+
+    pub fn has_previous(&self) -> bool {
+        if self.ctx.is_session() {
+            self.ctx.has_previous
+        } else {
+            self.media.playlist_pos.is_some_and(|p| p > 0)
+        }
+    }
+
+    pub fn has_next(&self) -> bool {
+        if self.ctx.is_session() {
+            self.ctx.has_next
+        } else {
+            self.media
+                .playlist_pos
+                .is_some_and(|p| p + 1 < self.media.playlist_count)
+        }
+    }
+
+    fn outcome(&self) -> Outcome {
+        let (reason, error) = self.end.clone().unwrap_or((EndKind::Cancelled, None));
+        Outcome {
+            contract: crate::session::CONTRACT,
+            reason,
+            position: self.media.time,
+            duration: self.media.duration,
+            sub_delay: self.media.sub_delay,
+            quality: self.quality_pick.clone(),
+            error: error.or_else(|| self.last_error.clone()).map(|e| redact(&e)),
+        }
+    }
+
+    // ---- the loop ------------------------------------------------------
+
+    fn event_loop(&mut self, io: &mut Io<'_>) -> anyhow::Result<()> {
+        self.refresh_layout(io);
+        let mut last_draw = Instant::now() - Duration::from_secs(1);
+        let mut dirty = true;
+        loop {
+            let wait = if self.media.paused { 250 } else { 100 };
+            match io.rx.recv_timeout(Duration::from_millis(wait)) {
+                Ok(ev) => dirty |= self.handle(ev, io),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.end
+                        .get_or_insert((EndKind::Error, Some("the engine stopped".into())));
+                }
+            }
+            // Drain what else is waiting so stale samples and mouse moves
+            // cost one redraw, not one each.
+            while let Ok(ev) = io.rx.try_recv() {
+                dirty |= self.handle(ev, io);
+            }
+            if io.signals.term.swap(false, Ordering::SeqCst) {
+                self.end.get_or_insert((EndKind::Cancelled, None));
+            }
+            if io.signals.winch.swap(false, Ordering::SeqCst) {
+                self.refresh_layout(io);
+                dirty = true;
+            }
+            if self.end.is_some() {
+                break;
+            }
+            dirty |= self.tick();
+            let now = Instant::now();
+            if dirty && now.duration_since(last_draw) >= Duration::from_millis(30) {
+                self.draw(io)?;
+                last_draw = now;
+                dirty = false;
+            }
+        }
+        // Stop audio at once; the core is torn down after the loop.
+        let _ = self.engine.command(&["stop"]);
+        Ok(())
+    }
+
+    fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        let mut dirty = false;
+        if let Some(m) = &self.ui.message
+            && now >= m.until
+        {
+            self.ui.message = None;
+            dirty = true;
+        }
+        if let Some(t) = self.ui.reveal_until
+            && now >= t
+        {
+            self.ui.reveal_until = None;
+            dirty = true;
+        }
+        let failure = self
+            .renderer_stats
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if failure != self.reported_failure {
+            if let Some(f) = &failure {
+                let msg = format!("The picture stopped ({f}). Press q to quit; audio keeps playing.");
+                self.ui.message = Some(Message {
+                    text: msg,
+                    tone: Tone::Error,
+                    until: now + Duration::from_secs(3600),
+                });
+                dirty = true;
+            }
+            self.reported_failure = failure;
+        }
+        // Automatic skips happen once per range and per session.
+        if let Some(active) = self.active_skip() {
+            let ranges = self.skip_ranges();
+            let kind = ranges.get(active.index).map(|s| s.kind.clone()).unwrap_or_default();
+            let wanted = self.auto_skips(&kind);
+            if self.skipped.len() < ranges.len() {
+                self.skipped.resize(ranges.len(), false);
+            }
+            // A stream that cannot seek is left alone; the range stays open in case it can later.
+            if wanted
+                && !self.skipped[active.index]
+                && self.ui.pending_seek.is_none()
+                && !self.media.seeking
+                && self.media.can_seek()
+                && let Some(id) = self.seek_to(active.end)
+            {
+                // Taken once whatever the answer; it is announced when mpv confirms the seek.
+                self.skipped[active.index] = true;
+                self.auto_skip_seek = Some((id, kind));
+            }
+        }
+        if self
+            .last_progress
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+        {
+            self.last_progress = Some(now);
+            self.send_progress();
+            if self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Stats) {
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    fn send_progress(&mut self) {
+        if let Some(pos) = self.media.time {
+            let ev = serde_json::json!({
+                "event": "progress",
+                "position": pos,
+                "duration": self.media.duration,
+                "paused": self.media.paused,
+                "sub_delay": self.media.sub_delay,
+            });
+            self.ctx.events.send(&ev);
+        }
+    }
+
+    fn say(&mut self, tone: Tone, text: impl Into<String>) {
+        let text = text.into();
+        crate::text::trace(&format!("say {text}"));
+        let secs = if tone == Tone::Error { 6 } else { 2 };
+        self.ui.message = Some(Message {
+            text,
+            tone,
+            until: Instant::now() + Duration::from_secs(secs),
+        });
+    }
+
+    fn reveal(&mut self) {
+        let secs = self.settings.ui.hide_after;
+        self.ui.reveal_until = Some(Instant::now() + Duration::from_secs_f64(secs));
+    }
+
+    fn handle(&mut self, ev: AppEvent, io: &mut Io<'_>) -> bool {
+        match ev {
+            AppEvent::Input(TermEvent::Key(k)) if k.kind != KeyEventKind::Release => {
+                self.on_key(k, io);
+                true
+            }
+            AppEvent::Input(TermEvent::Key(_)) => false,
+            AppEvent::Input(TermEvent::Mouse(m)) => self.on_mouse(m, io),
+            AppEvent::Input(TermEvent::Paste(text)) => {
+                // Pasted text only ever edits; it never triggers bindings.
+                if let Some(ed) = self.ui.prompt.as_mut() {
+                    ed.insert(&text);
+                    true
+                } else {
+                    false
+                }
+            }
+            AppEvent::Input(TermEvent::Resize(_, _)) => {
+                self.refresh_layout(io);
+                true
+            }
+            AppEvent::Input(_) => false,
+            AppEvent::InputClosed => {
+                self.end
+                    .get_or_insert((EndKind::Cancelled, Some("the terminal went away".into())));
+                true
+            }
+            AppEvent::Engine(e) => self.on_engine(e, io),
+            AppEvent::Thumb(t) => {
+                self.show_thumb(t, io);
+                false
+            }
+        }
+    }
+
+    fn on_engine(&mut self, e: EngineEvent, io: &mut Io<'_>) -> bool {
+        match e {
+            EngineEvent::Prop(p) => {
+                let relayout = matches!(p, Prop::Width(_) | Prop::Height(_));
+                let m = &mut self.media;
+                match p {
+                    Prop::Pause(v) => {
+                        let changed = m.paused != v;
+                        m.paused = v;
+                        if changed {
+                            self.send_progress();
+                        }
+                    }
+                    Prop::Time(v) => {
+                        if v == m.time {
+                            return false;
+                        }
+                        let old = m.time.map(|t| t.floor());
+                        m.time = v;
+                        // Redraw when the visible second changes.
+                        if old == v.map(|t| t.floor()) && self.ui.prompt.is_none() {
+                            return false;
+                        }
+                    }
+                    Prop::Duration(v) => m.duration = v,
+                    Prop::Seeking(v) => m.seeking = v,
+                    Prop::Buffering(v) => m.buffering = v,
+                    Prop::Seekable(v) => m.seekable = v,
+                    Prop::Volume(v) => m.volume = v,
+                    Prop::Mute(v) => m.mute = v,
+                    Prop::Speed(v) => m.speed = v,
+                    Prop::SubDelay(v) => m.sub_delay = v,
+                    Prop::AudioDelay(_) => {}
+                    Prop::Chapter(v) => m.chapter = v,
+                    Prop::Chapters(v) => m.chapters = v,
+                    Prop::Tracks(v) => m.tracks = v,
+                    Prop::Title(v) => m.title = v,
+                    Prop::Cached(v) => m.cached = v,
+                    Prop::Width(v) => m.width = v,
+                    Prop::Height(v) => m.height = v,
+                    Prop::CacheSpeed(v) => m.cache_speed = v,
+                    Prop::Fps(v) => m.fps = v,
+                    Prop::Hwdec(v) => m.hwdec = v,
+                    Prop::Idle(v) => {
+                        m.idle = v;
+                        // Idle after something played: the playlist is done.
+                        if v && m.loaded {
+                            self.end.get_or_insert((EndKind::Eof, None));
+                        }
+                    }
+                    Prop::PlaylistPos(v) => m.playlist_pos = v,
+                    Prop::PlaylistCount(v) => m.playlist_count = v,
+                    Prop::Path(v) => {
+                        m.path = v;
+                        self.ui.thumb_asked = None;
+                    }
+                }
+                if relayout {
+                    self.refresh_layout(io);
+                }
+                true
+            }
+            EngineEvent::FileLoaded => {
+                self.media.loaded = true;
+                self.skipped.iter_mut().for_each(|s| *s = false);
+                for s in self.ctx.sub_files.clone() {
+                    let mut args = vec!["sub-add".to_string(), s.path.clone(), "auto".into()];
+                    if !s.title.is_empty() || !s.lang.is_empty() {
+                        args.push(if s.title.is_empty() {
+                            s.lang.clone()
+                        } else {
+                            s.title.clone()
+                        });
+                        args.push(s.lang.clone());
+                    }
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    self.async_cmd(&refs);
+                }
+                true
+            }
+            EngineEvent::Restarted => {
+                self.ui.pending_seek = None;
+                true
+            }
+            EngineEvent::EndFile(reason) => {
+                match reason {
+                    EndReason::Error(e) => {
+                        let msg = format!("Playback failed: {e}");
+                        self.last_error = Some(msg.clone());
+                        self.say(Tone::Error, msg.clone());
+                        if self.ctx.is_session() || !self.has_next() {
+                            self.end.get_or_insert((EndKind::Error, Some(msg)));
+                        }
+                    }
+                    EndReason::Eof if self.ctx.is_session() => {
+                        self.end.get_or_insert((EndKind::Eof, None));
+                    }
+                    EndReason::Eof | EndReason::Stop | EndReason::Quit | EndReason::Redirect => {}
+                }
+                true
+            }
+            EngineEvent::Reply { id, error } => {
+                let skip = self
+                    .auto_skip_seek
+                    .take_if(|(want, _)| *want == id)
+                    .map(|(_, kind)| kind);
+                match (error, skip) {
+                    (Some(e), Some(kind)) => {
+                        self.ui.pending_seek = None;
+                        self.say(Tone::Error, format!("Could not skip {kind}: {e}"));
+                    }
+                    (Some(e), None) => {
+                        self.ui.pending_seek = None;
+                        self.say(Tone::Error, e);
+                    }
+                    (None, Some(kind)) => self.say(Tone::Info, format!("Skipped {kind}")),
+                    (None, None) => return false,
+                }
+                true
+            }
+            EngineEvent::Log(line) => {
+                if line.contains("error") {
+                    self.last_error = Some(redact(&line));
+                }
+                false
+            }
+            // The player's own endings are set before mpv shuts down; one it was
+            // not asked for is a failure, not a viewer's cancel.
+            EngineEvent::Shutdown => {
+                self.end
+                    .get_or_insert((EndKind::Error, Some("the engine stopped".into())));
+                true
+            }
+        }
+    }
+
+    fn async_cmd(&mut self, args: &[&str]) {
+        self.send_cmd(args);
+    }
+
+    /// Queue a command; its id, or `None` when mpv refused it at once.
+    fn send_cmd(&mut self, args: &[&str]) -> Option<u64> {
+        self.next_request += 1;
+        crate::text::trace(&redact(&args.join(" ")));
+        match self.engine.command_async(self.next_request, args) {
+            Ok(()) => Some(self.next_request),
+            Err(e) => {
+                self.say(Tone::Error, e.to_string());
+                None
+            }
+        }
+    }
+
+    // ---- actions -------------------------------------------------------
+
+    fn seek_to(&mut self, target: f64) -> Option<u64> {
+        if !self.media.can_seek() {
+            self.say(Tone::Info, "This stream cannot seek");
+            return None;
+        }
+        let end = self.media.duration.unwrap_or(f64::MAX);
+        let t = target.clamp(0.0, (end - 0.5).max(0.0));
+        self.ui.pending_seek = Some(t);
+        let id = self.send_cmd(&["seek", &format!("{t:.3}"), "absolute"]);
+        if id.is_none() {
+            self.ui.pending_seek = None;
+        }
+        id
+    }
+
+    /// Whether ranges of this kind are skipped without asking.
+    pub fn auto_skips(&self, kind: &str) -> bool {
+        self.ctx.auto_skip.iter().any(|k| k == kind) || self.settings.playback.auto_skip.iter().any(|k| k == kind)
+    }
+
+    fn seek_by(&mut self, delta: f64) {
+        if let Some(now) = self.shown_time() {
+            self.seek_to(now + delta);
+        }
+    }
+
+    fn set_prop(&mut self, name: &str, value: String) {
+        self.async_cmd(&["set", name, &value]);
+    }
+
+    fn cycle_track(&mut self, kind: TrackKind) {
+        let tracks: Vec<&Track> = self.media.tracks.iter().filter(|t| t.kind == kind).collect();
+        if tracks.is_empty() {
+            self.say(
+                Tone::Info,
+                if kind == TrackKind::Audio {
+                    "No audio tracks"
+                } else {
+                    "No subtitles"
+                },
+            );
+            return;
+        }
+        let cur = tracks.iter().position(|t| t.selected);
+        // Subtitles cycle through "off" after the last track.
+        let next = match (cur, kind) {
+            (Some(i), TrackKind::Sub) if i + 1 == tracks.len() => None,
+            (Some(i), _) => Some(tracks[(i + 1) % tracks.len()]),
+            (None, _) => Some(tracks[0]),
+        };
+        let prop = if kind == TrackKind::Audio { "aid" } else { "sid" };
+        match next {
+            Some(t) => {
+                let label = t.label();
+                let id = t.id;
+                self.set_prop(prop, id.to_string());
+                self.say(
+                    Tone::Info,
+                    format!(
+                        "{} {label}",
+                        if kind == TrackKind::Audio { "Audio" } else { "Subtitles" }
+                    ),
+                );
+            }
+            None => {
+                self.set_prop(prop, "no".into());
+                self.say(Tone::Info, "Subtitles off");
+            }
+        }
+    }
+
+    fn pick_track(&mut self, kind: TrackKind, pick: &TrackPick) -> Result<(), String> {
+        let prop = if kind == TrackKind::Audio { "aid" } else { "sid" };
+        match pick {
+            TrackPick::Next => {
+                self.cycle_track(kind);
+                Ok(())
+            }
+            TrackPick::Off => {
+                self.set_prop(prop, "no".into());
+                Ok(())
+            }
+            TrackPick::Id(id) => {
+                let found = self.media.tracks.iter().any(|t| t.kind == kind && t.id == *id);
+                if !found {
+                    return Err(format!("no track {id}"));
+                }
+                self.set_prop(prop, id.to_string());
+                Ok(())
+            }
+            TrackPick::Lang(lang) => {
+                let id = self
+                    .media
+                    .tracks
+                    .iter()
+                    .find(|t| {
+                        t.kind == kind && (t.lang.eq_ignore_ascii_case(lang) || t.title.to_lowercase().contains(lang))
+                    })
+                    .map(|t| t.id)
+                    .ok_or_else(|| format!("no {lang} track"))?;
+                self.set_prop(prop, id.to_string());
+                Ok(())
+            }
+        }
+    }
+
+    fn chapter_step(&mut self, forward: bool) {
+        let chapters = self.chapters();
+        let Some(now) = self.shown_time() else { return };
+        if chapters.is_empty() {
+            self.say(Tone::Info, "No chapters");
+            return;
+        }
+        let target = if forward {
+            chapters.iter().find(|c| c.time > now + 0.5).map(|c| c.time)
+        } else {
+            // Back to this chapter's start, or the previous one when near it.
+            chapters.iter().rev().find(|c| c.time < now - 2.0).map(|c| c.time)
+        };
+        match target {
+            Some(t) => {
+                if let Some(title) = self.current_chapter_title(t + 0.01) {
+                    self.say(Tone::Info, title);
+                }
+                self.seek_to(t);
+            }
+            None if !forward => {
+                self.seek_to(0.0);
+            }
+            None => self.say(Tone::Info, "Last chapter"),
+        }
+    }
+
+    fn skip(&mut self) {
+        match self.active_skip() {
+            Some(a) => {
+                if let Some(s) = self.skipped.get_mut(a.index) {
+                    *s = true;
+                }
+                self.seek_to(a.end);
+            }
+            None => self.say(Tone::Info, "Nothing to skip here"),
+        }
+    }
+
+    fn go(&mut self, next: bool) {
+        if next && !self.has_next() || !next && !self.has_previous() {
+            self.say(
+                Tone::Info,
+                if next {
+                    "This is the last item"
+                } else {
+                    "This is the first item"
+                },
+            );
+            return;
+        }
+        if self.ctx.is_session() {
+            self.end = Some((if next { EndKind::Next } else { EndKind::Previous }, None));
+        } else {
+            self.async_cmd(&[if next { "playlist-next" } else { "playlist-prev" }]);
+        }
+    }
+
+    fn open(&mut self, kind: MenuKind) {
+        if self.ui.menus.last().is_some_and(|m| m.kind == kind) {
+            self.ui.menus.pop();
+            return;
+        }
+        self.ui.prompt = None;
+        let cursor = ui::menu_rows(self, &kind).iter().position(|r| !r.heading).unwrap_or(0);
+        self.ui.menus.push(Menu {
+            kind,
+            cursor,
+            scroll: 0,
+        });
+    }
+
+    fn toggle_full(&mut self, io: &mut Io<'_>) {
+        self.ui.full_terminal = !self.ui.full_terminal;
+        self.refresh_layout(io);
+    }
+
+    pub fn run_action(&mut self, id: ActionId, io: &mut Io<'_>) {
+        let p = self.settings.playback.clone();
+        match id {
+            ActionId::TogglePause => self.async_cmd(&["cycle", "pause"]),
+            ActionId::SeekBack => self.seek_by(-p.seek),
+            ActionId::SeekForward => self.seek_by(p.seek),
+            ActionId::SeekBackLong => self.seek_by(-p.seek_long),
+            ActionId::SeekForwardLong => self.seek_by(p.seek_long),
+            ActionId::VolumeUp => {
+                self.set_prop("volume", format!("{}", (self.media.volume + p.volume_step).min(130.0)))
+            }
+            ActionId::VolumeDown => {
+                self.set_prop("volume", format!("{}", (self.media.volume - p.volume_step).max(0.0)))
+            }
+            ActionId::Mute => self.async_cmd(&["cycle", "mute"]),
+            ActionId::CycleAudio => self.cycle_track(TrackKind::Audio),
+            ActionId::CycleSub => self.cycle_track(TrackKind::Sub),
+            ActionId::SubDelayDown => self.set_sub_delay(self.media.sub_delay - p.sub_delay_step),
+            ActionId::SubDelayUp => self.set_sub_delay(self.media.sub_delay + p.sub_delay_step),
+            ActionId::ChapterPrev => self.chapter_step(false),
+            ActionId::ChapterNext => self.chapter_step(true),
+            ActionId::Previous => self.go(false),
+            ActionId::Next => self.go(true),
+            ActionId::Skip => self.skip(),
+            ActionId::SpeedDown => self.set_speed(self.media.speed - p.speed_step),
+            ActionId::SpeedUp => self.set_speed(self.media.speed + p.speed_step),
+            ActionId::SpeedReset => self.set_speed(1.0),
+            ActionId::Tracks => self.open(MenuKind::Tracks),
+            ActionId::Settings => self.open(MenuKind::Settings),
+            ActionId::Stats => self.open(MenuKind::Stats),
+            ActionId::Help => self.open(MenuKind::Help),
+            ActionId::Command => {
+                self.ui.menus.clear();
+                self.ui.prompt = Some(Editor::default());
+            }
+            ActionId::FullTerminal => self.toggle_full(io),
+            ActionId::Back => {
+                if self.ui.menus.pop().is_none() && self.ui.prompt.take().is_none() {
+                    self.ui.reveal_until = None;
+                }
+            }
+            ActionId::Quit => {
+                self.end = Some((EndKind::Quit, None));
+            }
+        }
+        self.reveal();
+    }
+
+    fn set_sub_delay(&mut self, v: f64) {
+        let v = (v * 1000.0).round() / 1000.0;
+        self.set_prop("sub-delay", format!("{v:.3}"));
+        self.say(Tone::Info, format!("Subtitle delay {:+.1} s", v));
+    }
+
+    fn set_speed(&mut self, v: f64) {
+        let v = ((v.clamp(0.1, 8.0)) * 100.0).round() / 100.0;
+        self.set_prop("speed", format!("{v}"));
+    }
+
+    // ---- the command line ----------------------------------------------
+
+    /// What the typed command would do, for the live preview.
+    pub fn preview(&self, line: &str) -> Result<(String, Option<f64>), String> {
+        let cmd = command::parse(line)?;
+        let now = self.media.time.unwrap_or(0.0);
+        Ok(match cmd {
+            Command::Seek(t) => {
+                if !self.media.can_seek() {
+                    return Err("this stream cannot seek".into());
+                }
+                let dur = self.media.duration.unwrap_or(0.0);
+                let target = match t {
+                    SeekTarget::Relative(d) => now + d,
+                    SeekTarget::Absolute(a) => a,
+                    SeekTarget::Percent(p) => dur * p / 100.0,
+                }
+                .clamp(0.0, (dur - 0.5).max(0.0));
+                let chap = self
+                    .current_chapter_title(target)
+                    .map(|c| format!(" · {c}"))
+                    .unwrap_or_default();
+                (format!("{}{chap}", crate::text::clock(target)), Some(target))
+            }
+            Command::Speed(a) => (format!("speed {:.2}×", a.apply(self.media.speed).clamp(0.1, 8.0)), None),
+            Command::Volume(a) => (
+                format!("volume {:.0}%", a.apply(self.media.volume).clamp(0.0, 130.0)),
+                None,
+            ),
+            Command::SubDelay(a) => (format!("subtitle delay {:+.2} s", a.apply(self.media.sub_delay)), None),
+            Command::Chapter(c) => {
+                let chapters = self.chapters();
+                let idx = match c {
+                    ChapterPick::Number(n) => n.checked_sub(1).filter(|i| *i < chapters.len()),
+                    ChapterPick::Next => chapters.iter().position(|ch| ch.time > now + 0.5),
+                    ChapterPick::Prev => chapters.iter().rposition(|ch| ch.time < now - 2.0),
+                };
+                let i = idx.ok_or("no such chapter")?;
+                let ch = &chapters[i];
+                (
+                    format!("{} · {}", crate::text::clock(ch.time), crate::text::clean(&ch.title)),
+                    Some(ch.time),
+                )
+            }
+            Command::Audio(p) | Command::Sub(p) => {
+                let kind = if line.trim_start().starts_with("audio") {
+                    TrackKind::Audio
+                } else {
+                    TrackKind::Sub
+                };
+                match p {
+                    TrackPick::Off => ("off".into(), None),
+                    TrackPick::Next => ("next track".into(), None),
+                    TrackPick::Id(id) => {
+                        let t = self
+                            .media
+                            .tracks
+                            .iter()
+                            .find(|t| t.kind == kind && t.id == id)
+                            .ok_or("no such track")?;
+                        (t.label(), None)
+                    }
+                    TrackPick::Lang(l) => {
+                        let t = self
+                            .media
+                            .tracks
+                            .iter()
+                            .find(|t| {
+                                t.kind == kind
+                                    && (t.lang.eq_ignore_ascii_case(&l) || t.title.to_lowercase().contains(&l))
+                            })
+                            .ok_or_else(|| format!("no {l} track"))?;
+                        (t.label(), None)
+                    }
+                }
+            }
+            Command::Profile(name) => (format!("profile {name}"), None),
+            Command::Next if !self.has_next() => return Err("this is the last item".into()),
+            Command::Previous if !self.has_previous() => return Err("this is the first item".into()),
+            Command::Mute => (if self.media.mute { "unmute" } else { "mute" }.into(), None),
+            Command::Pause => (if self.media.paused { "play" } else { "pause" }.into(), None),
+            Command::Skip => match self.active_skip() {
+                Some(a) => (format!("{} → {}", a.label, crate::text::clock(a.end)), Some(a.end)),
+                None => return Err("nothing to skip here".into()),
+            },
+            Command::Next => ("next item".into(), None),
+            Command::Previous => ("previous item".into(), None),
+            Command::Open(p) => (format!("open {p:?}").to_lowercase(), None),
+            Command::FullTerminal => ("whole terminal".into(), None),
+            Command::Reload => ("read settings again".into(), None),
+            Command::Quit => ("leave playback".into(), None),
+        })
+    }
+
+    fn submit(&mut self, io: &mut Io<'_>) {
+        let Some(ed) = self.ui.prompt.clone() else { return };
+        let cmd = match command::parse(&ed.text) {
+            Ok(c) => c,
+            Err(e) => {
+                // Invalid input stays editable and sends nothing.
+                self.say(Tone::Error, e);
+                return;
+            }
+        };
+        if let Err(e) = self.preview(&ed.text) {
+            self.say(Tone::Error, e);
+            return;
+        }
+        // Commit what the preview showed for this exact text; if it was never
+        // drawn (keys arrived faster than a frame), what it would show now.
+        let shown = match &self.ui.prompt_target {
+            Some((text, t)) if *text == ed.text => Some(*t),
+            _ => self.preview(&ed.text).ok().and_then(|p| p.1),
+        };
+        self.ui.prompt = None;
+        self.ui.prompt_target = None;
+        let result = match cmd {
+            Command::Seek(_) => {
+                // Commit the target the preview showed, not a recomputation.
+                if let Some(t) = shown {
+                    self.seek_to(t);
+                }
+                Ok(())
+            }
+            Command::Speed(a) => {
+                self.set_speed(a.apply(self.media.speed));
+                Ok(())
+            }
+            Command::Volume(a) => {
+                self.set_prop("volume", format!("{}", a.apply(self.media.volume).clamp(0.0, 130.0)));
+                Ok(())
+            }
+            Command::SubDelay(a) => {
+                self.set_sub_delay(a.apply(self.media.sub_delay));
+                Ok(())
+            }
+            Command::Chapter(_) => {
+                if let Some(t) = shown {
+                    self.seek_to(t);
+                }
+                Ok(())
+            }
+            Command::Audio(p) => self.pick_track(TrackKind::Audio, &p),
+            Command::Sub(p) => self.pick_track(TrackKind::Sub, &p),
+            Command::Mute => {
+                self.run_action(ActionId::Mute, io);
+                Ok(())
+            }
+            Command::Pause => {
+                self.run_action(ActionId::TogglePause, io);
+                Ok(())
+            }
+            Command::Skip => {
+                self.skip();
+                Ok(())
+            }
+            Command::Next => {
+                self.go(true);
+                Ok(())
+            }
+            Command::Previous => {
+                self.go(false);
+                Ok(())
+            }
+            Command::Open(p) => {
+                self.open(match p {
+                    Panel::Help => MenuKind::Help,
+                    Panel::Settings => MenuKind::Settings,
+                    Panel::Tracks => MenuKind::Tracks,
+                    Panel::Stats => MenuKind::Stats,
+                });
+                Ok(())
+            }
+            Command::FullTerminal => {
+                self.toggle_full(io);
+                Ok(())
+            }
+            Command::Reload => {
+                self.reload(None);
+                Ok(())
+            }
+            Command::Profile(name) => {
+                self.reload(Some(name));
+                Ok(())
+            }
+            Command::Quit => {
+                self.end = Some((EndKind::Quit, None));
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
+            self.say(Tone::Error, e);
+        }
+    }
+
+    /// Re-read settings. A broken file leaves the working settings in place.
+    fn reload(&mut self, profile: Option<String>) {
+        let profile = profile.or_else(|| self.profile_arg.clone());
+        match config::load(profile.as_deref(), &self.overrides, self.config_file.as_deref()) {
+            Ok(s) => {
+                let engine_changed = s.engine != self.settings.engine;
+                self.settings = s;
+                self.ui.themes = list_themes();
+                let note = if engine_changed {
+                    " (engine options apply when the player starts again)"
+                } else {
+                    ""
+                };
+                self.say(Tone::Info, format!("Settings reloaded{note}"));
+            }
+            Err(e) => self.say(Tone::Error, format!("Kept the previous settings: {e}")),
+        }
+    }
+
+    // ---- keys ------------------------------------------------------------
+
+    fn on_key(&mut self, k: KeyEvent, io: &mut Io<'_>) {
+        crate::text::trace(&format!("raw {:?}", k.code));
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('c') {
+            self.end = Some((EndKind::Quit, None));
+            return;
+        }
+        if ctrl && k.code == KeyCode::Char('z') {
+            self.suspend(io);
+            return;
+        }
+        if self.ui.prompt.is_some() {
+            self.prompt_key(k, io);
+            return;
+        }
+        if !self.ui.menus.is_empty() && self.menu_key(k, io) {
+            return;
+        }
+        let Some(name) = key_name(&k) else { return };
+        crate::text::trace(&format!("key {name}"));
+        if let Some(id) = self.settings.keys.get(&name) {
+            self.run_action(id, io);
+        }
+    }
+
+    fn prompt_key(&mut self, k: KeyEvent, io: &mut Io<'_>) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(ed) = self.ui.prompt.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => {
+                self.ui.prompt = None;
+                self.ui.prompt_target = None;
+            }
+            KeyCode::Enter => self.submit(io),
+            KeyCode::Tab => ed.complete(),
+            KeyCode::Backspace => {
+                if !ed.backspace() && ed.text.is_empty() {
+                    self.ui.prompt = None;
+                }
+            }
+            KeyCode::Delete => ed.delete(),
+            KeyCode::Left => ed.left(),
+            KeyCode::Right => ed.right(),
+            KeyCode::Home => ed.home(),
+            KeyCode::End => ed.end(),
+            KeyCode::Char('w') if ctrl => ed.clear_word(),
+            KeyCode::Char('u') if ctrl => *ed = Editor::default(),
+            KeyCode::Char('a') if ctrl => ed.home(),
+            KeyCode::Char('e') if ctrl => ed.end(),
+            KeyCode::Char(c) if !ctrl => ed.insert(&c.to_string()),
+            _ => {}
+        }
+    }
+
+    /// Keys inside a menu. Returns false to let the key reach bindings.
+    fn menu_key(&mut self, k: KeyEvent, io: &mut Io<'_>) -> bool {
+        let Some(menu) = self.ui.menus.last().cloned() else {
+            return false;
+        };
+        let count = ui::menu_rows(self, &menu.kind).len();
+        let selectable = !matches!(menu.kind, MenuKind::Help | MenuKind::Stats);
+        let headings: Vec<bool> = ui::menu_rows(self, &menu.kind).iter().map(|r| r.heading).collect();
+        // Move to the next row that is not a heading.
+        let step = |m: &mut Menu, d: isize| {
+            for _ in 0..count {
+                m.cursor = (m.cursor as isize + d).rem_euclid(count.max(1) as isize) as usize;
+                if !headings.get(m.cursor).copied().unwrap_or(false) {
+                    break;
+                }
+            }
+        };
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(m) = self.ui.menus.last_mut() {
+                    if selectable {
+                        step(m, 1)
+                    } else {
+                        m.scroll = (m.scroll + 1).min(count.saturating_sub(1))
+                    }
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(m) = self.ui.menus.last_mut() {
+                    if selectable {
+                        step(m, -1)
+                    } else {
+                        m.scroll = m.scroll.saturating_sub(1)
+                    }
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Right if selectable => self.menu_activate(menu.cursor, 1, io),
+            KeyCode::Enter if selectable => self.menu_activate(menu.cursor, 0, io),
+            KeyCode::Char('h') | KeyCode::Left => {
+                if selectable
+                    && ui::menu_rows(self, &menu.kind)
+                        .get(menu.cursor)
+                        .is_some_and(|r| r.adjustable)
+                {
+                    self.menu_activate(menu.cursor, -1, io);
+                } else {
+                    self.ui.menus.pop();
+                }
+            }
+            KeyCode::Esc | KeyCode::Backspace => {
+                self.ui.menus.pop();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Act on a menu row. `dir` is -1/+1 for adjustable values, 0 for Enter.
+    pub fn menu_activate(&mut self, row: usize, dir: i32, io: &mut Io<'_>) {
+        let Some(menu) = self.ui.menus.last().cloned() else {
+            return;
+        };
+        let rows = ui::menu_rows(self, &menu.kind);
+        let Some(r) = rows.get(row) else { return };
+        let up = dir >= 0;
+        match r.action.clone() {
+            ui::RowAction::None => {}
+            ui::RowAction::Track(kind, id) => {
+                let prop = if kind == TrackKind::Audio { "aid" } else { "sid" };
+                self.set_prop(prop, id.map(|i| i.to_string()).unwrap_or_else(|| "no".into()));
+            }
+            ui::RowAction::SubScale => {
+                let v = self.settings.subtitles.scale + if up { 0.1 } else { -0.1 };
+                self.settings.subtitles.scale = (v.clamp(0.3, 3.0) * 10.0).round() / 10.0;
+                self.set_prop("sub-scale", format!("{:.1}", self.settings.subtitles.scale));
+            }
+            ui::RowAction::SubPos => {
+                let cur = self.settings.subtitles.position.unwrap_or(100.0);
+                let v = (cur + if up { 2.0 } else { -2.0 }).clamp(0.0, 150.0);
+                self.settings.subtitles.position = Some(v);
+                self.set_prop("sub-pos", format!("{v}"));
+            }
+            ui::RowAction::SubDelay => {
+                let s = self.settings.playback.sub_delay_step;
+                self.set_sub_delay(self.media.sub_delay + if up { s } else { -s });
+            }
+            ui::RowAction::SubStyle => {
+                self.settings.subtitles.keep_ass_style = !self.settings.subtitles.keep_ass_style;
+                let v = if self.settings.subtitles.keep_ass_style {
+                    "no"
+                } else {
+                    "force"
+                };
+                self.set_prop("sub-ass-override", v.into());
+            }
+            ui::RowAction::Speed => {
+                let s = self.settings.playback.speed_step;
+                self.set_speed(self.media.speed + if up { s } else { -s });
+            }
+            ui::RowAction::Language(kind) => {
+                // Cycle the preferred language through those on offer.
+                let mut langs: Vec<String> = self
+                    .media
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == kind && !t.lang.is_empty())
+                    .map(|t| t.lang.clone())
+                    .collect();
+                langs.dedup();
+                if langs.is_empty() {
+                    self.say(Tone::Info, "No tagged languages");
+                } else {
+                    let field = if kind == TrackKind::Audio {
+                        &mut self.settings.playback.audio_lang
+                    } else {
+                        &mut self.settings.playback.sub_lang
+                    };
+                    let pos = langs.iter().position(|l| l == field).map(|p| p + 1).unwrap_or(0) % langs.len();
+                    *field = langs[pos].clone();
+                    let value = field.clone();
+                    let _ = self.pick_track(kind, &TrackPick::Lang(value.clone()));
+                    self.set_prop(if kind == TrackKind::Audio { "alang" } else { "slang" }, value);
+                }
+            }
+            ui::RowAction::Quality => self.open(MenuKind::Quality),
+            ui::RowAction::PickQuality(label) => {
+                let current = self.ctx.qualities.iter().find(|q| q.1).map(|q| q.0.clone());
+                if current.as_deref() == Some(label.as_str()) {
+                    self.ui.menus.pop();
+                } else {
+                    self.quality_pick = Some(label);
+                    self.end = Some((EndKind::Quality, None));
+                }
+            }
+            ui::RowAction::AutoSkip(kind) => {
+                // The row shows the caller's choice and the viewer's together; turning it
+                // off clears both, turning it on is the viewer's own setting.
+                if self.auto_skips(&kind) {
+                    self.settings.playback.auto_skip.retain(|k| *k != kind);
+                    self.ctx.auto_skip.retain(|k| *k != kind);
+                } else {
+                    self.settings.playback.auto_skip.push(kind);
+                }
+            }
+            ui::RowAction::Theme => {
+                let mut names = vec![None];
+                names.extend(self.ui.themes.iter().cloned().map(Some));
+                let cur = names.iter().position(|n| *n == self.settings.theme.name).unwrap_or(0);
+                let next = names[(cur + 1) % names.len()].clone();
+                let mut overrides = self.overrides.clone();
+                overrides.retain(|o| !o.starts_with("theme.name="));
+                if let Some(n) = &next {
+                    overrides.push(format!("theme.name={n}"));
+                }
+                match config::load(self.profile_arg.as_deref(), &overrides, self.config_file.as_deref()) {
+                    Ok(s) => {
+                        self.settings.theme = s.theme;
+                        self.overrides = overrides;
+                    }
+                    Err(e) => self.say(Tone::Error, e),
+                }
+                if next.is_none() {
+                    self.settings.theme = config::Theme::default();
+                }
+            }
+            ui::RowAction::Glyphs => {
+                self.settings.ui.glyphs = match self.settings.ui.glyphs {
+                    config::Glyphs::Unicode => config::Glyphs::Ascii,
+                    config::Glyphs::Ascii => config::Glyphs::Unicode,
+                };
+            }
+            ui::RowAction::Controls => {
+                self.settings.ui.controls = match self.settings.ui.controls {
+                    Controls::OnInput => Controls::Always,
+                    Controls::Always => Controls::Hidden,
+                    Controls::Hidden => Controls::OnInput,
+                };
+            }
+            ui::RowAction::Thumbnails => self.settings.ui.thumbnails = !self.settings.ui.thumbnails,
+            ui::RowAction::FullTerminal => self.toggle_full(io),
+            ui::RowAction::Stats => self.open(MenuKind::Stats),
+        }
+        if let Some(m) = self.ui.menus.last_mut()
+            && m.kind == menu.kind
+        {
+            m.cursor = row;
+        }
+    }
+
+    fn suspend(&mut self, io: &mut Io<'_>) {
+        let was_paused = self.media.paused;
+        let _ = self.engine.command(&["set", "pause", "yes"]);
+        io.writer.sync();
+        if io.session.suspend().is_ok() {
+            // SAFETY: raising SIGSTOP on ourselves; execution resumes on SIGCONT.
+            unsafe { libc::raise(libc::SIGSTOP) };
+            let _ = io.session.resume();
+        }
+        if !was_paused {
+            let _ = self.engine.command(&["set", "pause", "no"]);
+        }
+        let _ = io.terminal.clear();
+        self.refresh_layout(io);
+    }
+
+    // ---- mouse -----------------------------------------------------------
+
+    fn on_mouse(&mut self, m: MouseEvent, io: &mut Io<'_>) -> bool {
+        if !self.settings.ui.mouse {
+            return false;
+        }
+        let (col, row) = (m.column, m.row);
+        let was_visible = self.controls_visible(Instant::now());
+        self.ui.hover = Some((col, row));
+        self.reveal();
+        let hit = self.ui.layout.hit(col, row);
+        match m.kind {
+            MouseEventKind::Moved => {
+                self.update_thumb(hit.as_ref(), col, io);
+                // A mouse move over video only matters when it reveals controls.
+                !was_visible
+                    || matches!(hit, Some(Hit::Timeline) | Some(Hit::Button(_)) | Some(Hit::MenuRow(_)))
+                    || self.ui.layout.hover_tip.is_some()
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                match hit {
+                    Some(Hit::Timeline) => {
+                        if let Some(t) = self.ui.layout.time_at(col, self.media.duration)
+                            && self.media.can_seek()
+                        {
+                            self.ui.scrub = Some(Scrub {
+                                target: t,
+                                last_sent: None,
+                            });
+                        }
+                    }
+                    Some(Hit::Button(id)) => self.run_action(id, io),
+                    Some(Hit::Skip) => self.skip(),
+                    Some(Hit::MenuRow(i)) => {
+                        if let Some(menu) = self.ui.menus.last_mut() {
+                            menu.cursor = i;
+                        }
+                        self.menu_activate(i, 0, io);
+                    }
+                    Some(Hit::MenuBack) => {
+                        self.ui.menus.pop();
+                    }
+                    Some(Hit::Panel) => {}
+                    Some(Hit::Video) | None => {
+                        if !self.ui.menus.is_empty() || self.ui.prompt.is_some() {
+                            self.ui.menus.clear();
+                            self.ui.prompt = None;
+                        } else {
+                            let double = self.ui.last_click.is_some_and(|(t, c, r)| {
+                                t.elapsed() < Duration::from_millis(350) && c == col && r == row
+                            });
+                            if double {
+                                // The first click paused; undo it and go full.
+                                self.async_cmd(&["cycle", "pause"]);
+                                self.toggle_full(io);
+                                self.ui.last_click = None;
+                            } else {
+                                self.async_cmd(&["cycle", "pause"]);
+                                self.ui.last_click = Some((Instant::now(), col, row));
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.ui.scrub.is_some() {
+                    if let Some(t) = self.ui.layout.time_at(col, self.media.duration) {
+                        let now = Instant::now();
+                        let send = self
+                            .ui
+                            .scrub
+                            .and_then(|s| s.last_sent)
+                            .is_none_or(|l| now.duration_since(l) > Duration::from_millis(90));
+                        if send {
+                            self.async_cmd(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
+                        }
+                        let last_sent = if send {
+                            Some(now)
+                        } else {
+                            self.ui.scrub.and_then(|s| s.last_sent)
+                        };
+                        self.ui.scrub = Some(Scrub { target: t, last_sent });
+                    }
+                    self.update_thumb(Some(&Hit::Timeline), col, io);
+                }
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(s) = self.ui.scrub.take() {
+                    self.seek_to(s.target);
+                }
+                true
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = matches!(m.kind, MouseEventKind::ScrollUp);
+                match hit {
+                    Some(Hit::MenuRow(_)) | Some(Hit::Panel) | Some(Hit::MenuBack) => {
+                        if let Some(menu) = self.ui.menus.last_mut() {
+                            if up {
+                                menu.scroll = menu.scroll.saturating_sub(1)
+                            } else {
+                                menu.scroll += 1
+                            }
+                        }
+                    }
+                    Some(Hit::Timeline) => self.seek_by(if up {
+                        self.settings.playback.seek
+                    } else {
+                        -self.settings.playback.seek
+                    }),
+                    _ => self.run_action(if up { ActionId::VolumeUp } else { ActionId::VolumeDown }, io),
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ---- thumbnails ------------------------------------------------------
+
+    fn update_thumb(&mut self, hit: Option<&Hit>, col: u16, io: &mut Io<'_>) {
+        let over = matches!(hit, Some(Hit::Timeline)) && self.settings.ui.thumbnails && self.media.can_seek();
+        let time = if over {
+            self.ui.layout.time_at(col, self.media.duration)
+        } else {
+            None
+        };
+        match time {
+            Some(t) => {
+                // Quantize so small moves reuse the picture in flight.
+                let dur = self.media.duration.unwrap_or(1.0);
+                let q = (dur / 400.0).max(1.0);
+                let t = (t / q).round() * q;
+                let asked = self.ui.thumb_asked.map(|a| a.0);
+                if asked != Some(t) {
+                    let (w, h) = ui::thumb_size(self);
+                    let Some(thumbs) = self.preview_worker() else { return };
+                    thumbs.request(t, w, h);
+                    self.ui.thumb_asked = Some((t, Instant::now()));
+                }
+            }
+            None => {
+                if self.ui.thumb_asked.take().is_some() || self.ui.thumb_shown.take().is_some() {
+                    if let Some(w) = &self.previews.worker {
+                        w.cancel();
+                    }
+                    let mut out = Vec::new();
+                    kitty::delete_image(&mut out, render::THUMB_ID);
+                    let _ = io.writer.sender().send(Out::Text(out));
+                }
+            }
+        }
+    }
+
+    /// The decoder for the item playing now, started on demand.
+    fn preview_worker(&mut self) -> Option<&Thumbnailer> {
+        let path = self.media.path.clone();
+        if path.is_empty() || path == "-" || path.starts_with("fd://") {
+            return None;
+        }
+        if self.previews.worker.is_none() || self.previews.source != path {
+            self.previews.worker = None;
+            let p = &self.previews;
+            let w = Thumbnailer::spawn(path.clone(), p.options.clone(), self.ctx.headers.clone(), p.tx.clone()).ok()?;
+            self.previews.worker = Some(w);
+            self.previews.source = path;
+        }
+        self.previews.worker.as_ref()
+    }
+
+    fn show_thumb(&mut self, t: Thumb, io: &mut Io<'_>) {
+        // A picture from the previous item's decoder is stale.
+        if t.source != self.previews.source {
+            return;
+        }
+        let Some((asked, _)) = self.ui.thumb_asked else { return };
+        if (asked - t.time).abs() > 0.01 {
+            return;
+        }
+        let Some(place) = ui::thumb_place(self, t.width, t.height) else {
+            return;
+        };
+        self.ui.thumb_shown = Some(t.time);
+        let frame = Frame {
+            width: t.width,
+            height: t.height,
+            pixels: FramePixels::Bytes(t.pixels),
+            place,
+            z: 10,
+            image_id: render::THUMB_ID,
+        };
+        io.writer.frames().put(frame);
+    }
+
+    // ---- drawing ---------------------------------------------------------
+
+    fn refresh_layout(&mut self, io: &mut Io<'_>) {
+        if let Ok(s) = term::size(io.tty) {
+            self.ui.size = s;
+        }
+        self.ui.layout = ui::layout(self, Instant::now());
+        let v = self.ui.layout.video_px;
+        io.renderer.set_target(Target {
+            width: v.2,
+            height: v.3,
+            place: ui::pixel_place(self.ui.size, v.0, v.1),
+            visible: v.2 > 0 && v.3 > 0,
+        });
+    }
+
+    fn draw(&mut self, io: &mut Io<'_>) -> anyhow::Result<()> {
+        let now = Instant::now();
+        // A preview belongs to the visible timeline; it goes when that hides.
+        if !self.controls_visible(now) {
+            self.ui.hover = None;
+            self.update_thumb(None, 0, io);
+        }
+        // The preview target is computed here so Enter commits what was shown.
+        self.ui.prompt_target = self
+            .ui
+            .prompt
+            .as_ref()
+            .and_then(|ed| Some((ed.text.clone(), self.preview(&ed.text).ok()?.1?)));
+        let layout = ui::layout(self, now);
+        let before = self.ui.layout.video_px;
+        self.ui.layout = layout;
+        if self.ui.layout.video_px != before {
+            self.refresh_layout(io);
+        }
+        let app = &*self;
+        io.terminal.draw(|f| ui::draw(f, app, &app.ui.layout))?;
+        Ok(())
+    }
+}
+
+/// Drop query strings from URLs so signed links never reach a log or screen.
+pub fn redact(text: &str) -> String {
+    text.split(' ')
+        .map(|w| {
+            if (w.starts_with("http://") || w.starts_with("https://")) && w.contains('?') {
+                format!("{}?…", &w[..w.find('?').unwrap_or(w.len())])
+            } else {
+                w.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_names_match_binding_names() {
+        let k = |code, m| KeyEvent::new(code, m);
+        assert_eq!(key_name(&k(KeyCode::Char(' '), KeyModifiers::NONE)).unwrap(), "space");
+        assert_eq!(key_name(&k(KeyCode::Char('H'), KeyModifiers::SHIFT)).unwrap(), "H");
+        assert_eq!(key_name(&k(KeyCode::Left, KeyModifiers::SHIFT)).unwrap(), "shift-left");
+        assert_eq!(
+            key_name(&k(KeyCode::Char('C'), KeyModifiers::CONTROL)).unwrap(),
+            "ctrl-c"
+        );
+        assert_eq!(key_name(&k(KeyCode::Tab, KeyModifiers::NONE)).unwrap(), "tab");
+    }
+
+    #[test]
+    fn chapter_titles_become_skip_kinds() {
+        assert_eq!(skip_kind("Opening"), Some("opening"));
+        assert_eq!(skip_kind("OP"), Some("opening"));
+        assert_eq!(skip_kind("Ending Credits"), Some("ending"));
+        assert_eq!(skip_kind("Part A"), None);
+        assert_eq!(skip_kind("Episode"), None);
+    }
+
+    #[test]
+    fn redaction_hides_signed_queries() {
+        assert_eq!(
+            redact("open https://cdn.x/v.m3u8?token=abc failed"),
+            "open https://cdn.x/v.m3u8?… failed"
+        );
+        assert_eq!(redact("plain text"), "plain text");
+    }
+}

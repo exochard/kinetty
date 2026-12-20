@@ -1,0 +1,282 @@
+//! The render thread. It owns libmpv's render context, renders a frame when
+//! mpv signals one (or the target rectangle changes), and hands the pixels to
+//! the writer. It never calls the ordinary client API, so a slow command on
+//! the main thread cannot stall video.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::kitty::{self, Frame, FramePixels, Placement, SharedFrame, Transport};
+use crate::mpv::{Mpv, RenderContext};
+use crate::term::FrameSender;
+
+pub const VIDEO_IDS: [u32; 2] = [1, 2];
+pub const THUMB_ID: u32 = 3;
+pub const IMAGE_IDS: [u32; 3] = [1, 2, THUMB_ID];
+/// Below cell backgrounds, so panels drawn over the video hide it.
+pub const VIDEO_Z: i32 = -1_073_741_825;
+
+/// The rectangle the main loop wants video drawn into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Target {
+    pub width: u32,
+    pub height: u32,
+    pub place: Placement,
+    /// Hidden while a full-screen overlay covers the picture.
+    pub visible: bool,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub frames: AtomicU64,
+    pub render_us: AtomicU64,
+    /// Set after shared memory failed and frames went inline instead.
+    pub fell_back: AtomicBool,
+    /// A persistent render failure the viewer must hear about.
+    pub failure: Mutex<Option<String>>,
+    /// Rendering on the GPU through OpenGL.
+    pub gpu: AtomicBool,
+    /// Why the GPU renderer could not start, when it could not.
+    pub gpu_failure: Mutex<Option<String>>,
+}
+
+pub struct Renderer {
+    target: Arc<Mutex<(Target, u64)>>,
+    stop: Arc<AtomicBool>,
+    signal: Arc<crate::mpv::UpdateSignal>,
+    handle: Option<JoinHandle<()>>,
+    pub stats: Arc<Stats>,
+}
+
+impl Renderer {
+    pub fn spawn(mpv: Arc<Mpv>, transport: Transport, out: FrameSender) -> Result<Self, crate::mpv::Error> {
+        let target = Arc::new(Mutex::new((Target::default(), 0u64)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Stats::default());
+        // The GL context belongs to the thread that renders, so the render
+        // context is made there and only its signal comes back.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let handle = {
+            let (target, stop, stats) = (target.clone(), stop.clone(), stats.clone());
+            std::thread::Builder::new()
+                .name("render".into())
+                .spawn(move || {
+                    let ctx = match open_context(mpv, &stats) {
+                        Ok(ctx) => ctx,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(ctx.signal()));
+                    render_loop(ctx, transport, out, target, stop, stats)
+                })
+                .map_err(|e| crate::mpv::Error {
+                    context: "render thread".into(),
+                    message: e.to_string(),
+                })?
+        };
+        let signal = ready_rx.recv().map_err(|_| crate::mpv::Error {
+            context: "render thread".into(),
+            message: "stopped before rendering".into(),
+        })??;
+        Ok(Renderer {
+            target,
+            stop,
+            signal,
+            handle: Some(handle),
+            stats,
+        })
+    }
+
+    pub fn set_target(&self, t: Target) {
+        let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 != t {
+            guard.0 = t;
+            guard.1 += 1;
+            drop(guard);
+            self.signal.notify();
+        }
+    }
+
+    /// Stop the thread and free the render context. Must run before the
+    /// last `Arc<Mpv>` is dropped.
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.signal.notify();
+        if let Some(h) = self.handle.take()
+            && h.join().is_err()
+        {
+            eprintln!("kinetty: the render thread panicked");
+        }
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The GPU renderer when a headless OpenGL context opens, else software.
+/// KINETTY_RENDERER=software keeps to the software one.
+fn open_context(mpv: Arc<Mpv>, stats: &Stats) -> Result<RenderContext, crate::mpv::Error> {
+    let wanted_gpu = std::env::var("KINETTY_RENDERER").map_or(true, |v| v != "software");
+    if wanted_gpu {
+        match crate::gl::Surface::new().and_then(|s| RenderContext::new_gl(mpv.clone(), s).map_err(|e| e.to_string())) {
+            Ok(ctx) => {
+                stats.gpu.store(true, Ordering::SeqCst);
+                return Ok(ctx);
+            }
+            Err(e) => {
+                crate::text::trace(&format!("GPU renderer unavailable ({e}); rendering in software"));
+                *stats.gpu_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+            }
+        }
+    }
+    RenderContext::new_sw(mpv)
+}
+
+/// Consecutive failures before the viewer is told the picture stopped.
+const FAILURES_BEFORE_REPORT: u32 = 12;
+
+fn render_loop(
+    mut ctx: RenderContext,
+    mut transport: Transport,
+    out: FrameSender,
+    target: Arc<Mutex<(Target, u64)>>,
+    stop: Arc<AtomicBool>,
+    stats: Arc<Stats>,
+) {
+    let mut signal = ctx.signal();
+    let mut seen_gen = 0u64;
+    let mut flip = 0usize;
+    let mut failures = 0u32;
+    let mut scratch: Vec<u8> = Vec::new();
+    while !stop.load(Ordering::SeqCst) {
+        signal.wait(Duration::from_millis(250));
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let new_frame = ctx.frame_ready();
+        let (t, generation) = *target.lock().unwrap_or_else(|e| e.into_inner());
+        let resized = generation != seen_gen;
+        if !(new_frame || resized) || !t.visible || t.width == 0 || t.height == 0 {
+            if resized {
+                seen_gen = generation;
+            }
+            continue;
+        }
+        seen_gen = generation;
+        let stride = t.width as usize * 4;
+        let len = stride * t.height as usize;
+        let started = Instant::now();
+        let pixels = match transport {
+            Transport::SharedMemory => match render_shared(&mut ctx, t, stride, len) {
+                Ok(p) => Ok(p),
+                Err(Fault::Memory(e)) => {
+                    // Shared memory ran out or is refused: the terminal can
+                    // still take the same frame inline.
+                    transport = Transport::Direct;
+                    stats.fell_back.store(true, Ordering::SeqCst);
+                    crate::text::trace(&format!("shared memory failed ({e}); using direct transport"));
+                    seen_gen = 0;
+                    signal.notify();
+                    continue;
+                }
+                Err(Fault::Render(e)) => Err(e),
+            },
+            Transport::Direct => {
+                scratch.resize(len, 0);
+                match ctx.render(t.width, t.height, stride, &mut scratch) {
+                    Ok(()) => {
+                        kitty::make_opaque(&mut scratch);
+                        Ok(FramePixels::Bytes(scratch.clone()))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        };
+        let pixels = match pixels {
+            Ok(p) => {
+                if failures >= FAILURES_BEFORE_REPORT {
+                    *stats.failure.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                failures = 0;
+                p
+            }
+            // A GL context that opened but cannot draw will not start to; the
+            // software renderer takes over for the rest of the session.
+            Err(e) if ctx.is_gpu() => {
+                crate::text::trace(&format!("GPU rendering failed ({e}); rendering in software"));
+                let mpv = ctx.mpv();
+                drop(ctx);
+                ctx = match RenderContext::new_sw(mpv) {
+                    Ok(c) => c,
+                    Err(sw) => {
+                        *stats.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(sw.to_string());
+                        return;
+                    }
+                };
+                stats.gpu.store(false, Ordering::SeqCst);
+                *stats.gpu_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                signal = ctx.signal();
+                seen_gen = 0;
+                continue;
+            }
+            Err(e) => {
+                failures += 1;
+                if failures == FAILURES_BEFORE_REPORT {
+                    *stats.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                }
+                // Retry on the next update instead of spinning.
+                std::thread::sleep(Duration::from_millis(50));
+                seen_gen = 0;
+                continue;
+            }
+        };
+        stats
+            .render_us
+            .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        stats.frames.fetch_add(1, Ordering::Relaxed);
+        flip ^= 1;
+        let frame = Frame {
+            width: t.width,
+            height: t.height,
+            pixels,
+            place: t.place,
+            z: VIDEO_Z,
+            image_id: VIDEO_IDS[flip],
+        };
+        if !out.put(frame) {
+            break;
+        }
+    }
+}
+
+enum Fault {
+    Memory(String),
+    Render(String),
+}
+
+fn render_shared(ctx: &mut RenderContext, t: Target, stride: usize, len: usize) -> Result<FramePixels, Fault> {
+    let shm = SharedFrame::create(len).map_err(|e| Fault::Memory(e.to_string()))?;
+    let mut map = match shm.map() {
+        Ok(m) => m,
+        Err(e) => {
+            shm.unlink();
+            return Err(Fault::Memory(e.to_string()));
+        }
+    };
+    let bytes = map.bytes();
+    if let Err(e) = ctx.render(t.width, t.height, stride, bytes) {
+        drop(map);
+        shm.unlink();
+        return Err(Fault::Render(e.to_string()));
+    }
+    kitty::make_opaque(bytes);
+    drop(map);
+    Ok(FramePixels::Shared(shm))
+}

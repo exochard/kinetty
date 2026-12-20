@@ -1,0 +1,580 @@
+//! The player against a fake terminal: a PTY whose master side answers the
+//! Kitty graphics query the way kitty does. Media comes from libavfilter
+//! test sources, so no fixture files are needed.
+
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_kinetty");
+const SOURCE: &str = "av://lavfi:testsrc2=size=320x180:rate=25:duration=30";
+
+/// A seekable clip with video, audio and two chapters, made once per run.
+fn clip(seconds: u32) -> String {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fixture-{seconds}s.mkv"));
+    if !path.exists() {
+        let tag = format!("{:?}", std::thread::current().id()).replace(['(', ')'], "");
+        let chapters = path.with_extension(format!("ffmeta-{tag}"));
+        std::fs::write(
+            &chapters,
+            format!(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=2\ntitle=Opening\n[CHAPTER]\nTIMEBASE=1/1\nSTART=2\nEND={seconds}\ntitle=Part A\n"),
+        )
+        .unwrap();
+        // Tests run in parallel and may build the same clip at once; each writes
+        // its own file and the last rename wins with identical content.
+        let tmp = path.with_extension(format!("part-{tag}.mkv"));
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size=320x180:rate=25:duration={seconds}"))
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency=440:duration={seconds}"))
+            .arg("-i")
+            .arg(&chapters)
+            .args([
+                "-map_metadata",
+                "2",
+                "-map_chapters",
+                "2",
+                "-c:v",
+                "ffv1",
+                "-g",
+                "25",
+                "-c:a",
+                "flac",
+            ])
+            .arg(&tmp)
+            .status()
+            .expect("ffmpeg is needed for the seekable fixtures");
+        assert!(ok.success());
+        std::fs::rename(&tmp, &path).unwrap();
+    }
+    path.to_str().unwrap().to_string()
+}
+
+struct Term {
+    master: std::fs::File,
+    slave: OwnedFd,
+    out: Arc<Mutex<Vec<u8>>>,
+    child: Child,
+    dir: PathBuf,
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    dir
+}
+
+fn termios(fd: &OwnedFd) -> (u32, u32, u32) {
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::tcgetattr(fd.as_raw_fd(), &mut t) }, 0);
+    (t.c_iflag, t.c_oflag, t.c_lflag)
+}
+
+impl Term {
+    fn spawn(name: &str, kitty: bool, args: &[&str], stdin: Stdio, env: &[(&str, &str)]) -> Term {
+        let dir = scratch(name);
+        let (mut m, mut s) = (0, 0);
+        let ws = libc::winsize {
+            ws_row: 40,
+            ws_col: 120,
+            ws_xpixel: 1200,
+            ws_ypixel: 800,
+        };
+        assert_eq!(
+            unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) },
+            0
+        );
+        let master = unsafe { std::fs::File::from_raw_fd(m) };
+        let slave = unsafe { OwnedFd::from_raw_fd(s) };
+        let slave_raw = slave.as_raw_fd();
+        let mut cmd = Command::new(BIN);
+        cmd.args(args)
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env_remove("NO_COLOR")
+            .env_remove("SSH_CONNECTION")
+            .env("KINETTY_NO_SHM", "1");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 || libc::ioctl(slave_raw, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().unwrap();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut reader = master.try_clone().unwrap();
+            let mut writer = master.try_clone().unwrap();
+            let out = out.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 65536];
+                let mut scanned = 0usize;
+                loop {
+                    let n = match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    let mut o = out.lock().unwrap();
+                    o.extend_from_slice(&buf[..n]);
+                    // Answer each new DA1 probe: graphics OK (no shm), then DA1.
+                    let from = scanned.saturating_sub(2);
+                    let probes = o[from..].windows(3).filter(|w| w == b"\x1b[c").count();
+                    scanned = o.len();
+                    drop(o);
+                    for _ in 0..probes {
+                        if kitty {
+                            let _ = writer.write_all(b"\x1b_Gi=2000001;OK\x1b\\");
+                        }
+                        let _ = writer.write_all(b"\x1b[?62;4c");
+                    }
+                }
+            });
+        }
+        Term {
+            master,
+            slave,
+            out,
+            child,
+            dir,
+        }
+    }
+
+    fn output(&self) -> String {
+        String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
+    }
+
+    fn wait_for(&self, needle: &str, limit: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            let found = self
+                .out
+                .lock()
+                .unwrap()
+                .windows(needle.len())
+                .any(|w| w == needle.as_bytes());
+            if found {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.master.write_all(bytes).unwrap();
+    }
+
+    fn wait_exit(&mut self, limit: Duration) -> Option<i32> {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                use std::os::unix::process::ExitStatusExt;
+                return status.code().or(status.signal().map(|s| 128 + s));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    fn stderr(&mut self) -> String {
+        let mut s = String::new();
+        self.child.stderr.take().unwrap().read_to_string(&mut s).unwrap();
+        s
+    }
+
+    fn stdout(&mut self) -> String {
+        let mut s = String::new();
+        self.child.stdout.take().unwrap().read_to_string(&mut s).unwrap();
+        s
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const QUIET: [&str; 4] = ["--set", "engine.options.ao=null", "--set", "engine.options.hwdec=no"];
+
+fn args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+    let mut v: Vec<&str> = QUIET.to_vec();
+    v.extend_from_slice(extra);
+    v
+}
+
+#[test]
+fn refuses_a_terminal_without_graphics_and_restores_it() {
+    let mut t = Term::spawn("nographics", false, &args(&[SOURCE]), Stdio::null(), &[]);
+    let before = termios(&t.slave);
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
+    let err = t.stderr();
+    assert!(err.contains("Kitty graphics"), "{err}");
+    assert!(err.contains("windowed player"), "recovery hint missing: {err}");
+    assert_eq!(termios(&t.slave), before);
+    assert!(t.output().ends_with("\x1b[?1049l"), "screen not restored");
+    assert_eq!(t.stdout(), "");
+}
+
+#[test]
+fn plays_quits_and_leaves_the_terminal_as_found() {
+    let mut t = Term::spawn("quit", true, &args(&[SOURCE]), Stdio::null(), &[]);
+    let before = termios(&t.slave);
+    assert!(
+        t.wait_for("\x1b_Ga=T,f=32", Duration::from_secs(10)),
+        "no frame: {:?}",
+        t.output().get(..300)
+    );
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    let out = t.output();
+    let tail = &out[out.rfind("\x1b_Ga=d").expect("images deleted on exit")..];
+    assert!(tail.contains("\x1b[?1003l") && tail.contains("\x1b[?25h") && tail.ends_with("\x1b[?1049l"));
+    assert_eq!(termios(&t.slave), before);
+    assert_eq!(t.stdout(), "", "stdout must stay clean for callers");
+}
+
+#[test]
+fn the_prompt_keeps_q_and_enter_sends_one_seek() {
+    let dir = scratch("prompt-trace");
+    let trace = dir.join("trace.txt");
+    let trace_s = trace.to_str().unwrap().to_string();
+    let media = clip(30);
+    let mut t = Term::spawn(
+        "prompt",
+        true,
+        &args(&[&media]),
+        Stdio::null(),
+        &[("KINETTY_TRACE", &trace_s)],
+    );
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    t.send(b" ");
+    std::thread::sleep(Duration::from_millis(400));
+    t.send(b":seek +5q");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        t.wait_exit(Duration::from_millis(10)),
+        None,
+        "q in the prompt quit playback"
+    );
+    t.send(b"\x1b");
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b":seek +5\r");
+    std::thread::sleep(Duration::from_millis(500));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    let log = std::fs::read_to_string(&trace).unwrap();
+    let seeks: Vec<&str> = log.lines().filter(|l| l.starts_with("seek ")).collect();
+    assert_eq!(seeks.len(), 1, "{log}");
+    assert!(seeks[0].ends_with(" absolute"), "{log}");
+    assert_eq!(log.lines().filter(|l| *l == "cycle pause").count(), 1, "{log}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_signal_ends_playback_and_restores_the_terminal() {
+    let mut t = Term::spawn("signal", true, &args(&[SOURCE]), Stdio::null(), &[]);
+    let before = termios(&t.slave);
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    unsafe { libc::kill(t.child.id() as i32, libc::SIGTERM) };
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(130));
+    assert_eq!(termios(&t.slave), before);
+    assert!(t.output().ends_with("\x1b[?1049l"));
+}
+
+#[test]
+fn media_on_stdin_with_keys_from_the_terminal() {
+    let dir = scratch("stdin-media");
+    let clip = dir.join("clip.mkv");
+    let made = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=20",
+            "-c:v",
+            "ffv1",
+        ])
+        .arg(&clip)
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        eprintln!("ffmpeg unavailable; skipping the stdin case");
+        return;
+    }
+    let mut t = Term::spawn("stdin", true, &args(&["-"]), Stdio::piped(), &[]);
+    let mut stdin = t.child.stdin.take().unwrap();
+    let bytes = std::fs::read(&clip).unwrap();
+    let feeder = std::thread::spawn(move || stdin.write_all(&bytes).map_err(|e| e.kind()));
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    // The producer sees either a full write or a broken pipe, never a hang.
+    let fed = feeder.join().unwrap();
+    assert!(fed.is_ok() || fed == Err(std::io::ErrorKind::BrokenPipe), "{fed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn manifest(dir: &Path, source: &str, extra: &str) -> (PathBuf, PathBuf, std::os::unix::net::UnixListener) {
+    use std::os::unix::fs::PermissionsExt;
+    let sock = dir.join("events.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let result = dir.join("result.json");
+    let path = dir.join("session.json");
+    let body = format!(
+        r#"{{"contract":1,"source":"{source}","title":"Fixture","events":"{}","result":"{}",
+            "options":{{"ao":"null","hwdec":"no"}},
+            "skips":[{{"kind":"opening","start":1,"end":3}}],"next":true{extra}}}"#,
+        sock.display(),
+        result.display()
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (path, result, listener)
+}
+
+fn collect_events(listener: std::os::unix::net::UnixListener) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let reader = std::io::BufReader::new(stream);
+        use std::io::BufRead;
+        reader
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|l| serde_json::from_str(&l).ok())
+            .collect()
+    })
+}
+
+#[test]
+fn a_session_reports_events_and_a_result() {
+    let dir = scratch("session-quit");
+    let (path, result, listener) = manifest(&dir, &clip(30), "");
+    let events = collect_events(listener);
+    let mut t = Term::spawn(
+        "session",
+        true,
+        &["--session", path.to_str().unwrap()],
+        Stdio::null(),
+        &[],
+    );
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(2500));
+    t.send(b">");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&result).unwrap()).unwrap();
+    assert_eq!(r["reason"], "next");
+    assert!(r["position"].as_f64().unwrap() > 0.5, "{r}");
+    let ev = events.join().unwrap();
+    assert_eq!(ev[0]["event"], "hello");
+    assert_eq!(ev[0]["contract"], 1);
+    assert!(
+        ev.iter()
+            .any(|e| e["event"] == "progress" && e["duration"].as_f64().is_some_and(|d| (d - 30.0).abs() < 0.1)),
+        "{ev:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_session_that_plays_to_the_end_reports_eof_once_and_skips_on_request() {
+    let dir = scratch("session-eof");
+    let (path, result, listener) = manifest(&dir, &clip(5), r#","auto_skip":["opening"]"#);
+    let events = collect_events(listener);
+    let trace = dir.join("trace.txt");
+    let mut t = Term::spawn(
+        "session-eof-term",
+        true,
+        &["--session", path.to_str().unwrap()],
+        Stdio::null(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    let code = t.wait_exit(Duration::from_secs(15));
+    assert_eq!(code, Some(0), "{}", t.stderr());
+    let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&result).unwrap()).unwrap();
+    assert_eq!(r["reason"], "eof");
+    let log = std::fs::read_to_string(&trace).unwrap();
+    assert_eq!(log.lines().filter(|l| l.starts_with("seek 3.000")).count(), 1, "{log}");
+    assert!(
+        t.output().contains("Skipped opening"),
+        "the confirmed skip was not announced"
+    );
+    let ev = events.join().unwrap();
+    assert!(!ev.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_automatic_skip_on_a_stream_that_cannot_seek_is_not_announced() {
+    let dir = scratch("session-noseek");
+    let (path, result, listener) = manifest(&dir, "-", r#","auto_skip":["opening"]"#);
+    let events = collect_events(listener);
+    let trace = dir.join("trace.txt");
+    let mut t = Term::spawn(
+        "session-noseek-term",
+        true,
+        &["--session", path.to_str().unwrap()],
+        Stdio::piped(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    let mut stdin = t.child.stdin.take().unwrap();
+    let bytes = std::fs::read(clip(5)).unwrap();
+    let feeder = std::thread::spawn(move || {
+        let _ = stdin.write_all(&bytes);
+    });
+    let code = t.wait_exit(Duration::from_secs(15));
+    assert_eq!(code, Some(0), "{}", t.stderr());
+    let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&result).unwrap()).unwrap();
+    assert_eq!(r["reason"], "eof");
+    let log = std::fs::read_to_string(&trace).unwrap_or_default();
+    assert!(!log.lines().any(|l| l.starts_with("seek ")), "{log}");
+    let screen = t.output();
+    assert!(
+        !screen.contains("Skipped") && !screen.contains("cannot seek"),
+        "a skip was claimed"
+    );
+    let _ = feeder.join();
+    let _ = events.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_incompatible_caller_is_refused_before_the_terminal_is_touched() {
+    let dir = scratch("session-v2");
+    let path = dir.join("session.json");
+    std::fs::write(&path, r#"{"contract":2,"source":"x","result":"/tmp/x"}"#).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut t = Term::spawn("v2", true, &["--session", path.to_str().unwrap()], Stdio::null(), &[]);
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
+    assert!(t.stderr().contains("contract 2"));
+    assert_eq!(t.output(), "", "the screen was touched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capabilities_name_the_contract() {
+    let out = Command::new(BIN).arg("--capabilities").output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["contract"], 1);
+    assert!(v["features"].as_array().unwrap().iter().any(|f| f == "result-file"));
+}
+
+/// Serve a directory over HTTP/1.1 on loopback, one thread per connection.
+fn serve(dir: PathBuf) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let dir = dir.clone();
+            let counter = counter.clone();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut stream = stream;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .trim_start_matches('/')
+                        .to_string();
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                    }
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = std::fs::read(dir.join(path.split('?').next().unwrap_or(""))).ok();
+                    let (status, body) = match body {
+                        Some(b) => ("200 OK", b),
+                        None => ("404 Not Found", Vec::new()),
+                    };
+                    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", body.len());
+                    if stream
+                        .write_all(head.as_bytes())
+                        .and_then(|_| stream.write_all(&body))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (base, hits)
+}
+
+#[test]
+fn plays_hls_from_a_local_server() {
+    let dir = scratch("hls-fixture");
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=12",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=12",
+        ])
+        .args([
+            "-c:v",
+            "mpeg2video",
+            "-g",
+            "25",
+            "-c:a",
+            "mp2",
+            "-f",
+            "hls",
+            "-hls_time",
+            "2",
+            "-hls_playlist_type",
+            "vod",
+        ])
+        .arg(dir.join("index.m3u8"))
+        .status();
+    if !ok.is_ok_and(|s| s.success()) {
+        eprintln!("ffmpeg cannot write HLS here; skipping");
+        return;
+    }
+    let (base, hits) = serve(dir.clone());
+    let url = format!("{base}/index.m3u8");
+    let mut t = Term::spawn("hls", true, &args(&[&url]), Stdio::null(), &[]);
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)), "no frame from HLS");
+    t.send(b"l");
+    std::thread::sleep(Duration::from_millis(800));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert!(
+        hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "playlist and a segment were fetched"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

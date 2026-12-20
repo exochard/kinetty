@@ -1,0 +1,363 @@
+//! The caller contract, version 1. A trusted local program (for example a
+//! media browser) writes a private manifest, opens a Unix socket for events
+//! and reads one result file that appears atomically when playback ends.
+//!
+//! The player never runs anything the manifest names and never logs its
+//! headers or source URL.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+pub const CONTRACT: u32 = 1;
+
+/// Printed by `--capabilities`; callers check it before starting a stream.
+pub fn capabilities() -> serde_json::Value {
+    serde_json::json!({
+        "name": "kinetty",
+        "version": env!("CARGO_PKG_VERSION"),
+        "contract": CONTRACT,
+        "features": ["manifest", "events-socket", "result-file", "skips", "chapters", "qualities",
+                     "external-audio", "external-subs", "headers", "previous-next", "sharpen"],
+    })
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SubFile {
+    pub path: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Skip {
+    /// "opening", "ending", "recap", "preview" or any other word.
+    pub kind: String,
+    pub start: f64,
+    pub end: f64,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Quality {
+    pub label: String,
+    #[serde(default)]
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChapterMark {
+    pub title: String,
+    pub time: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub contract: u32,
+    pub source: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub audio_files: Vec<String>,
+    #[serde(default)]
+    pub sub_files: Vec<SubFile>,
+    #[serde(default)]
+    pub start: Option<f64>,
+    #[serde(default)]
+    pub sub_delay: Option<f64>,
+    #[serde(default)]
+    pub chapters: Vec<ChapterMark>,
+    #[serde(default)]
+    pub skips: Vec<Skip>,
+    /// Kinds the caller wants skipped without asking.
+    #[serde(default)]
+    pub auto_skip: Vec<String>,
+    #[serde(default)]
+    pub qualities: Vec<Quality>,
+    #[serde(default)]
+    pub previous: bool,
+    #[serde(default)]
+    pub next: bool,
+    #[serde(default)]
+    pub events: Option<PathBuf>,
+    pub result: PathBuf,
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+    #[serde(default)]
+    pub sharpen: Option<f64>,
+}
+
+#[derive(Debug)]
+pub enum ManifestError {
+    Read(std::io::Error),
+    Exposed(String),
+    Parse(String),
+    Contract(u32),
+    Invalid(String),
+}
+
+impl std::fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ManifestError::Read(e) => write!(f, "cannot read the session manifest: {e}"),
+            ManifestError::Exposed(why) => write!(f, "refusing the session manifest: {why}"),
+            ManifestError::Parse(e) => write!(f, "malformed session manifest: {e}"),
+            ManifestError::Contract(v) => {
+                write!(
+                    f,
+                    "the caller speaks contract {v}; this player speaks contract {CONTRACT}"
+                )
+            }
+            ManifestError::Invalid(why) => write!(f, "invalid session manifest: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ManifestError {}
+
+/// Options a caller may pass to the engine. Anything that would take the
+/// screen, input, scripting or launch a program stays with the player.
+fn caller_option_allowed(name: &str) -> bool {
+    let prefixes = ["sub-", "demuxer-", "cache", "audio-", "tls-", "stream-buffer"];
+    let exact = [
+        "ao",
+        "alang",
+        "slang",
+        "aid",
+        "sid",
+        "vid",
+        "hwdec",
+        "volume",
+        "speed",
+        "network-timeout",
+        "user-agent",
+        "referrer",
+        "force-media-title",
+        "deinterlace",
+        "video-sync",
+        "hr-seek",
+        "ytdl-format",
+        "sws-scaler",
+        "zimg-scaler",
+        "vf",
+        "af",
+        "start",
+        "pause",
+        "mute",
+    ];
+    (prefixes.iter().any(|p| name.starts_with(p)) || exact.contains(&name))
+        && crate::config::engine_option_conflict(name).is_none()
+}
+
+impl Manifest {
+    pub fn load(path: &Path) -> Result<Self, ManifestError> {
+        let meta = std::fs::metadata(path).map_err(ManifestError::Read)?;
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        if meta.uid() != uid {
+            return Err(ManifestError::Exposed("it belongs to another user".into()));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(ManifestError::Exposed("others can read it (use mode 0600)".into()));
+        }
+        let text = std::fs::read_to_string(path).map_err(ManifestError::Read)?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Self, ManifestError> {
+        // Check the version before the shape, so a newer caller gets a
+        // version message rather than an unknown-field one.
+        let probe: serde_json::Value = serde_json::from_str(text).map_err(|e| ManifestError::Parse(e.to_string()))?;
+        let version = probe.get("contract").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        if version != CONTRACT {
+            return Err(ManifestError::Contract(version));
+        }
+        let m: Manifest = serde_json::from_value(probe).map_err(|e| ManifestError::Parse(e.to_string()))?;
+        debug_assert_eq!(m.contract, CONTRACT);
+        if m.source.is_empty() {
+            return Err(ManifestError::Invalid("source is empty".into()));
+        }
+        for name in m.options.keys() {
+            if !caller_option_allowed(name) {
+                return Err(ManifestError::Invalid(format!(
+                    "option {name:?} is not accepted from a caller"
+                )));
+            }
+        }
+        for (k, v) in &m.headers {
+            let bad = |s: &str| s.contains(['\r', '\n']) || s.is_empty();
+            if bad(k) || v.contains(['\r', '\n']) || k.contains(':') {
+                return Err(ManifestError::Invalid("a header name or value is malformed".into()));
+            }
+        }
+        for s in &m.skips {
+            if !(s.start.is_finite() && s.end.is_finite() && s.end > s.start && s.start >= 0.0) {
+                return Err(ManifestError::Invalid(format!("skip {:?} has a bad range", s.kind)));
+            }
+        }
+        if let Some(v) = m.sharpen
+            && !(0.0..=1.0).contains(&v)
+        {
+            return Err(ManifestError::Invalid("sharpen must be between 0 and 1".into()));
+        }
+        Ok(m)
+    }
+}
+
+/// Why playback ended, as the caller sees it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EndKind {
+    /// The media played to its end.
+    Eof,
+    /// The viewer left playback.
+    Quit,
+    Next,
+    Previous,
+    /// A different quality was picked; the caller restarts at `position`.
+    Quality,
+    Error,
+    /// A signal or a lost terminal ended playback.
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Outcome {
+    pub contract: u32,
+    pub reason: EndKind,
+    pub position: Option<f64>,
+    pub duration: Option<f64>,
+    pub sub_delay: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Write the result through a temporary file and rename it into place, so
+/// the caller never reads half a result.
+pub fn write_result(path: &Path, outcome: &Outcome) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("result"),
+        std::process::id()
+    ));
+    let body = serde_json::to_vec(outcome).map_err(std::io::Error::other)?;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// The event channel to the caller. A caller that stops reading or goes
+/// away never blocks playback: writes are non-blocking and a failed write
+/// closes the channel.
+pub struct Events {
+    stream: Option<UnixStream>,
+}
+
+impl Events {
+    pub fn connect(path: Option<&Path>) -> Result<Self, String> {
+        let Some(path) = path else {
+            return Ok(Events { stream: None });
+        };
+        let stream = UnixStream::connect(path).map_err(|e| format!("cannot reach the caller's event socket: {e}"))?;
+        stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let mut ev = Events { stream: Some(stream) };
+        ev.send(&serde_json::json!({"event": "hello", "contract": CONTRACT, "pid": std::process::id()}));
+        Ok(ev)
+    }
+
+    pub fn send(&mut self, value: &serde_json::Value) {
+        let Some(s) = self.stream.as_mut() else { return };
+        let mut line = value.to_string();
+        line.push('\n');
+        if s.write_all(line.as_bytes()).is_err() {
+            self.stream = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"{"contract":1,"source":"http://127.0.0.1:1/v.m3u8","result":"/tmp/r.json"}"#;
+
+    #[test]
+    fn parses_minimal_and_full_manifests() {
+        let m = Manifest::parse(BASE).unwrap();
+        assert_eq!(m.source, "http://127.0.0.1:1/v.m3u8");
+        let full = r#"{"contract":1,"source":"a.mkv","result":"/r","title":"Ep 3","headers":{"Referer":"https://x/"},
+            "sub_files":[{"path":"s.ass","lang":"eng"}],"start":12.5,"sub_delay":0.2,
+            "skips":[{"kind":"opening","start":30,"end":120}],"auto_skip":["opening"],
+            "qualities":[{"label":"1080p","current":true},{"label":"720p"}],"next":true,
+            "options":{"sub-font":"IBM Plex Sans","alang":"jpn"},"sharpen":0.45}"#;
+        let m = Manifest::parse(full).unwrap();
+        assert_eq!(m.skips[0].end, 120.0);
+        assert!(m.next && !m.previous);
+    }
+
+    #[test]
+    fn version_mismatch_is_reported_before_shape() {
+        let err = Manifest::parse(r#"{"contract":2,"source":"a","result":"/r","future":1}"#).unwrap_err();
+        assert!(matches!(err, ManifestError::Contract(2)));
+    }
+
+    #[test]
+    fn refuses_options_that_take_over() {
+        for opt in ["vo", "script", "input-conf", "ytdl-path", "o", "include"] {
+            let text = BASE.replace("}", &format!(r#","options":{{"{opt}":"x"}}}}"#));
+            assert!(Manifest::parse(&text).is_err(), "{opt} accepted");
+        }
+        let text = BASE.replace("}", r#","headers":{"X":"a\r\nInjected: 1"}}"#);
+        assert!(Manifest::parse(&text).is_err());
+        let text = BASE.replace("}", r#","skips":[{"kind":"op","start":50,"end":10}]}"#);
+        assert!(Manifest::parse(&text).is_err());
+    }
+
+    #[test]
+    fn result_appears_whole() {
+        let dir = std::env::temp_dir().join(format!("tp-result-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("result.json");
+        let o = Outcome {
+            contract: 1,
+            reason: EndKind::Quit,
+            position: Some(61.5),
+            duration: Some(1420.0),
+            sub_delay: 0.1,
+            quality: None,
+            error: None,
+        };
+        write_result(&path, &o).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["reason"], "quit");
+        assert_eq!(v["position"], 61.5);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

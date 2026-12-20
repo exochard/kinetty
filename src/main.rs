@@ -1,0 +1,213 @@
+//! kinetty: video inside the terminal, decoded by libmpv and drawn
+//! with the Kitty graphics protocol. See ARCHITECTURE.md for the map.
+
+mod actions;
+mod app;
+mod command;
+mod config;
+mod engine;
+mod gl;
+mod kitty;
+mod mpv;
+mod render;
+mod session;
+mod term;
+mod text;
+mod thumbs;
+mod ui;
+
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+#[command(name = "kinetty", version, about = "Play video inside the terminal")]
+struct Cli {
+    /// Files, URLs or playlists to play; `-` reads standard input.
+    media: Vec<String>,
+    /// Play the session a caller described in a private manifest (contract 1).
+    #[arg(long, value_name = "MANIFEST", conflicts_with = "media")]
+    session: Option<PathBuf>,
+    /// Print the caller contract and features as JSON, then exit.
+    #[arg(long)]
+    capabilities: bool,
+    /// Settings profile to use.
+    #[arg(long)]
+    profile: Option<String>,
+    /// Settings file instead of the default one.
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Override a setting for this run, for example ui.glyphs=ascii.
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    set: Vec<String>,
+    /// Print the effective settings and where each came from.
+    #[arg(long)]
+    print_config: bool,
+    /// Print a sample settings file built from the defaults.
+    #[arg(long)]
+    sample_config: bool,
+    /// Check the terminal and the engine without playing anything.
+    #[arg(long)]
+    check: bool,
+    /// Start position, in seconds or [h:]m:s.
+    #[arg(long)]
+    start: Option<String>,
+    /// Title to show instead of the media's own.
+    #[arg(long)]
+    title: Option<String>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("kinetty: {e:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    if cli.capabilities {
+        println!("{}", session::capabilities());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cli.sample_config {
+        print!("{}", config::sample());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let settings = config::load(cli.profile.as_deref(), &cli.set, cli.config.as_deref()).map_err(anyhow::Error::msg)?;
+    if cli.print_config {
+        print_config(&settings);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cli.check {
+        return check();
+    }
+
+    let mut ctx = match &cli.session {
+        Some(path) => {
+            let m = session::Manifest::load(path)?;
+            app::Context::from_manifest(m).map_err(anyhow::Error::msg)?
+        }
+        None => {
+            if cli.media.is_empty() {
+                anyhow::bail!("nothing to play. Give a file, a URL or - for standard input (see --help).");
+            }
+            if cli.media.iter().any(|m| m == "-") && std::io::stdin().is_terminal() {
+                anyhow::bail!("`-` reads media from standard input, but standard input is the terminal.");
+            }
+            for m in &cli.media {
+                let looks_remote = m.contains("://");
+                if m != "-" && !looks_remote && !std::path::Path::new(m).exists() {
+                    anyhow::bail!("{m}: no such file");
+                }
+            }
+            app::Context::standalone(cli.media.clone())
+        }
+    };
+    if let Some(s) = &cli.start {
+        let secs = text::parse_clock(s).ok_or_else(|| anyhow::anyhow!("--start {s}: not a time"))?;
+        ctx.start = Some(secs);
+    }
+    if let Some(t) = &cli.title {
+        ctx.title = Some(text::clean(t));
+    }
+
+    let result_path = ctx.result.clone();
+    let outcome = match app::run(settings, ctx, cli.config.clone(), cli.profile.clone(), cli.set.clone()) {
+        Ok(o) => o,
+        Err(e) => {
+            if let Some(p) = &result_path {
+                let failed = session::Outcome {
+                    contract: session::CONTRACT,
+                    reason: session::EndKind::Error,
+                    position: None,
+                    duration: None,
+                    sub_delay: 0.0,
+                    quality: None,
+                    error: Some(app::redact(&format!("{e:#}"))),
+                };
+                if let Err(w) = session::write_result(p, &failed) {
+                    eprintln!("kinetty: could not write the result: {w}");
+                }
+            }
+            return Err(e);
+        }
+    };
+    if let Some(p) = &result_path {
+        session::write_result(p, &outcome).map_err(|e| anyhow::anyhow!("could not write the result: {e}"))?;
+    }
+    Ok(match outcome.reason {
+        session::EndKind::Error => {
+            if result_path.is_none()
+                && let Some(e) = &outcome.error
+            {
+                eprintln!("kinetty: {e}");
+            }
+            ExitCode::from(1)
+        }
+        session::EndKind::Cancelled => ExitCode::from(130),
+        _ => ExitCode::SUCCESS,
+    })
+}
+
+fn print_config(s: &config::Settings) {
+    println!("# effective settings; keys not listed come from the built-in defaults");
+    println!("profile = {:?}", s.profile);
+    for (key, origin) in &s.origins {
+        println!("{key:<28} from {origin}");
+    }
+    println!("\n{:#?}\n{:#?}\n{:#?}\n{:#?}", s.ui, s.theme, s.playback, s.subtitles);
+    let mut opts: Vec<_> = s.engine.options.keys().collect();
+    opts.sort();
+    println!("engine options: {opts:?} (values not shown)");
+    println!("\nkeys:");
+    for spec in actions::ACTIONS {
+        println!("  {:<18} {}", spec.name, s.keys.keys_for(spec.id).join(" "));
+    }
+}
+
+/// Probe what playback needs, without media: the terminal and libmpv.
+fn check() -> anyhow::Result<ExitCode> {
+    let (maj, min) = mpv::client_api_version();
+    println!("libmpv client API {maj}.{min}");
+    if maj != 2 {
+        println!("unsupported libmpv major version {maj}; this build needs 2.x");
+        return Ok(ExitCode::from(1));
+    }
+    let tty = match term::open_tty() {
+        Ok(t) => t,
+        Err(e) => {
+            println!("terminal: none ({e})");
+            return Ok(ExitCode::from(1));
+        }
+    };
+    let size = term::size(&tty)?;
+    let probe = {
+        let _session = term::Session::enter(&tty)?;
+        let mut t = tty.try_clone()?;
+        kitty::probe(&mut t, std::env::var_os("SSH_CONNECTION").is_none())
+    };
+    println!(
+        "terminal: {}x{} cells, {}x{} px",
+        size.cols, size.rows, size.px_w, size.px_h
+    );
+    match probe {
+        Ok(t) => {
+            println!("graphics: Kitty protocol, {t:?} transport");
+            if size.px_w == 0 {
+                println!("warning: the terminal reports no pixel size; video cannot be scaled");
+                return Ok(ExitCode::from(1));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            println!("graphics: {e}");
+            Ok(ExitCode::from(1))
+        }
+    }
+}

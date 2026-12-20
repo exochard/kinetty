@@ -1,0 +1,263 @@
+//! One registry of actions. Key bindings, the help screen and command-line
+//! completion all read it, so a remapped key shows up everywhere at once.
+
+use std::fmt;
+
+/// Something a binding can trigger. Parametrized steps come from settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ActionId {
+    TogglePause,
+    SeekBack,
+    SeekForward,
+    SeekBackLong,
+    SeekForwardLong,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    CycleAudio,
+    CycleSub,
+    SubDelayDown,
+    SubDelayUp,
+    ChapterPrev,
+    ChapterNext,
+    Previous,
+    Next,
+    Skip,
+    SpeedDown,
+    SpeedUp,
+    SpeedReset,
+    Tracks,
+    Settings,
+    Stats,
+    Help,
+    Command,
+    FullTerminal,
+    Back,
+    Quit,
+}
+
+pub struct Spec {
+    pub id: ActionId,
+    pub name: &'static str,
+    pub help: &'static str,
+    pub keys: &'static [&'static str],
+}
+
+/// The registry. Order is the order of the help screen.
+pub const ACTIONS: &[Spec] = &[
+    Spec {
+        id: ActionId::TogglePause,
+        name: "pause",
+        help: "Play or pause",
+        keys: &["space"],
+    },
+    Spec {
+        id: ActionId::SeekBack,
+        name: "seek-back",
+        help: "Seek back",
+        keys: &["h", "left"],
+    },
+    Spec {
+        id: ActionId::SeekForward,
+        name: "seek-forward",
+        help: "Seek forward",
+        keys: &["l", "right"],
+    },
+    Spec {
+        id: ActionId::SeekBackLong,
+        name: "seek-back-long",
+        help: "Seek back further",
+        keys: &["H", "shift-left"],
+    },
+    Spec {
+        id: ActionId::SeekForwardLong,
+        name: "seek-forward-long",
+        help: "Seek forward further",
+        keys: &["L", "shift-right"],
+    },
+    Spec {
+        id: ActionId::VolumeUp,
+        name: "volume-up",
+        help: "Volume up",
+        keys: &["k", "up"],
+    },
+    Spec {
+        id: ActionId::VolumeDown,
+        name: "volume-down",
+        help: "Volume down",
+        keys: &["j", "down"],
+    },
+    Spec {
+        id: ActionId::Mute,
+        name: "mute",
+        help: "Mute",
+        keys: &["m"],
+    },
+    Spec {
+        id: ActionId::CycleAudio,
+        name: "cycle-audio",
+        help: "Next audio track",
+        keys: &["a"],
+    },
+    Spec {
+        id: ActionId::CycleSub,
+        name: "cycle-sub",
+        help: "Next subtitles",
+        keys: &["s"],
+    },
+    Spec {
+        id: ActionId::SubDelayDown,
+        name: "sub-delay-down",
+        help: "Subtitles earlier",
+        keys: &["z"],
+    },
+    Spec {
+        id: ActionId::SubDelayUp,
+        name: "sub-delay-up",
+        help: "Subtitles later",
+        keys: &["x"],
+    },
+    Spec {
+        id: ActionId::ChapterPrev,
+        name: "chapter-prev",
+        help: "Previous chapter",
+        keys: &["["],
+    },
+    Spec {
+        id: ActionId::ChapterNext,
+        name: "chapter-next",
+        help: "Next chapter",
+        keys: &["]"],
+    },
+    Spec {
+        id: ActionId::Previous,
+        name: "previous",
+        help: "Previous item",
+        keys: &["<"],
+    },
+    Spec {
+        id: ActionId::Next,
+        name: "next",
+        help: "Next item",
+        keys: &[">"],
+    },
+    Spec {
+        id: ActionId::Skip,
+        name: "skip",
+        help: "Skip this part",
+        keys: &["tab"],
+    },
+    Spec {
+        id: ActionId::SpeedDown,
+        name: "speed-down",
+        help: "Slower",
+        keys: &["{"],
+    },
+    Spec {
+        id: ActionId::SpeedUp,
+        name: "speed-up",
+        help: "Faster",
+        keys: &["}"],
+    },
+    Spec {
+        id: ActionId::SpeedReset,
+        name: "speed-reset",
+        help: "Normal speed",
+        keys: &["backspace"],
+    },
+    Spec {
+        id: ActionId::Tracks,
+        name: "tracks",
+        help: "Audio and subtitles",
+        keys: &["t"],
+    },
+    Spec {
+        id: ActionId::Settings,
+        name: "settings",
+        help: "Settings",
+        keys: &["o"],
+    },
+    Spec {
+        id: ActionId::Stats,
+        name: "stats",
+        help: "Playback statistics",
+        keys: &["i"],
+    },
+    Spec {
+        id: ActionId::Help,
+        name: "help",
+        help: "Keys and commands",
+        keys: &["?"],
+    },
+    Spec {
+        id: ActionId::Command,
+        name: "command",
+        help: "Type a command",
+        keys: &[":"],
+    },
+    Spec {
+        id: ActionId::FullTerminal,
+        name: "full-terminal",
+        help: "Use the whole terminal",
+        keys: &["f"],
+    },
+    Spec {
+        id: ActionId::Back,
+        name: "back",
+        help: "Close the top layer",
+        keys: &["esc"],
+    },
+    Spec {
+        id: ActionId::Quit,
+        name: "quit",
+        help: "Quit",
+        keys: &["q"],
+    },
+];
+
+impl ActionId {
+    pub fn spec(self) -> &'static Spec {
+        ACTIONS
+            .iter()
+            .find(|s| s.id == self)
+            .expect("every ActionId has a registry entry (checked by a test)")
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        ACTIONS.iter().find(|s| s.name == name).map(|s| s.id)
+    }
+}
+
+impl fmt::Display for ActionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spec().name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn registry_is_complete_and_unique() {
+        let names: HashSet<_> = ACTIONS.iter().map(|s| s.name).collect();
+        assert_eq!(names.len(), ACTIONS.len());
+        let ids: HashSet<_> = ACTIONS.iter().map(|s| s.id).collect();
+        assert_eq!(ids.len(), ACTIONS.len());
+        for s in ACTIONS {
+            assert_eq!(ActionId::from_name(s.name), Some(s.id));
+            assert_eq!(s.id.spec().name, s.name);
+        }
+    }
+
+    #[test]
+    fn default_keys_do_not_collide() {
+        let mut seen = HashSet::new();
+        for s in ACTIONS {
+            for k in s.keys {
+                assert!(seen.insert(*k), "{k} bound twice");
+            }
+        }
+    }
+}

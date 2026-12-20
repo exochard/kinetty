@@ -1,0 +1,395 @@
+//! mpv as the playback engine: options, observed properties and the event
+//! thread that turns libmpv events into typed [`EngineEvent`]s.
+//!
+//! mpv owns the media clock. The rest of the program only displays the last
+//! observation it received here.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::thread::JoinHandle;
+
+use serde::Deserialize;
+
+use crate::mpv::{self, EndReason, Event, Mpv, PropKind, PropValue};
+
+/// A property the player watches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Watched {
+    Pause,
+    TimePos,
+    Duration,
+    Seeking,
+    Buffering,
+    Seekable,
+    Volume,
+    Mute,
+    Speed,
+    SubDelay,
+    AudioDelay,
+    Chapter,
+    Chapters,
+    Tracks,
+    Title,
+    Cache,
+    Width,
+    Height,
+    CacheSpeed,
+    Fps,
+    Hwdec,
+    Idle,
+    PlaylistPos,
+    PlaylistCount,
+    Path,
+}
+
+const WATCHED: [(Watched, &str, PropKind); 25] = [
+    (Watched::Pause, "pause", PropKind::Flag),
+    (Watched::TimePos, "time-pos", PropKind::Double),
+    (Watched::Duration, "duration", PropKind::Double),
+    (Watched::Seeking, "seeking", PropKind::Flag),
+    (Watched::Buffering, "paused-for-cache", PropKind::Flag),
+    (Watched::Seekable, "seekable", PropKind::Flag),
+    (Watched::Volume, "volume", PropKind::Double),
+    (Watched::Mute, "mute", PropKind::Flag),
+    (Watched::Speed, "speed", PropKind::Double),
+    (Watched::SubDelay, "sub-delay", PropKind::Double),
+    (Watched::AudioDelay, "audio-delay", PropKind::Double),
+    (Watched::Chapter, "chapter", PropKind::Double),
+    (Watched::Chapters, "chapter-list", PropKind::Text),
+    (Watched::Tracks, "track-list", PropKind::Text),
+    (Watched::Title, "media-title", PropKind::Text),
+    (Watched::Cache, "demuxer-cache-state", PropKind::Text),
+    (Watched::Width, "dwidth", PropKind::Double),
+    (Watched::Height, "dheight", PropKind::Double),
+    (Watched::CacheSpeed, "cache-speed", PropKind::Double),
+    (Watched::Fps, "estimated-vf-fps", PropKind::Double),
+    (Watched::Hwdec, "hwdec-current", PropKind::Text),
+    (Watched::Idle, "idle-active", PropKind::Flag),
+    (Watched::PlaylistPos, "playlist-pos", PropKind::Double),
+    (Watched::PlaylistCount, "playlist-count", PropKind::Double),
+    (Watched::Path, "path", PropKind::Text),
+];
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Chapter {
+    #[serde(default)]
+    pub title: String,
+    pub time: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Sub,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub id: i64,
+    pub kind: TrackKind,
+    pub title: String,
+    pub lang: String,
+    pub selected: bool,
+    pub external: bool,
+    pub codec: String,
+}
+
+impl Track {
+    /// Short human label: language and title, cleaned for display.
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.lang.is_empty() {
+            parts.push(self.lang.clone());
+        }
+        if !self.title.is_empty() && self.title != self.lang {
+            parts.push(self.title.clone());
+        }
+        if parts.is_empty() {
+            parts.push(format!("#{}", self.id));
+        }
+        crate::text::clean(&parts.join(" · "))
+    }
+}
+
+#[derive(Deserialize)]
+struct RawTrack {
+    id: i64,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
+    #[serde(default)]
+    selected: bool,
+    #[serde(default)]
+    external: bool,
+    #[serde(default)]
+    codec: Option<String>,
+}
+
+pub fn parse_tracks(json: &str) -> Vec<Track> {
+    let raw: Vec<RawTrack> = serde_json::from_str(json).unwrap_or_default();
+    raw.into_iter()
+        .filter_map(|t| {
+            let kind = match t.kind.as_str() {
+                "video" => TrackKind::Video,
+                "audio" => TrackKind::Audio,
+                "sub" => TrackKind::Sub,
+                _ => return None,
+            };
+            Some(Track {
+                id: t.id,
+                kind,
+                title: t.title.unwrap_or_default(),
+                lang: t.lang.unwrap_or_default(),
+                selected: t.selected,
+                external: t.external,
+                codec: t.codec.unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// Buffered ranges in media seconds.
+pub fn parse_cache(json: &str) -> Vec<(f64, f64)> {
+    #[derive(Deserialize)]
+    struct Range {
+        start: f64,
+        end: f64,
+    }
+    #[derive(Deserialize)]
+    struct State {
+        #[serde(rename = "seekable-ranges", default)]
+        ranges: Vec<Range>,
+    }
+    serde_json::from_str::<State>(json)
+        .map(|s| s.ranges.into_iter().map(|r| (r.start, r.end)).collect())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Prop {
+    Pause(bool),
+    Time(Option<f64>),
+    Duration(Option<f64>),
+    Seeking(bool),
+    Buffering(bool),
+    Seekable(bool),
+    Volume(f64),
+    Mute(bool),
+    Speed(f64),
+    SubDelay(f64),
+    AudioDelay(f64),
+    Chapter(Option<usize>),
+    Chapters(Vec<Chapter>),
+    Tracks(Vec<Track>),
+    Title(String),
+    Cached(Vec<(f64, f64)>),
+    Width(Option<f64>),
+    Height(Option<f64>),
+    CacheSpeed(f64),
+    Fps(Option<f64>),
+    Hwdec(String),
+    Idle(bool),
+    PlaylistPos(Option<usize>),
+    PlaylistCount(usize),
+    Path(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum EngineEvent {
+    Prop(Prop),
+    FileLoaded,
+    Restarted,
+    EndFile(EndReason),
+    Reply { id: u64, error: Option<String> },
+    Log(String),
+    Shutdown,
+}
+
+fn translate(which: Watched, value: PropValue) -> Option<Prop> {
+    let double = |v: &PropValue| match v {
+        PropValue::Double(d) => Some(*d),
+        _ => None,
+    };
+    let flag = |v: &PropValue| matches!(v, PropValue::Flag(true));
+    let text = |v: PropValue| match v {
+        PropValue::Text(t) => t,
+        _ => String::new(),
+    };
+    Some(match which {
+        Watched::Pause => Prop::Pause(flag(&value)),
+        Watched::TimePos => Prop::Time(double(&value)),
+        Watched::Duration => Prop::Duration(double(&value).filter(|d| *d > 0.0)),
+        Watched::Seeking => Prop::Seeking(flag(&value)),
+        Watched::Buffering => Prop::Buffering(flag(&value)),
+        Watched::Seekable => Prop::Seekable(flag(&value)),
+        Watched::Volume => Prop::Volume(double(&value)?),
+        Watched::Mute => Prop::Mute(flag(&value)),
+        Watched::Speed => Prop::Speed(double(&value)?),
+        Watched::SubDelay => Prop::SubDelay(double(&value).unwrap_or(0.0)),
+        Watched::AudioDelay => Prop::AudioDelay(double(&value).unwrap_or(0.0)),
+        Watched::Chapter => Prop::Chapter(double(&value).filter(|c| *c >= 0.0).map(|c| c as usize)),
+        Watched::Chapters => Prop::Chapters(serde_json::from_str(&text(value)).unwrap_or_default()),
+        Watched::Tracks => Prop::Tracks(parse_tracks(&text(value))),
+        Watched::Title => Prop::Title(crate::text::clean(&text(value))),
+        Watched::Cache => Prop::Cached(parse_cache(&text(value))),
+        Watched::Width => Prop::Width(double(&value)),
+        Watched::Height => Prop::Height(double(&value)),
+        Watched::CacheSpeed => Prop::CacheSpeed(double(&value).unwrap_or(0.0)),
+        Watched::Fps => Prop::Fps(double(&value)),
+        Watched::Hwdec => Prop::Hwdec(text(value)),
+        Watched::Idle => Prop::Idle(flag(&value)),
+        Watched::PlaylistPos => Prop::PlaylistPos(double(&value).filter(|p| *p >= 0.0).map(|p| p as usize)),
+        Watched::PlaylistCount => Prop::PlaylistCount(double(&value).unwrap_or(0.0).max(0.0) as usize),
+        Watched::Path => Prop::Path(text(value)),
+    })
+}
+
+/// Options every session starts with: no ambient configuration, scripts,
+/// OSC, OSD messages or built-in input. The player owns all of those.
+pub fn base_options() -> Vec<(String, String)> {
+    [
+        ("config", "no"),
+        ("load-scripts", "no"),
+        ("load-auto-profiles", "no"),
+        ("load-commands", "no"),
+        ("load-console", "no"),
+        ("load-context-menu", "no"),
+        ("load-positioning", "no"),
+        ("load-select", "no"),
+        ("load-stats-overlay", "no"),
+        ("osc", "no"),
+        ("input-default-bindings", "no"),
+        ("input-vo-keyboard", "no"),
+        ("input-terminal", "no"),
+        ("terminal", "no"),
+        ("osd-level", "0"),
+        ("osd-bar", "no"),
+        ("vo", "libmpv"),
+        ("hwdec", "auto-copy"),
+        ("idle", "yes"),
+        ("sub-auto", "fuzzy"),
+        ("sws-scaler", "lanczos"),
+        ("zimg-scaler", "spline36"),
+        // The GPU renderer's scaling and debanding, as a graphical mpv's
+        // high-quality profile; the software renderer ignores them.
+        ("profile", "high-quality"),
+        ("deband", "yes"),
+        ("dither-depth", "auto"),
+        ("ytdl", "yes"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect()
+}
+
+pub struct Engine {
+    pub mpv: Arc<Mpv>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Engine {
+    pub fn start<T: From<EngineEvent> + Send + 'static>(
+        options: &[(String, String)],
+        tx: Sender<T>,
+    ) -> Result<Self, mpv::Error> {
+        let mpv = Arc::new(Mpv::new(options)?);
+        for (i, (_, name, kind)) in WATCHED.iter().enumerate() {
+            mpv.observe(i as u64 + 1, name, *kind)?;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (mpv, stop) = (mpv.clone(), stop.clone());
+            std::thread::Builder::new()
+                .name("mpv-events".into())
+                .spawn(move || event_loop(&mpv, &stop, &tx))
+                .map_err(|e| mpv::Error {
+                    context: "event thread".into(),
+                    message: e.to_string(),
+                })?
+        };
+        Ok(Engine {
+            mpv,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// Stop the event thread. The core itself is destroyed when the last
+    /// `Arc<Mpv>` (this one, after the renderer's) goes away.
+    pub fn stop_events(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.mpv.wakeup();
+        if let Some(t) = self.thread.take()
+            && t.join().is_err()
+        {
+            eprintln!("kinetty: the mpv event thread panicked");
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop_events();
+    }
+}
+
+fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, stop: &AtomicBool, tx: &Sender<T>) {
+    while !stop.load(Ordering::SeqCst) {
+        let ev = mpv.wait_event(1.0);
+        let out = match ev {
+            Event::Other | Event::StartFile | Event::Seek | Event::VideoReconfig => continue,
+            Event::Shutdown => EngineEvent::Shutdown,
+            Event::FileLoaded => EngineEvent::FileLoaded,
+            Event::PlaybackRestart => EngineEvent::Restarted,
+            Event::EndFile(r) => EngineEvent::EndFile(r),
+            Event::CommandReply { id, error } => EngineEvent::Reply { id, error },
+            Event::Log { prefix, level, text } => EngineEvent::Log(format!("[{prefix}] {level}: {}", text.trim_end())),
+            Event::Property { id, value } => {
+                let Some((which, _, _)) = WATCHED.get((id as usize).wrapping_sub(1)) else {
+                    continue;
+                };
+                match translate(*which, value) {
+                    Some(p) => EngineEvent::Prop(p),
+                    None => continue,
+                }
+            }
+        };
+        let shutdown = matches!(out, EngineEvent::Shutdown);
+        if tx.send(out.into()).is_err() || shutdown {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_parse_from_mpv_json() {
+        let json = r#"[{"id":1,"type":"video","selected":true},
+            {"id":1,"type":"audio","lang":"jpn","title":"Japanese","selected":true},
+            {"id":2,"type":"sub","lang":"eng","external":true,"codec":"ass"},
+            {"id":9,"type":"weird"}]"#;
+        let t = parse_tracks(json);
+        assert_eq!(t.len(), 3);
+        assert_eq!(t[1].label(), "jpn · Japanese");
+        assert!(t[2].external && t[2].kind == TrackKind::Sub);
+    }
+
+    #[test]
+    fn malformed_json_yields_nothing() {
+        assert!(parse_tracks("{oops").is_empty());
+        assert!(parse_cache("null").is_empty());
+        assert_eq!(
+            parse_cache(r#"{"seekable-ranges":[{"start":1.5,"end":9}]}"#),
+            vec![(1.5, 9.0)]
+        );
+    }
+}

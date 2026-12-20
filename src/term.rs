@@ -1,0 +1,362 @@
+//! The controlling terminal: mode ownership, size, and the single writer.
+//!
+//! Media may arrive on stdin and stdout may be redirected by a caller, so the
+//! player opens `/dev/tty` for everything it draws and reads.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::kitty::{self, Frame};
+
+/// Cells and pixels of the terminal window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+    pub px_w: u32,
+    pub px_h: u32,
+}
+
+impl Size {
+    pub fn cell_w(&self) -> u32 {
+        (self.px_w / u32::from(self.cols.max(1))).max(1)
+    }
+    pub fn cell_h(&self) -> u32 {
+        (self.px_h / u32::from(self.rows.max(1))).max(1)
+    }
+}
+
+pub fn size(tty: &File) -> io::Result<Size> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: TIOCGWINSZ fills a winsize we own.
+    if unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Size {
+        cols: ws.ws_col,
+        rows: ws.ws_row,
+        px_w: u32::from(ws.ws_xpixel),
+        px_h: u32::from(ws.ws_ypixel),
+    })
+}
+
+pub fn open_tty() -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open("/dev/tty")
+}
+
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[2J";
+const LEAVE: &[u8] = b"\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[0m\x1b[2J\x1b[?25h\x1b[?1049l";
+
+/// Raw mode, alternate screen, hidden cursor, mouse and paste reporting.
+/// Dropping it restores the saved termios and every mode it set.
+pub struct Session {
+    tty: File,
+    saved: libc::termios,
+    active: bool,
+}
+
+impl Session {
+    pub fn enter(tty: &File) -> io::Result<Self> {
+        let tty = tty.try_clone()?;
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: tcgetattr fills a termios we own.
+        if unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut saved) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut session = Session {
+            tty,
+            saved,
+            active: false,
+        };
+        session.resume()?;
+        Ok(session)
+    }
+
+    /// Set raw mode only; used for the capability probe before the screen
+    /// is taken over.
+    fn raw(&self) -> io::Result<()> {
+        let mut raw = self.saved;
+        // SAFETY: cfmakeraw edits the struct in place.
+        unsafe { libc::cfmakeraw(&mut raw) };
+        // SAFETY: valid fd and termios.
+        if unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &raw) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn resume(&mut self) -> io::Result<()> {
+        self.raw()?;
+        self.active = true;
+        (&self.tty).write_all(ENTER)?;
+        (&self.tty).flush()
+    }
+
+    /// Give the terminal back, as on exit, but keep the session for resume.
+    pub fn suspend(&mut self) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        let mut out = Vec::new();
+        kitty::delete_all(&mut out, &crate::render::IMAGE_IDS);
+        out.extend_from_slice(LEAVE);
+        let written = (&self.tty).write_all(&out).and_then(|_| (&self.tty).flush());
+        // SAFETY: restore the exact modes saved at entry.
+        let restored = unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSADRAIN, &self.saved) };
+        written?;
+        if restored != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Err(e) = self.suspend() {
+            eprintln!("kinetty: could not restore the terminal: {e}");
+        }
+    }
+}
+
+/// Output for the writer thread. Frames are coalesced: only the newest
+/// waiting frame is drawn, older ones are released.
+pub enum Out {
+    Text(Vec<u8>),
+    /// A frame slot was filled.
+    Wake,
+    /// Wait until everything before it is on the terminal.
+    Sync(Sender<()>),
+}
+
+/// One slot per picture role. A new frame replaces the waiting one, so a
+/// slow terminal holds at most one frame per role, never a queue of them.
+#[derive(Default)]
+struct Slots {
+    video: Mutex<Option<Frame>>,
+    thumb: Mutex<Option<Frame>>,
+    woken: AtomicBool,
+}
+
+impl Slots {
+    fn take(&self) -> Vec<Frame> {
+        self.woken.store(false, Ordering::SeqCst);
+        [&self.video, &self.thumb]
+            .into_iter()
+            .filter_map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take())
+            .collect()
+    }
+}
+
+/// Hands frames to the writer without queueing them.
+#[derive(Clone)]
+pub struct FrameSender {
+    slots: Arc<Slots>,
+    tx: Sender<Out>,
+}
+
+impl FrameSender {
+    /// Replace the waiting frame of this role. False once the writer is gone.
+    pub fn put(&self, frame: Frame) -> bool {
+        let slot = if frame.z < 0 {
+            &self.slots.video
+        } else {
+            &self.slots.thumb
+        };
+        if let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(frame) {
+            old.discard();
+        }
+        if !self.slots.woken.swap(true, Ordering::SeqCst) {
+            return self.tx.send(Out::Wake).is_ok();
+        }
+        true
+    }
+}
+
+pub struct Writer {
+    tx: Sender<Out>,
+    slots: Arc<Slots>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    pub fn spawn(tty: &File) -> io::Result<Self> {
+        let tty = tty.try_clone()?;
+        let (tx, rx) = mpsc::channel();
+        let slots = Arc::new(Slots::default());
+        let theirs = slots.clone();
+        let handle = std::thread::Builder::new()
+            .name("tty-writer".into())
+            .spawn(move || write_loop(tty, rx, &theirs))?;
+        Ok(Writer {
+            tx,
+            slots,
+            handle: Some(handle),
+        })
+    }
+
+    /// The reliable path, for text and control.
+    pub fn sender(&self) -> Sender<Out> {
+        self.tx.clone()
+    }
+
+    pub fn frames(&self) -> FrameSender {
+        FrameSender {
+            slots: self.slots.clone(),
+            tx: self.tx.clone(),
+        }
+    }
+
+    /// Block until queued output has been written.
+    pub fn sync(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Out::Sync(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.sync();
+        // The thread ends when every sender is gone; senders held by other
+        // threads are dropped before the writer in shutdown order.
+        if let Some(h) = self.handle.take() {
+            drop(std::mem::replace(&mut self.tx, mpsc::channel().0));
+            let _ = h.join();
+        }
+    }
+}
+
+/// The ids of images currently placed, alternating so the old frame stays
+/// until the new one is down.
+struct Shown {
+    video: Option<u32>,
+}
+
+fn write_loop(mut tty: File, rx: Receiver<Out>, slots: &Slots) {
+    let mut shown = Shown { video: None };
+    let mut buf = Vec::with_capacity(1 << 16);
+    loop {
+        let first = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(m) => m,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let mut syncs = Vec::new();
+        let mut handle = |m: Out, buf: &mut Vec<u8>| match m {
+            Out::Text(t) => buf.extend_from_slice(&t),
+            Out::Wake => {}
+            Out::Sync(s) => syncs.push(s),
+        };
+        handle(first, &mut buf);
+        while let Ok(m) = rx.try_recv() {
+            handle(m, &mut buf);
+        }
+        for f in slots.take() {
+            let is_video = f.z < 0;
+            let id = f.image_id;
+            f.encode(&mut buf);
+            if is_video
+                && let Some(old) = shown.video.replace(id)
+                && old != id
+            {
+                kitty::delete_image(&mut buf, old);
+            }
+        }
+        if !buf.is_empty() {
+            if let Err(e) = tty.write_all(&buf).and_then(|_| tty.flush()) {
+                // A closed terminal ends drawing; the main loop sees the
+                // hangup through input and shuts down.
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    return;
+                }
+            }
+            buf.clear();
+        }
+        for s in syncs {
+            let _ = s.send(());
+        }
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        // Frames never written still own shared-memory names.
+        for f in self.take() {
+            f.discard();
+        }
+    }
+}
+
+/// A `Write` that hands ratatui's output to the writer thread in one piece
+/// per flush, so text never splits a graphics sequence.
+pub struct TextSink {
+    tx: Sender<Out>,
+    buf: Vec<u8>,
+}
+
+impl TextSink {
+    pub fn new(tx: Sender<Out>) -> Self {
+        TextSink { tx, buf: Vec::new() }
+    }
+}
+
+impl Write for TextSink {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::take(&mut self.buf);
+            self.tx
+                .send(Out::Text(chunk))
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer stopped"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kitty::{FramePixels, Placement};
+
+    fn frame(z: i32, tag: u8) -> Frame {
+        Frame {
+            width: 1,
+            height: 1,
+            pixels: FramePixels::Bytes(vec![tag; 4]),
+            place: Placement::default(),
+            z,
+            image_id: 1,
+        }
+    }
+
+    #[test]
+    fn a_slow_terminal_holds_one_frame_per_role() {
+        let (tx, rx) = mpsc::channel();
+        let sender = FrameSender {
+            slots: Arc::new(Slots::default()),
+            tx,
+        };
+        for tag in 0..50 {
+            assert!(sender.put(frame(-5, tag)));
+        }
+        assert!(sender.put(frame(10, 99)));
+        // One wake for the whole burst, not one per frame.
+        assert_eq!(rx.try_iter().count(), 1);
+        let held = sender.slots.take();
+        assert_eq!(held.len(), 2);
+        let video = held.iter().find(|f| f.z < 0).unwrap();
+        assert!(matches!(&video.pixels, FramePixels::Bytes(b) if b[0] == 49));
+    }
+}

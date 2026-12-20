@@ -1,0 +1,455 @@
+//! The `:` command line: parsing typed commands, completion and the text the
+//! editor itself keeps. Nothing here is evaluated by a shell.
+
+use crate::text::parse_clock;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SeekTarget {
+    Relative(f64),
+    Absolute(f64),
+    Percent(f64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Adjust {
+    By(f64),
+    To(f64),
+}
+
+impl Adjust {
+    pub fn apply(self, current: f64) -> f64 {
+        match self {
+            Adjust::By(d) => current + d,
+            Adjust::To(v) => v,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackPick {
+    Next,
+    Off,
+    Id(i64),
+    Lang(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChapterPick {
+    Next,
+    Prev,
+    /// One-based, as shown to the viewer.
+    Number(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    Help,
+    Settings,
+    Tracks,
+    Stats,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Seek(SeekTarget),
+    Speed(Adjust),
+    Volume(Adjust),
+    SubDelay(Adjust),
+    Chapter(ChapterPick),
+    Audio(TrackPick),
+    Sub(TrackPick),
+    Mute,
+    Pause,
+    Skip,
+    Next,
+    Previous,
+    Open(Panel),
+    FullTerminal,
+    Reload,
+    Profile(String),
+    Quit,
+}
+
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub help: &'static str,
+}
+
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "seek",
+        usage: "seek +30 | -10 | 12:34 | 50%",
+        help: "Jump in time",
+    },
+    CommandSpec {
+        name: "speed",
+        usage: "speed 1.25 | +0.1",
+        help: "Playback speed",
+    },
+    CommandSpec {
+        name: "volume",
+        usage: "volume 80 | -5",
+        help: "Volume in percent",
+    },
+    CommandSpec {
+        name: "sub-delay",
+        usage: "sub-delay +0.2 | 0",
+        help: "Subtitle delay in seconds",
+    },
+    CommandSpec {
+        name: "chapter",
+        usage: "chapter 3 | next | prev",
+        help: "Go to a chapter",
+    },
+    CommandSpec {
+        name: "audio",
+        usage: "audio next | 2 | jpn",
+        help: "Pick the audio track",
+    },
+    CommandSpec {
+        name: "sub",
+        usage: "sub next | off | 2 | eng",
+        help: "Pick subtitles",
+    },
+    CommandSpec {
+        name: "mute",
+        usage: "mute",
+        help: "Mute or unmute",
+    },
+    CommandSpec {
+        name: "pause",
+        usage: "pause",
+        help: "Play or pause",
+    },
+    CommandSpec {
+        name: "skip",
+        usage: "skip",
+        help: "Skip the current opening or ending",
+    },
+    CommandSpec {
+        name: "next",
+        usage: "next",
+        help: "Next item",
+    },
+    CommandSpec {
+        name: "previous",
+        usage: "previous",
+        help: "Previous item",
+    },
+    CommandSpec {
+        name: "settings",
+        usage: "settings",
+        help: "Open settings",
+    },
+    CommandSpec {
+        name: "tracks",
+        usage: "tracks",
+        help: "Open audio and subtitles",
+    },
+    CommandSpec {
+        name: "stats",
+        usage: "stats",
+        help: "Show playback statistics",
+    },
+    CommandSpec {
+        name: "help",
+        usage: "help",
+        help: "Keys and commands",
+    },
+    CommandSpec {
+        name: "full-terminal",
+        usage: "full-terminal",
+        help: "Video over the whole terminal",
+    },
+    CommandSpec {
+        name: "reload",
+        usage: "reload",
+        help: "Read the settings file again",
+    },
+    CommandSpec {
+        name: "profile",
+        usage: "profile cinema",
+        help: "Switch settings profile",
+    },
+    CommandSpec {
+        name: "quit",
+        usage: "quit",
+        help: "Leave playback",
+    },
+];
+
+fn number(s: &str) -> Result<f64, String> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("{s:?} is not a number"))
+}
+
+fn adjust(arg: &str) -> Result<Adjust, String> {
+    if let Some(rest) = arg.strip_prefix('+') {
+        Ok(Adjust::By(number(rest)?))
+    } else if arg.starts_with('-') {
+        Ok(Adjust::By(number(arg)?))
+    } else {
+        Ok(Adjust::To(number(arg)?))
+    }
+}
+
+fn track(arg: &str) -> Result<TrackPick, String> {
+    match arg {
+        "" | "next" => Ok(TrackPick::Next),
+        "off" | "no" | "none" => Ok(TrackPick::Off),
+        a if a.chars().all(|c| c.is_ascii_digit()) => a.parse().map(TrackPick::Id).map_err(|e| e.to_string()),
+        a if a.chars().all(|c| c.is_alphanumeric() || c == '-') => Ok(TrackPick::Lang(a.to_lowercase())),
+        a => Err(format!("{a:?} is not a track number or language")),
+    }
+}
+
+/// Parse a command line without its leading colon.
+pub fn parse(line: &str) -> Result<Command, String> {
+    let line = line.trim();
+    let (name, arg) = line
+        .split_once(char::is_whitespace)
+        .map(|(a, b)| (a, b.trim()))
+        .unwrap_or((line, ""));
+    let want_none = |c: Command| {
+        if arg.is_empty() {
+            Ok(c)
+        } else {
+            Err(format!("{name} takes no argument"))
+        }
+    };
+    let need = || {
+        if arg.is_empty() {
+            Err(format!("{name} needs a value"))
+        } else {
+            Ok(arg)
+        }
+    };
+    match name {
+        "" => Err("type a command".into()),
+        "seek" => {
+            let a = need()?;
+            if let Some(p) = a.strip_suffix('%') {
+                let v = number(p)?;
+                if !(0.0..=100.0).contains(&v) {
+                    return Err("percent must be 0 to 100".into());
+                }
+                Ok(Command::Seek(SeekTarget::Percent(v)))
+            } else if let Some(rest) = a.strip_prefix('+') {
+                parse_clock(rest)
+                    .map(|v| Command::Seek(SeekTarget::Relative(v)))
+                    .ok_or_else(|| format!("{a:?} is not a time"))
+            } else if let Some(rest) = a.strip_prefix('-') {
+                parse_clock(rest)
+                    .map(|v| Command::Seek(SeekTarget::Relative(-v)))
+                    .ok_or_else(|| format!("{a:?} is not a time"))
+            } else {
+                parse_clock(a)
+                    .map(|v| Command::Seek(SeekTarget::Absolute(v)))
+                    .ok_or_else(|| format!("{a:?} is not a time"))
+            }
+        }
+        "speed" => {
+            let a = adjust(need()?)?;
+            if let Adjust::To(v) = a
+                && !(0.1..=8.0).contains(&v)
+            {
+                return Err("speed must be 0.1 to 8".into());
+            }
+            Ok(Command::Speed(a))
+        }
+        "volume" | "vol" => Ok(Command::Volume(adjust(need()?)?)),
+        "sub-delay" | "delay" => Ok(Command::SubDelay(adjust(need()?)?)),
+        "chapter" => match need()? {
+            "next" => Ok(Command::Chapter(ChapterPick::Next)),
+            "prev" | "previous" => Ok(Command::Chapter(ChapterPick::Prev)),
+            n => n
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(|n| Command::Chapter(ChapterPick::Number(n)))
+                .ok_or_else(|| format!("{n:?} is not a chapter number")),
+        },
+        "audio" => Ok(Command::Audio(track(arg)?)),
+        "sub" | "subs" => Ok(Command::Sub(track(arg)?)),
+        "mute" => want_none(Command::Mute),
+        "pause" | "play" => want_none(Command::Pause),
+        "skip" => want_none(Command::Skip),
+        "next" => want_none(Command::Next),
+        "previous" | "prev" => want_none(Command::Previous),
+        "settings" => want_none(Command::Open(Panel::Settings)),
+        "tracks" => want_none(Command::Open(Panel::Tracks)),
+        "stats" => want_none(Command::Open(Panel::Stats)),
+        "help" => want_none(Command::Open(Panel::Help)),
+        "full-terminal" | "full" => want_none(Command::FullTerminal),
+        "reload" => want_none(Command::Reload),
+        "profile" => Ok(Command::Profile(need()?.to_string())),
+        "quit" | "q" => want_none(Command::Quit),
+        other => Err(format!("unknown command {other:?}")),
+    }
+}
+
+/// Command names that start with the first word typed so far.
+pub fn complete(line: &str) -> Vec<&'static CommandSpec> {
+    let word = line.trim_start();
+    if word.contains(char::is_whitespace) {
+        let name = word.split_whitespace().next().unwrap_or("");
+        return COMMANDS.iter().filter(|c| c.name == name).collect();
+    }
+    COMMANDS.iter().filter(|c| c.name.starts_with(word)).collect()
+}
+
+/// A single-line editor. Every printable key, `q` included, edits text.
+#[derive(Clone, Debug, Default)]
+pub struct Editor {
+    pub text: String,
+    /// Cursor as a char index.
+    pub cursor: usize,
+}
+
+impl Editor {
+    pub fn insert(&mut self, s: &str) {
+        for c in s.chars().filter(|c| !c.is_control()) {
+            let at = self.byte_at(self.cursor);
+            self.text.insert(at, c);
+            self.cursor += 1;
+        }
+    }
+
+    fn byte_at(&self, char_idx: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(self.text.len())
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let at = self.byte_at(self.cursor - 1);
+        self.text.remove(at);
+        self.cursor -= 1;
+        true
+    }
+
+    pub fn delete(&mut self) {
+        if self.cursor < self.text.chars().count() {
+            let at = self.byte_at(self.cursor);
+            self.text.remove(at);
+        }
+    }
+
+    pub fn left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub fn right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.text.chars().count());
+    }
+
+    pub fn home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn end(&mut self) {
+        self.cursor = self.text.chars().count();
+    }
+
+    pub fn clear_word(&mut self) {
+        while self.cursor > 0 && self.text.chars().nth(self.cursor - 1) == Some(' ') {
+            self.backspace();
+        }
+        while self.cursor > 0 && self.text.chars().nth(self.cursor - 1) != Some(' ') {
+            self.backspace();
+        }
+    }
+
+    /// Complete the command name when exactly one matches.
+    pub fn complete(&mut self) {
+        if self.text.contains(' ') {
+            return;
+        }
+        let matches = complete(&self.text);
+        if let [only] = matches.as_slice() {
+            self.text = format!("{} ", only.name);
+            self.end();
+        } else if let Some(prefix) = common_prefix(matches.iter().map(|c| c.name))
+            && prefix.len() > self.text.len()
+        {
+            self.text = prefix;
+            self.end();
+        }
+    }
+}
+
+fn common_prefix<'a>(mut names: impl Iterator<Item = &'a str>) -> Option<String> {
+    let first = names.next()?.to_string();
+    let mut prefix = first;
+    for n in names {
+        while !n.starts_with(&prefix) {
+            prefix.pop();
+        }
+    }
+    Some(prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_forms() {
+        assert_eq!(parse("seek +30"), Ok(Command::Seek(SeekTarget::Relative(30.0))));
+        assert_eq!(parse("seek -1:30"), Ok(Command::Seek(SeekTarget::Relative(-90.0))));
+        assert_eq!(parse("seek 12:34"), Ok(Command::Seek(SeekTarget::Absolute(754.0))));
+        assert_eq!(parse(" seek  50% "), Ok(Command::Seek(SeekTarget::Percent(50.0))));
+        assert!(parse("seek").is_err());
+        assert!(parse("seek +3x").is_err());
+        assert!(parse("seek 120%").is_err());
+    }
+
+    #[test]
+    fn other_commands() {
+        assert_eq!(parse("speed 1.25"), Ok(Command::Speed(Adjust::To(1.25))));
+        assert_eq!(parse("volume -5"), Ok(Command::Volume(Adjust::By(-5.0))));
+        assert_eq!(parse("chapter 3"), Ok(Command::Chapter(ChapterPick::Number(3))));
+        assert_eq!(parse("sub off"), Ok(Command::Sub(TrackPick::Off)));
+        assert_eq!(parse("audio JPN"), Ok(Command::Audio(TrackPick::Lang("jpn".into()))));
+        assert_eq!(parse("audio"), Ok(Command::Audio(TrackPick::Next)));
+        assert!(parse("speed 99").is_err());
+        assert!(parse("quit now").is_err());
+        assert!(parse("rm -rf").is_err());
+    }
+
+    #[test]
+    fn editor_keeps_q_and_paste_as_text() {
+        let mut e = Editor::default();
+        e.insert("seek +30q\x1b[A");
+        assert_eq!(e.text, "seek +30q[A");
+        e.clear_word();
+        assert_eq!(e.text, "seek ");
+        e.insert("+1");
+        e.home();
+        e.delete();
+        assert_eq!(e.text, "eek +1");
+    }
+
+    #[test]
+    fn completion_extends_unique_names() {
+        let mut e = Editor::default();
+        e.insert("se");
+        e.complete();
+        assert_eq!(e.text, "se"); // seek, settings
+        e.insert("e");
+        e.complete();
+        assert_eq!(e.text, "seek ");
+        let mut e = Editor::default();
+        e.insert("su");
+        e.complete();
+        assert_eq!(e.text, "sub");
+    }
+}

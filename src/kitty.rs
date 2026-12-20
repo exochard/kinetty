@@ -1,0 +1,348 @@
+//! Kitty graphics protocol: capability probe and frame transport.
+//!
+//! Frames go out in one of two ways. Shared memory hands kitty a POSIX shm
+//! object it maps and unlinks; direct transport sends base64 chunks through
+//! the TTY. Two image ids alternate so the previous picture stays on screen
+//! until its replacement has been placed.
+
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+
+/// What the terminal answered to the probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    SharedMemory,
+    Direct,
+}
+
+#[derive(Debug)]
+pub enum ProbeError {
+    NoAnswer,
+    Refused(String),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProbeError::NoAnswer => write!(f, "the terminal did not answer the Kitty graphics query"),
+            ProbeError::Refused(why) => write!(f, "the terminal refused Kitty graphics ({why})"),
+            ProbeError::Io(e) => write!(f, "terminal probe failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ProbeError {}
+
+const PROBE_DIRECT: u32 = 2_000_001;
+const PROBE_SHM: u32 = 2_000_002;
+
+/// Ask the terminal which transport works. The TTY must already be in raw
+/// mode so the answer is not echoed. A DA1 query bounds the wait: terminals
+/// that ignore graphics still answer it.
+pub fn probe(tty: &mut File, allow_shm: bool) -> Result<Transport, ProbeError> {
+    let mut query = Vec::new();
+    write!(
+        query,
+        "\x1b_Gi={PROBE_DIRECT},s=1,v=1,a=q,t=d,f=24;{}\x1b\\",
+        B64.encode([0u8; 3])
+    )
+    .map_err(ProbeError::Io)?;
+    let shm = if allow_shm { SharedFrame::create(3).ok() } else { None };
+    if let Some(frame) = &shm {
+        let mut mapped = frame.map().map_err(ProbeError::Io)?;
+        mapped.bytes().fill(0);
+        drop(mapped);
+        write!(
+            query,
+            "\x1b_Gi={PROBE_SHM},s=1,v=1,a=q,t=s,f=24;{}\x1b\\",
+            B64.encode(frame.name.as_bytes())
+        )
+        .map_err(ProbeError::Io)?;
+    }
+    query.extend_from_slice(b"\x1b[c");
+    tty.write_all(&query).map_err(ProbeError::Io)?;
+    tty.flush().map_err(ProbeError::Io)?;
+
+    let answer = read_until_da1(tty, Duration::from_millis(1500)).map_err(ProbeError::Io)?;
+    if let Some(frame) = shm {
+        // kitty unlinks objects it read; a refused query may leave it behind.
+        frame.unlink();
+    }
+    let text = String::from_utf8_lossy(&answer);
+    if !text.contains("\x1b[?") {
+        return Err(ProbeError::NoAnswer);
+    }
+    let reply = |id: u32| -> Option<String> {
+        let start = text.find(&format!("\x1b_Gi={id};"))? + format!("\x1b_Gi={id};").len();
+        let end = text[start..].find('\x1b')? + start;
+        Some(text[start..end].to_string())
+    };
+    match reply(PROBE_DIRECT) {
+        Some(ok) if ok == "OK" => {}
+        Some(err) => return Err(ProbeError::Refused(err)),
+        None => return Err(ProbeError::Refused("no graphics reply".into())),
+    }
+    Ok(match reply(PROBE_SHM) {
+        Some(ok) if ok == "OK" => Transport::SharedMemory,
+        _ => Transport::Direct,
+    })
+}
+
+fn read_until_da1(tty: &mut File, limit: Duration) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + limit;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(out);
+        }
+        let mut pfd = libc::pollfd {
+            fd: tty.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of the call.
+        let n = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Ok(out);
+        }
+        let got = tty.read(&mut buf)?;
+        if got == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&buf[..got]);
+        // DA1 answers look like ESC [ ? ... c
+        if let Some(p) = find(&out, b"\x1b[?")
+            && out[p..].contains(&b'c')
+        {
+            return Ok(out);
+        }
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// A POSIX shared-memory object sized for one frame.
+pub struct SharedFrame {
+    pub name: String,
+    fd: OwnedFd,
+    len: usize,
+}
+
+impl SharedFrame {
+    pub fn create(len: usize) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let name = format!("/tp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+        let c = CString::new(name.clone()).map_err(io::Error::other)?;
+        // SAFETY: c is NUL-terminated; O_EXCL makes the name ours alone.
+        let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is a fresh descriptor we own.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: fd is a valid shm descriptor.
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
+            let e = io::Error::last_os_error();
+            unlink_name(&name);
+            return Err(e);
+        }
+        Ok(SharedFrame { name, fd, len })
+    }
+
+    pub fn map(&self) -> io::Result<Mapping> {
+        // SAFETY: mapping a descriptor we own with its full length.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                self.len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                self.fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Mapping {
+            ptr: ptr.cast(),
+            len: self.len,
+        })
+    }
+
+    /// Remove the name; used when a frame is dropped before kitty saw it.
+    pub fn unlink(self) {
+        unlink_name(&self.name);
+    }
+}
+
+fn unlink_name(name: &str) {
+    if let Ok(c) = CString::new(name) {
+        // SAFETY: NUL-terminated name.
+        unsafe { libc::shm_unlink(c.as_ptr()) };
+    }
+}
+
+pub struct Mapping {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Mapping {
+    pub fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: ptr maps len writable bytes until Drop.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: unmapping exactly the region mmap returned.
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+    }
+}
+
+/// Where a frame goes, in cells and pixel offsets inside the first cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Placement {
+    pub col: u16,
+    pub row: u16,
+    pub x_off: u32,
+    pub y_off: u32,
+}
+
+/// Pixels ready for the terminal.
+pub enum FramePixels {
+    Shared(SharedFrame),
+    Bytes(Vec<u8>),
+}
+
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: FramePixels,
+    pub place: Placement,
+    /// Kitty z-index: video sits under text, thumbnails above it.
+    pub z: i32,
+    pub image_id: u32,
+}
+
+impl Frame {
+    /// Escape sequences that display this frame without moving the cursor.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        let Placement { col, row, x_off, y_off } = self.place;
+        // Save cursor, move, transmit+place, restore cursor.
+        let _ = write!(out, "\x1b7\x1b[{};{}H", row + 1, col + 1);
+        let head = format!(
+            "a=T,f=32,s={},v={},i={},p=1,q=2,C=1,X={x_off},Y={y_off},z={}",
+            self.width, self.height, self.image_id, self.z
+        );
+        match &self.pixels {
+            FramePixels::Shared(shm) => {
+                let _ = write!(
+                    out,
+                    "\x1b_G{head},t=s,S={};{}\x1b\\",
+                    shm.len,
+                    B64.encode(shm.name.as_bytes())
+                );
+            }
+            FramePixels::Bytes(bytes) => {
+                let encoded = B64.encode(bytes);
+                let chunks: Vec<&[u8]> = encoded.as_bytes().chunks(4096).collect();
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let more = u8::from(i + 1 < chunks.len());
+                    if i == 0 {
+                        let _ = write!(out, "\x1b_G{head},t=d,m={more};");
+                    } else {
+                        let _ = write!(out, "\x1b_Gm={more},q=2;");
+                    }
+                    out.extend_from_slice(chunk);
+                    out.extend_from_slice(b"\x1b\\");
+                }
+            }
+        }
+        out.extend_from_slice(b"\x1b8");
+    }
+
+    /// Release the shm name of a frame that was never sent.
+    pub fn discard(self) {
+        if let FramePixels::Shared(shm) = self.pixels {
+            shm.unlink();
+        }
+    }
+}
+
+/// Delete an image and free its data.
+pub fn delete_image(out: &mut Vec<u8>, id: u32) {
+    let _ = write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
+}
+
+/// Delete every image this program placed.
+pub fn delete_all(out: &mut Vec<u8>, ids: &[u32]) {
+    for id in ids {
+        delete_image(out, *id);
+    }
+}
+
+/// Set alpha to opaque on an `rgb0` buffer.
+pub fn make_opaque(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px[3] = 0xff;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_frames_are_chunked_and_terminated() {
+        let frame = Frame {
+            width: 64,
+            height: 64,
+            pixels: FramePixels::Bytes(vec![7; 64 * 64 * 4]),
+            place: Placement {
+                col: 2,
+                row: 3,
+                x_off: 1,
+                y_off: 0,
+            },
+            z: -1,
+            image_id: 1,
+        };
+        let mut out = Vec::new();
+        frame.encode(&mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("\x1b7\x1b[4;3H\x1b_Ga=T,f=32,s=64,v=64,i=1,p=1,q=2,C=1,X=1,Y=0,z=-1,t=d,m=1;"));
+        assert!(text.ends_with("\x1b\\\x1b8"));
+        // 16 KiB of pixels in base64 needs several 4 KiB chunks.
+        assert!(text.matches("\x1b_Gm=1,q=2;").count() >= 4);
+        assert_eq!(text.matches("\x1b_Gm=0,q=2;").count(), 1);
+    }
+
+    #[test]
+    fn opaque_sets_every_alpha_byte() {
+        let mut px = vec![1, 2, 3, 0, 4, 5, 6, 9];
+        make_opaque(&mut px);
+        assert_eq!(px, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+}
