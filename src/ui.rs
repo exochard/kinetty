@@ -114,7 +114,6 @@ impl Layout {
 
 struct Glyph {
     playing: &'static str,
-    paused: &'static str,
     played: &'static str,
     rest: &'static str,
     handle: &'static str,
@@ -126,7 +125,6 @@ struct Glyph {
 
 const UNICODE: Glyph = Glyph {
     playing: "▶",
-    paused: "⏸",
     played: "━",
     rest: "─",
     handle: "╋",
@@ -138,7 +136,6 @@ const UNICODE: Glyph = Glyph {
 
 const ASCII: Glyph = Glyph {
     playing: ">",
-    paused: "||",
     played: "=",
     rest: "-",
     handle: "+",
@@ -271,7 +268,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         let state = if app.media.buffering || !app.media.loaded {
             ("…", Role::Muted)
         } else if app.media.paused {
-            (g.paused, Role::Accent)
+            ("Paused", Role::Accent)
         } else {
             (g.playing, Role::Text)
         };
@@ -325,20 +322,18 @@ pub fn layout(app: &App, now: Instant) -> Layout {
                 Some(Hit::Button(ActionId::SpeedReset)),
             ));
         }
-        let audio = app
-            .media
-            .track(TrackKind::Audio)
-            .map(|t| short_lang(t.id, &t.lang, &t.title));
+        let audio = app.media.track(TrackKind::Audio);
         let sub = app
             .media
             .track(TrackKind::Sub)
             .map(|t| short_lang(t.id, &t.lang, &t.title));
-        let has_audio = app.media.tracks.iter().any(|t| t.kind == TrackKind::Audio);
+        let audio_count = app.media.tracks.iter().filter(|t| t.kind == TrackKind::Audio).count();
         let has_subs = app.media.tracks.iter().any(|t| t.kind == TrackKind::Sub);
         let mut langs = Vec::new();
-        if has_audio {
+        if audio_count > 1 || (audio_count == 1 && audio.is_none_or(|t| !t.lang.is_empty() || !t.title.is_empty())) {
+            let name = audio.map_or_else(|| "off".into(), |t| short_lang(t.id, &t.lang, &t.title));
             langs.push(("audio ".to_string(), Role::Accent));
-            langs.push((audio.unwrap_or_else(|| "off".into()).to_uppercase(), Role::Accent));
+            langs.push((name.to_uppercase(), Role::Accent));
         }
         if has_subs {
             if !langs.is_empty() {
@@ -404,7 +399,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
     }
 
     // Bottom row: the command line, or a message and the key hints.
-    let skip = app.active_skip();
+    let skip = if app.media.can_seek() { app.active_skip() } else { None };
     if let Some(ed) = &app.ui.prompt {
         let x = push(
             &mut l.items,
@@ -475,23 +470,29 @@ pub fn layout(app: &App, now: Instant) -> Layout {
                 .first()
                 .cloned()
                 .unwrap_or_default();
-            let label = vec![
-                (format!(" {} ", key_label(&key)), Role::Selected),
-                (format!(" {} ", sk.label), Role::Accent),
-            ];
-            let w: u16 = label.iter().map(|(t, _)| width(t) as u16).sum();
-            rx = rx.saturating_sub(w);
-            push(&mut l.items, rx, row, label, Some(Hit::Skip), true);
+            let action = if key.is_empty() {
+                sk.label.clone()
+            } else {
+                format!("{}  {}", key_label(&key), sk.label)
+            };
+            let text = fit(&action, rx.saturating_sub(left_end + 2) as usize, g.ell);
+            if !text.is_empty() {
+                rx -= width(&text) as u16 + 2;
+                push(
+                    &mut l.items,
+                    rx,
+                    row,
+                    vec![(format!(" {text} "), Role::Selected)],
+                    Some(Hit::Skip),
+                    true,
+                );
+            }
             rx = rx.saturating_sub(2);
         }
-        if visible {
+        if visible && !compact {
             // Key hints double as the mouse transport: click a hint to run it.
             let mut hints: Vec<(ActionId, &str)> =
                 vec![(ActionId::TogglePause, if app.media.paused { "play" } else { "pause" })];
-            if app.media.can_seek() {
-                hints.push((ActionId::SeekBack, "back"));
-                hints.push((ActionId::SeekForward, "forward"));
-            }
             if app.has_previous() {
                 hints.push((ActionId::Previous, "previous"));
             }
@@ -499,29 +500,21 @@ pub fn layout(app: &App, now: Instant) -> Layout {
                 hints.push((ActionId::Next, "next"));
             }
             hints.extend([
-                (ActionId::Mute, if app.media.mute { "unmute" } else { "mute" }),
                 (ActionId::Tracks, "tracks"),
                 (ActionId::Settings, "settings"),
-                (
-                    ActionId::FullTerminal,
-                    if app.ui.full_terminal { "fit" } else { "full" },
-                ),
-                (ActionId::Help, "help"),
                 (ActionId::Command, "command"),
+                (ActionId::Help, "help"),
+                (ActionId::Quit, "quit"),
             ]);
-            // Drop the least needed first when the row is short.
             let keep_order = [
                 ActionId::TogglePause,
-                ActionId::Command,
+                ActionId::Quit,
                 ActionId::Help,
                 ActionId::Next,
-                ActionId::SeekForward,
-                ActionId::SeekBack,
-                ActionId::Tracks,
                 ActionId::Previous,
+                ActionId::Command,
+                ActionId::Tracks,
                 ActionId::Settings,
-                ActionId::Mute,
-                ActionId::FullTerminal,
             ];
             let room = rx.saturating_sub(left_end) as usize;
             let cost = |id: ActionId, label: &str| -> usize {

@@ -45,6 +45,8 @@ impl Thumbnailer {
             ("pause", "yes"),
             ("hr-seek", "no"),
             ("hwdec", "no"),
+            // Each seek needs one picture. Frame threading would decode ahead.
+            ("vd-lavc-threads", "1"),
             ("vd-lavc-skiploopfilter", "all"),
             ("vd-lavc-fast", "yes"),
             ("demuxer-readahead-secs", "0"),
@@ -58,7 +60,8 @@ impl Thumbnailer {
         let handle = {
             let (slot, stop) = (slot.clone(), stop.clone());
             std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
-                // Previews are optional; playback goes on without them.
+                // Reopening libmpv on every hover retains decoder allocations.
+                // Keep one paused core per source with no cache or read-ahead.
                 if let Err(e) = run(&source, &options, &headers, &slot, &stop, &tx) {
                     crate::text::trace(&format!("thumbnails stopped: {e}"));
                 }
@@ -85,6 +88,7 @@ impl Thumbnailer {
 impl Drop for Thumbnailer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.cancel();
         self.slot.cond.notify_one();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -100,6 +104,7 @@ fn run<T: From<Thumb>>(
     stop: &AtomicBool,
     tx: &Sender<T>,
 ) -> Result<(), crate::mpv::Error> {
+    let active = || !stop.load(Ordering::SeqCst);
     let mpv = Arc::new(Mpv::new(options)?);
     for h in headers {
         mpv.command(&["change-list", "http-header-fields", "append", h])?;
@@ -109,7 +114,7 @@ fn run<T: From<Thumb>>(
     // Wait for the file to open before taking requests.
     let opened = Instant::now();
     loop {
-        if stop.load(Ordering::SeqCst) || opened.elapsed() > Duration::from_secs(20) {
+        if !active() || opened.elapsed() > Duration::from_secs(20) {
             return Ok(());
         }
         match mpv.wait_event(0.25) {
@@ -122,22 +127,33 @@ fn run<T: From<Thumb>>(
         }
     }
     let mut buf = Vec::new();
-    while !stop.load(Ordering::SeqCst) {
+    while active() {
         let want = {
             let guard = slot.want.lock().unwrap_or_else(|e| e.into_inner());
-            let (mut guard, _) = slot
+            let guard = slot
                 .cond
-                .wait_timeout_while(guard, Duration::from_millis(500), |w| {
-                    w.is_none() && !stop.load(Ordering::SeqCst)
-                })
+                .wait_while(guard, |w| w.is_none() && active())
                 .unwrap_or_else(|e| e.into_inner());
-            guard.take()
+            if !active() {
+                return Ok(());
+            }
+            *guard
         };
         let Some((time, w, h)) = want else { continue };
+        let current = || *slot.want.lock().unwrap_or_else(|e| e.into_inner()) == want;
+        let finish = || {
+            let mut pending = slot.want.lock().unwrap_or_else(|e| e.into_inner());
+            if *pending != want {
+                return false;
+            }
+            *pending = None;
+            true
+        };
         if mpv
             .command(&["seek", &format!("{time:.3}"), "absolute+keyframes"])
             .is_err()
         {
+            finish();
             continue;
         }
         // libmpv's video output only advances when frames are rendered, so
@@ -145,14 +161,15 @@ fn run<T: From<Thumb>>(
         let stride = w as usize * 4;
         buf.resize(stride * h as usize, 0);
         let started = Instant::now();
+        let mut seeking = false;
         let mut restarted = false;
         let mut drawn_after = false;
-        while started.elapsed() < Duration::from_secs(3) && !stop.load(Ordering::SeqCst) {
-            // A newer request makes this one pointless.
-            if slot.want.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        while started.elapsed() < Duration::from_secs(3) && active() {
+            if !current() {
                 break;
             }
-            if ctx.frame_ready() {
+            // A paused seek can deliver its only frame before PlaybackRestart.
+            if ctx.frame_ready() || restarted {
                 if let Err(e) = ctx.render(w, h, stride, &mut buf) {
                     crate::text::trace(&format!("thumbnail render: {e}"));
                     break;
@@ -163,18 +180,13 @@ fn run<T: From<Thumb>>(
                 }
             }
             match mpv.wait_event(0.02) {
-                Event::PlaybackRestart => restarted = true,
+                Event::Seek => seeking = true,
+                Event::PlaybackRestart if seeking => restarted = true,
                 Event::EndFile(_) | Event::Shutdown => return Ok(()),
                 _ => {}
             }
         }
-        if !(restarted && drawn_after) {
-            // Not ready yet (the file was still opening); retry unless a
-            // newer request took its place.
-            let mut want = slot.want.lock().unwrap_or_else(|e| e.into_inner());
-            if want.is_none() && !stop.load(Ordering::SeqCst) {
-                *want = Some((time, w, h));
-            }
+        if !finish() || !drawn_after {
             continue;
         }
         crate::text::trace(&format!("thumbnail {time:.1} {w}x{h}"));

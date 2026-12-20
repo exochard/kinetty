@@ -299,6 +299,9 @@ impl Engine {
         tx: Sender<T>,
     ) -> Result<Self, mpv::Error> {
         let mpv = Arc::new(Mpv::new(options)?);
+        if !options.iter().any(|(name, _)| name == "vd-lavc-threads") {
+            mpv.hook_preloaded()?;
+        }
         for (i, (_, name, kind)) in WATCHED.iter().enumerate() {
             mpv.observe(i as u64 + 1, name, *kind)?;
         }
@@ -339,10 +342,38 @@ impl Drop for Engine {
     }
 }
 
+// Before track selection, any video track could be chosen. Keep mpv's
+// automatic threading for unknown dimensions and UHD, including letterbox cuts.
+fn below_4k(property: impl Fn(&str) -> Option<String>) -> Option<bool> {
+    let count = property("track-list/count")?.parse::<usize>().ok()?;
+    let mut video = false;
+    for i in 0..count {
+        if property(&format!("track-list/{i}/type"))? != "video" {
+            continue;
+        }
+        let dimension = |axis| property(&format!("track-list/{i}/demux-{axis}"))?.parse::<u32>().ok();
+        let (w, h) = (dimension("w")?, dimension("h")?);
+        if w == 0 || h == 0 || w.max(h) >= 3840 || w.min(h) >= 2160 {
+            return Some(false);
+        }
+        video = true;
+    }
+    Some(video)
+}
+
 fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, stop: &AtomicBool, tx: &Sender<T>) {
     while !stop.load(Ordering::SeqCst) {
         let ev = mpv.wait_event(1.0);
         let out = match ev {
+            Event::Preloaded(id) => {
+                if below_4k(|key| mpv.property(key)) == Some(true)
+                    && mpv.command(&["set", "file-local-options/vd-lavc-threads", "4"]).is_ok()
+                {
+                    crate::text::trace("decoder threads 4");
+                }
+                mpv.continue_hook(id);
+                continue;
+            }
             Event::Other | Event::StartFile | Event::Seek | Event::VideoReconfig => continue,
             Event::Shutdown => EngineEvent::Shutdown,
             Event::FileLoaded => EngineEvent::FileLoaded,
@@ -370,6 +401,31 @@ fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, stop: &AtomicBool, tx: &Sender<T>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_threads_follow_the_largest_track() {
+        let small = |w: &str, h: &str| {
+            below_4k(|key| {
+                Some(
+                    match key {
+                        "track-list/count" => "2",
+                        "track-list/0/type" | "track-list/1/type" => "video",
+                        "track-list/0/demux-w" => "1920",
+                        "track-list/0/demux-h" => "1080",
+                        "track-list/1/demux-w" => w,
+                        "track-list/1/demux-h" => h,
+                        _ => return None,
+                    }
+                    .to_owned(),
+                )
+            })
+        };
+        assert_eq!(small("2560", "1440"), Some(true));
+        assert_eq!(small("3840", "1608"), Some(false));
+        assert_eq!(small("3840", "2160"), Some(false));
+        assert_eq!(small("0", "0"), Some(false));
+        assert_eq!(below_4k(|_| None), None);
+    }
 
     #[test]
     fn tracks_parse_from_mpv_json() {

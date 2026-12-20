@@ -32,6 +32,12 @@ mod ffi {
     }
 
     #[repr(C)]
+    pub struct MpvEventHook {
+        pub name: *const c_char,
+        pub id: u64,
+    }
+
+    #[repr(C)]
     pub struct MpvEventProperty {
         pub name: *const c_char,
         pub format: c_int,
@@ -76,6 +82,7 @@ mod ffi {
     pub const EVENT_SEEK: c_int = 20;
     pub const EVENT_PLAYBACK_RESTART: c_int = 21;
     pub const EVENT_PROPERTY_CHANGE: c_int = 22;
+    pub const EVENT_HOOK: c_int = 25;
 
     pub const RENDER_PARAM_INVALID: c_int = 0;
     pub const RENDER_PARAM_API_TYPE: c_int = 1;
@@ -93,6 +100,10 @@ mod ffi {
         pub fn mpv_client_api_version() -> u64;
         pub fn mpv_error_string(error: c_int) -> *const c_char;
         pub fn mpv_create() -> *mut MpvHandle;
+        pub fn mpv_hook_add(ctx: *mut MpvHandle, userdata: u64, name: *const c_char, priority: c_int) -> c_int;
+        pub fn mpv_hook_continue(ctx: *mut MpvHandle, id: u64) -> c_int;
+        pub fn mpv_get_property_string(ctx: *mut MpvHandle, name: *const c_char) -> *mut c_char;
+        pub fn mpv_free(data: *mut c_void);
         pub fn mpv_initialize(ctx: *mut MpvHandle) -> c_int;
         pub fn mpv_terminate_destroy(ctx: *mut MpvHandle);
         pub fn mpv_set_option_string(ctx: *mut MpvHandle, name: *const c_char, data: *const c_char) -> c_int;
@@ -219,6 +230,28 @@ impl Mpv {
         Ok(f(ptrs.as_mut_ptr()))
     }
 
+    pub fn hook_preloaded(&self) -> Result<(), Error> {
+        // SAFETY: live handle, static hook name. The event loop continues each hook.
+        let code = unsafe { ffi::mpv_hook_add(self.raw(), 0, c"on_preloaded".as_ptr(), 0) };
+        check(code, || "on_preloaded".into())
+    }
+
+    pub fn continue_hook(&self, id: u64) {
+        // SAFETY: id came from this handle and is consumed once.
+        unsafe { ffi::mpv_hook_continue(self.raw(), id) };
+    }
+
+    pub fn property(&self, name: &str) -> Option<String> {
+        let name = CString::new(name).ok()?;
+        // SAFETY: mpv returns an owned NUL-terminated string or NULL.
+        unsafe {
+            let ptr = NonNull::new(ffi::mpv_get_property_string(self.raw(), name.as_ptr()))?;
+            let value = CStr::from_ptr(ptr.as_ptr()).to_string_lossy().into_owned();
+            ffi::mpv_free(ptr.as_ptr().cast());
+            Some(value)
+        }
+    }
+
     /// Run a command and wait for mpv to accept it.
     pub fn command(&self, args: &[&str]) -> Result<(), Error> {
         // SAFETY: the array is NULL-terminated and outlives the call.
@@ -258,6 +291,10 @@ impl Mpv {
         // stay valid until the next wait_event call, and are copied out here.
         let ev = unsafe { &*ffi::mpv_wait_event(self.raw(), timeout) };
         match ev.event_id {
+            ffi::EVENT_HOOK => {
+                // SAFETY: MPV_EVENT_HOOK carries an mpv_event_hook.
+                Event::Preloaded(unsafe { (*ev.data.cast::<ffi::MpvEventHook>()).id })
+            }
             ffi::EVENT_SHUTDOWN => Event::Shutdown,
             ffi::EVENT_START_FILE => Event::StartFile,
             ffi::EVENT_FILE_LOADED => Event::FileLoaded,
@@ -354,6 +391,7 @@ pub enum EndReason {
 
 #[derive(Clone, Debug)]
 pub enum Event {
+    Preloaded(u64),
     Shutdown,
     StartFile,
     FileLoaded,

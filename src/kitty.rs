@@ -248,39 +248,42 @@ pub struct Frame {
 
 impl Frame {
     /// Escape sequences that display this frame without moving the cursor.
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub fn encode(&self, out: &mut impl Write) -> io::Result<()> {
         let Placement { col, row, x_off, y_off } = self.place;
         // Save cursor, move, transmit+place, restore cursor.
-        let _ = write!(out, "\x1b7\x1b[{};{}H", row + 1, col + 1);
+        write!(out, "\x1b7\x1b[{};{}H", row + 1, col + 1)?;
         let head = format!(
             "a=T,f=32,s={},v={},i={},p=1,q=2,C=1,X={x_off},Y={y_off},z={}",
             self.width, self.height, self.image_id, self.z
         );
         match &self.pixels {
             FramePixels::Shared(shm) => {
-                let _ = write!(
+                write!(
                     out,
                     "\x1b_G{head},t=s,S={};{}\x1b\\",
                     shm.len,
                     B64.encode(shm.name.as_bytes())
-                );
+                )?;
             }
             FramePixels::Bytes(bytes) => {
-                let encoded = B64.encode(bytes);
-                let chunks: Vec<&[u8]> = encoded.as_bytes().chunks(4096).collect();
-                for (i, chunk) in chunks.iter().enumerate() {
-                    let more = u8::from(i + 1 < chunks.len());
+                // Three bytes encode to four. Only the last packet may have padding.
+                let mut packet = [0; 4096];
+                let chunks = bytes.chunks(packet.len() / 4 * 3);
+                let count = chunks.len();
+                for (i, chunk) in chunks.enumerate() {
+                    let more = u8::from(i + 1 < count);
                     if i == 0 {
-                        let _ = write!(out, "\x1b_G{head},t=d,m={more};");
+                        write!(out, "\x1b_G{head},t=d,m={more};")?;
                     } else {
-                        let _ = write!(out, "\x1b_Gm={more},q=2;");
+                        write!(out, "\x1b_Gm={more},q=2;")?;
                     }
-                    out.extend_from_slice(chunk);
-                    out.extend_from_slice(b"\x1b\\");
+                    let n = B64.encode_slice(chunk, &mut packet).expect("one Kitty packet");
+                    out.write_all(&packet[..n])?;
+                    out.write_all(b"\x1b\\")?;
                 }
             }
         }
-        out.extend_from_slice(b"\x1b8");
+        out.write_all(b"\x1b8")
     }
 
     /// Release the shm name of a frame that was never sent.
@@ -316,10 +319,11 @@ mod tests {
 
     #[test]
     fn direct_frames_are_chunked_and_terminated() {
+        let original: Vec<u8> = (0..=255).cycle().take(64 * 64 * 4).collect();
         let frame = Frame {
             width: 64,
             height: 64,
-            pixels: FramePixels::Bytes(vec![7; 64 * 64 * 4]),
+            pixels: FramePixels::Bytes(original.clone()),
             place: Placement {
                 col: 2,
                 row: 3,
@@ -330,10 +334,20 @@ mod tests {
             image_id: 1,
         };
         let mut out = Vec::new();
-        frame.encode(&mut out);
+        frame.encode(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("\x1b7\x1b[4;3H\x1b_Ga=T,f=32,s=64,v=64,i=1,p=1,q=2,C=1,X=1,Y=0,z=-1,t=d,m=1;"));
         assert!(text.ends_with("\x1b\\\x1b8"));
+        let pixels: Vec<u8> = text
+            .split("\x1b_G")
+            .skip(1)
+            .flat_map(|packet| {
+                let payload = packet.split_once(';').unwrap().1.split_once("\x1b\\").unwrap().0;
+                assert!(payload.len() <= 4096);
+                B64.decode(payload).unwrap()
+            })
+            .collect();
+        assert_eq!(pixels, original);
         // 16 KiB of pixels in base64 needs several 4 KiB chunks.
         assert!(text.matches("\x1b_Gm=1,q=2;").count() >= 4);
         assert_eq!(text.matches("\x1b_Gm=0,q=2;").count(), 1);

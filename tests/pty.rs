@@ -232,6 +232,18 @@ fn refuses_a_terminal_without_graphics_and_restores_it() {
 }
 
 #[test]
+fn paused_controls_show_the_skip_action_and_quit() {
+    let source = clip(30);
+    let mut t = Term::spawn("controls", true, &args(&[&source]), Stdio::null(), &[]);
+    assert!(t.wait_for("Skip opening", Duration::from_secs(10)));
+    t.send(b" ");
+    assert!(t.wait_for("Paused", Duration::from_secs(5)));
+    assert!(t.output().contains("quit"));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+}
+
+#[test]
 fn plays_quits_and_leaves_the_terminal_as_found() {
     let mut t = Term::spawn("quit", true, &args(&[SOURCE]), Stdio::null(), &[]);
     let before = termios(&t.slave);
@@ -247,6 +259,49 @@ fn plays_quits_and_leaves_the_terminal_as_found() {
     assert!(tail.contains("\x1b[?1003l") && tail.contains("\x1b[?25h") && tail.ends_with("\x1b[?1049l"));
     assert_eq!(termios(&t.slave), before);
     assert_eq!(t.stdout(), "", "stdout must stay clean for callers");
+}
+
+#[test]
+fn separate_hovers_render_both_previews_with_one_decoder() {
+    let dir = scratch("hover-trace");
+    let trace = dir.join("trace.txt");
+    let media = clip(30);
+    let mut t = Term::spawn(
+        "hover",
+        true,
+        &args(&[&media]),
+        Stdio::null(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    t.send(b" ");
+    assert!(t.wait_for("Paused", Duration::from_secs(5)));
+    let wait_for_trace = |event: &str, count: usize| {
+        let start = Instant::now();
+        while std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with(event))
+            .count()
+            < count
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "missing {event} on hover {count}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for (count, col) in [(1, 42), (2, 87)] {
+        t.send(format!("\x1b[<35;{col};38M").as_bytes());
+        wait_for_trace("thumbnail ", count);
+        t.send(b"\x1b[<35;65;20M");
+    }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    let log = std::fs::read_to_string(&trace).unwrap();
+    assert_eq!(log.lines().filter(|l| *l == "thumbnails ready").count(), 1, "{log}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

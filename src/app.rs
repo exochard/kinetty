@@ -574,13 +574,19 @@ fn skip_kind(title: &str) -> Option<&'static str> {
     }
 }
 
-pub fn skip_label(kind: &str) -> String {
-    match kind {
-        "opening" => "Skip opening".into(),
-        "ending" => "Skip ending".into(),
-        "recap" => "Skip recap".into(),
-        "preview" => "Skip preview".into(),
-        other => format!("Skip {}", crate::text::clean(other)),
+fn skip_label(kind: &str, label: &str) -> String {
+    let label = crate::text::clean(label);
+    let label = label.trim();
+    if label.is_empty() || label.eq_ignore_ascii_case(kind) {
+        format!("Skip {}", crate::text::clean(kind))
+    } else if label
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("skip"))
+    {
+        label.to_owned()
+    } else {
+        format!("Skip {label}")
     }
 }
 
@@ -710,11 +716,7 @@ impl App {
             .find(|(_, s)| t >= s.start && t < s.end - 0.5)
             .map(|(index, s)| ActiveSkip {
                 index,
-                label: if s.label.is_empty() {
-                    skip_label(&s.kind)
-                } else {
-                    crate::text::clean(&s.label)
-                },
+                label: skip_label(&s.kind, &s.label),
                 end: s.end,
             })
     }
@@ -992,6 +994,9 @@ impl App {
                     Prop::PlaylistPos(v) => m.playlist_pos = v,
                     Prop::PlaylistCount(v) => m.playlist_count = v,
                     Prop::Path(v) => {
+                        if m.path != v {
+                            self.previews.worker = None;
+                        }
                         m.path = v;
                         self.ui.thumb_asked = None;
                     }
@@ -1784,7 +1789,12 @@ impl App {
                     Controls::Hidden => Controls::OnInput,
                 };
             }
-            ui::RowAction::Thumbnails => self.settings.ui.thumbnails = !self.settings.ui.thumbnails,
+            ui::RowAction::Thumbnails => {
+                self.settings.ui.thumbnails = !self.settings.ui.thumbnails;
+                if !self.settings.ui.thumbnails {
+                    self.previews.worker = None;
+                }
+            }
             ui::RowAction::FullTerminal => self.toggle_full(io),
             ui::RowAction::Stats => self.open(MenuKind::Stats),
         }
@@ -1933,7 +1943,11 @@ impl App {
     // ---- thumbnails ------------------------------------------------------
 
     fn update_thumb(&mut self, hit: Option<&Hit>, col: u16, io: &mut Io<'_>) {
-        let over = matches!(hit, Some(Hit::Timeline)) && self.settings.ui.thumbnails && self.media.can_seek();
+        let over = self.ui.menus.is_empty()
+            && self.ui.prompt.is_none()
+            && matches!(hit, Some(Hit::Timeline))
+            && self.settings.ui.thumbnails
+            && self.media.can_seek();
         let time = if over {
             self.ui.layout.time_at(col, self.media.duration)
         } else {
@@ -1954,7 +1968,9 @@ impl App {
                 }
             }
             None => {
-                if self.ui.thumb_asked.take().is_some() || self.ui.thumb_shown.take().is_some() {
+                let requested = self.ui.thumb_asked.take();
+                let shown = self.ui.thumb_shown.take();
+                if requested.is_some() || shown.is_some() {
                     if let Some(w) = &self.previews.worker {
                         w.cancel();
                     }
@@ -2025,7 +2041,7 @@ impl App {
     fn draw(&mut self, io: &mut Io<'_>) -> anyhow::Result<()> {
         let now = Instant::now();
         // A preview belongs to the visible timeline; it goes when that hides.
-        if !self.controls_visible(now) {
+        if !self.controls_visible(now) || self.ui.prompt.is_some() || !self.ui.menus.is_empty() {
             self.ui.hover = None;
             self.update_thumb(None, 0, io);
         }
@@ -2076,6 +2092,14 @@ mod tests {
             "ctrl-c"
         );
         assert_eq!(key_name(&k(KeyCode::Tab, KeyModifiers::NONE)).unwrap(), "tab");
+    }
+
+    #[test]
+    fn skip_actions_keep_custom_titles_and_one_verb() {
+        assert_eq!(skip_label("ending", "Ending"), "Skip ending");
+        assert_eq!(skip_label("opening", ""), "Skip opening");
+        assert_eq!(skip_label("opening", "Skip intro"), "Skip intro");
+        assert_eq!(skip_label("recap", "Last week"), "Skip Last week");
     }
 
     #[test]

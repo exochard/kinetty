@@ -1,6 +1,6 @@
 # kinetty
 
-Play video inside the terminal. Decoding, audio sync and styled subtitles come from libmpv; the picture is drawn with the Kitty graphics protocol and the controls are ordinary terminal text.
+Watch video in a terminal that supports Kitty graphics. kinetty uses libmpv for playback and draws the controls as terminal text.
 
 ```sh
 kinetty movie.mkv
@@ -45,7 +45,7 @@ Uninstalling is removing that file; settings live in `~/.config/kinetty/`.
 | Esc | close the top layer |
 | q | quit |
 
-Moving the mouse shows the timeline, the status line and a row of key hints. Every hint is clickable, the timeline can be dragged and shows a preview, a click on the picture pauses, and scrolling changes the volume.
+Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. You can also click any shortcut below the timeline.
 
 ## Commands
 
@@ -61,6 +61,8 @@ Moving the mouse shows the timeline, the status line and a row of key hints. Eve
 ## Settings
 
 `kinetty --sample-config > ~/.config/kinetty/config.toml` writes every setting with its default. Layers apply in this order: built-in defaults, the file, the selected profile, then `--set section.key=value`. `--print-config` shows the result and where each value came from.
+
+Software decoding uses four threads below 4K. UHD and tracks with unknown dimensions use mpv’s automatic thread selection. Set `vd-lavc-threads` under `[engine.options]` to override this per-file choice.
 
 Themes are TOML files with colours only, in `~/.config/kinetty/themes/NAME.toml`, chosen with `[theme] name = "NAME"`. `NO_COLOR` turns colour off; focus then shows as reverse video.
 

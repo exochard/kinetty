@@ -154,7 +154,6 @@ fn render_loop(
     let mut seen_gen = 0u64;
     let mut flip = 0usize;
     let mut failures = 0u32;
-    let mut scratch: Vec<u8> = Vec::new();
     while !stop.load(Ordering::SeqCst) {
         signal.wait(Duration::from_millis(250));
         if stop.load(Ordering::SeqCst) {
@@ -189,11 +188,11 @@ fn render_loop(
                 Err(Fault::Render(e)) => Err(e),
             },
             Transport::Direct => {
-                scratch.resize(len, 0);
+                let mut scratch = vec![0; len];
                 match ctx.render(t.width, t.height, stride, &mut scratch) {
                     Ok(()) => {
                         kitty::make_opaque(&mut scratch);
-                        Ok(FramePixels::Bytes(scratch.clone()))
+                        Ok(FramePixels::Bytes(scratch))
                     }
                     Err(e) => Err(e.to_string()),
                 }

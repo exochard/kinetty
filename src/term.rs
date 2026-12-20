@@ -7,7 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -241,15 +241,11 @@ struct Shown {
     video: Option<u32>,
 }
 
-fn write_loop(mut tty: File, rx: Receiver<Out>, slots: &Slots) {
+fn write_loop(tty: File, rx: Receiver<Out>, slots: &Slots) {
     let mut shown = Shown { video: None };
-    let mut buf = Vec::with_capacity(1 << 16);
-    loop {
-        let first = match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(m) => m,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return,
-        };
+    let mut tty = io::BufWriter::with_capacity(1 << 16, tty);
+    let mut buf = Vec::new();
+    while let Ok(first) = rx.recv() {
         let mut syncs = Vec::new();
         let mut handle = |m: Out, buf: &mut Vec<u8>| match m {
             Out::Text(t) => buf.extend_from_slice(&t),
@@ -260,26 +256,28 @@ fn write_loop(mut tty: File, rx: Receiver<Out>, slots: &Slots) {
         while let Ok(m) = rx.try_recv() {
             handle(m, &mut buf);
         }
-        for f in slots.take() {
-            let is_video = f.z < 0;
-            let id = f.image_id;
-            f.encode(&mut buf);
-            if is_video
-                && let Some(old) = shown.video.replace(id)
-                && old != id
-            {
-                kitty::delete_image(&mut buf, old);
-            }
-        }
-        if !buf.is_empty() {
-            if let Err(e) = tty.write_all(&buf).and_then(|_| tty.flush()) {
-                // A closed terminal ends drawing; the main loop sees the
-                // hangup through input and shuts down.
-                if e.kind() == io::ErrorKind::BrokenPipe {
-                    return;
+        let frames = slots.take();
+        let written = (|| -> io::Result<()> {
+            for f in &frames {
+                tty.write_all(&buf)?;
+                buf.clear();
+                f.encode(&mut tty)?;
+                if f.z < 0
+                    && let Some(old) = shown.video.replace(f.image_id)
+                    && old != f.image_id
+                {
+                    kitty::delete_image(&mut buf, old);
                 }
             }
+            tty.write_all(&buf)?;
             buf.clear();
+            tty.flush()
+        })();
+        if written.is_err() {
+            for frame in frames {
+                frame.discard();
+            }
+            return;
         }
         for s in syncs {
             let _ = s.send(());
