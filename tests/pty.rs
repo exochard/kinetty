@@ -422,22 +422,20 @@ fn media_on_stdin_with_keys_from_the_terminal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn manifest(dir: &Path, source: &str, extra: &str) -> (PathBuf, PathBuf, std::os::unix::net::UnixListener) {
+fn manifest(dir: &Path, source: &str, extra: &str, sock: Option<&Path>) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
-    let sock = dir.join("events.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let result = dir.join("result.json");
     let path = dir.join("session.json");
     let body = format!(
-        r#"{{"contract":1,"source":"{source}","title":"Fixture","events":"{}","result":"{}",
+        r#"{{"contract":1,"source":"{source}","title":"Fixture","events":{},"result":"{}",
             "options":{{"ao":"null","hwdec":"no"}},
             "skips":[{{"kind":"opening","start":1,"end":3}}],"next":true{extra}}}"#,
-        sock.display(),
+        serde_json::to_string(&sock).unwrap(),
         result.display()
     );
     std::fs::write(&path, body).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    (path, result, listener)
+    (path, result)
 }
 
 fn collect_events(listener: std::os::unix::net::UnixListener) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
@@ -542,7 +540,9 @@ fn session_selects_primary_captions_without_input() {
 #[test]
 fn a_session_reports_events_and_a_result() {
     let dir = scratch("session-quit");
-    let (path, result, listener) = manifest(&dir, &clip(30), "");
+    let sock = dir.join("events.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let (path, result) = manifest(&dir, &clip(30), "", Some(&sock));
     let events = collect_events(listener);
     let mut t = Term::spawn(
         "session",
@@ -572,8 +572,7 @@ fn a_session_reports_events_and_a_result() {
 #[test]
 fn a_session_that_plays_to_the_end_reports_eof_once_and_skips_on_request() {
     let dir = scratch("session-eof");
-    let (path, result, listener) = manifest(&dir, &clip(5), r#","auto_skip":["opening"]"#);
-    let events = collect_events(listener);
+    let (path, result) = manifest(&dir, &clip(5), r#","auto_skip":["opening"]"#, None);
     let trace = dir.join("trace.txt");
     let mut t = Term::spawn(
         "session-eof-term",
@@ -592,16 +591,15 @@ fn a_session_that_plays_to_the_end_reports_eof_once_and_skips_on_request() {
         t.output().contains("Skipped opening"),
         "the confirmed skip was not announced"
     );
-    let ev = events.join().unwrap();
-    assert!(!ev.is_empty());
+    assert!(r["position"].as_f64().is_some_and(|p| p >= 3.0), "{r}");
+    assert_eq!(r["duration"], 5.0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn an_automatic_skip_on_a_stream_that_cannot_seek_is_not_announced() {
     let dir = scratch("session-noseek");
-    let (path, result, listener) = manifest(&dir, "-", r#","auto_skip":["opening"]"#);
-    let events = collect_events(listener);
+    let (path, result) = manifest(&dir, "-", r#","auto_skip":["opening"]"#, None);
     let trace = dir.join("trace.txt");
     let mut t = Term::spawn(
         "session-noseek-term",
@@ -627,7 +625,6 @@ fn an_automatic_skip_on_a_stream_that_cannot_seek_is_not_announced() {
         "a skip was claimed"
     );
     let _ = feeder.join();
-    let _ = events.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

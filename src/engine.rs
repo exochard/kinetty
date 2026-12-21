@@ -222,8 +222,9 @@ fn translate(which: Watched, value: PropValue) -> Option<Prop> {
     };
     Some(match which {
         Watched::Pause => Prop::Pause(flag(&value)),
-        Watched::TimePos => Prop::Time(double(&value)),
-        Watched::Duration => Prop::Duration(double(&value).filter(|d| *d > 0.0)),
+        // libmpv withdraws properties on unload. Keep the last clock for the caller.
+        Watched::TimePos => Prop::Time(Some(double(&value)?)),
+        Watched::Duration => Prop::Duration(Some(double(&value).filter(|d| *d > 0.0)?)),
         Watched::Seeking => Prop::Seeking(flag(&value)),
         Watched::Buffering => Prop::Buffering(flag(&value)),
         Watched::Seekable => Prop::Seekable(flag(&value)),
@@ -403,6 +404,17 @@ fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, stop: &AtomicBool, tx: &Sender<T>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unload_does_not_clear_the_session_clock() {
+        for property in [Watched::TimePos, Watched::Duration] {
+            assert!(translate(property, PropValue::Unavailable).is_none());
+        }
+        assert!(matches!(
+            translate(Watched::TimePos, PropValue::Double(0.0)),
+            Some(Prop::Time(Some(0.0)))
+        ));
+    }
 
     #[test]
     fn decoder_threads_follow_the_largest_track() {

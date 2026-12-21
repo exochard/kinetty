@@ -263,22 +263,29 @@ pub struct Outcome {
 /// the caller never reads half a result.
 pub fn write_result(path: &Path, outcome: &Outcome) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(
-        ".{}.{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("result"),
-        std::process::id()
-    ));
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("result");
     let body = serde_json::to_vec(outcome).map_err(std::io::Error::other)?;
-    {
-        let mut f = std::fs::OpenOptions::new()
+    let mut suffix = String::new();
+    let mut sequence = 0u64;
+    let (tmp, mut file) = loop {
+        let tmp = dir.join(format!(".{name}.{}{suffix}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&body)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                sequence += 1;
+                suffix = format!(".{sequence}");
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(&body).and_then(|_| file.sync_all());
+    drop(file);
+    written.and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }
@@ -366,7 +373,11 @@ mod tests {
             marks: Default::default(),
             error: None,
         };
+        let stale = dir.join(format!(".result.json.{}.tmp", std::process::id()));
+        std::fs::write(&stale, b"previous session").unwrap();
         write_result(&path, &o).unwrap();
+        assert_eq!(std::fs::read(&stale).unwrap(), b"previous session");
+        std::fs::remove_file(stale).unwrap();
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["reason"], "quit");
         assert_eq!(v["position"], 61.5);
