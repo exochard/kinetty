@@ -1562,10 +1562,12 @@ fn reload_changes_what_is_playing_and_keeps_the_rest() {
     // The file asks for the same volume as before, so the viewer's stays.
     assert!(!log.contains("set volume 80"), "{log}");
     // The same goes for what the settings panel changed.
-    t.send(b"ol");
+    t.send(b"o");
+    t.sees("SUBTITLES");
+    t.send(b"l");
     wait_for_trace(&t.trace, "set sub-scale 1.6", 1);
     t.send(b"\x1b");
-    t.see("the panel closed", |s| !s.iter().any(|r| r.contains("Authored")));
+    t.see("the panel closed", |s| !s.iter().any(|r| r.contains("SUBTITLES")));
     let log = reload(&mut t, changed, 2);
     assert_eq!(log.matches("set sub-scale").count(), 2, "{log}");
     let log = reload(&mut t, "[playback]\nvolume = 60\n", 3);
