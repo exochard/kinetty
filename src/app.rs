@@ -237,6 +237,33 @@ pub struct ActiveSkip {
     pub end: f64,
 }
 
+#[derive(Clone, Copy)]
+pub struct PendingSeek {
+    id: u64,
+    target: f64,
+    accepted: bool,
+}
+
+impl PendingSeek {
+    fn reply(pending: &mut Option<Self>, id: u64, success: bool) {
+        if let Some(seek) = pending
+            && seek.id == id
+        {
+            if success {
+                seek.accepted = true;
+            } else {
+                *pending = None;
+            }
+        }
+    }
+
+    fn restarted(pending: &mut Option<Self>) {
+        // Playback restarts carry no request id. Ignore queued restarts
+        // until mpv has acknowledged the latest command.
+        pending.take_if(|seek| seek.accepted);
+    }
+}
+
 pub struct Ui {
     pub size: term::Size,
     pub prompt: Option<Editor>,
@@ -249,7 +276,7 @@ pub struct Ui {
     pub reveal_until: Option<Instant>,
     pub hover: Option<(u16, u16)>,
     pub scrub: Option<Scrub>,
-    pub pending_seek: Option<f64>,
+    pub pending_seek: Option<PendingSeek>,
     pub message: Option<Message>,
     pub full_terminal: bool,
     pub layout: Layout,
@@ -727,7 +754,7 @@ impl App {
         self.ui
             .scrub
             .map(|s| s.target)
-            .or(self.ui.pending_seek)
+            .or(self.ui.pending_seek.map(|s| s.target))
             .or(self.media.time)
     }
 
@@ -1099,6 +1126,7 @@ impl App {
                     marks: self.ctx.marks.clone(),
                     ..Default::default()
                 };
+                self.ui.pending_seek = None;
                 self.media.loaded = true;
                 self.skipped.iter_mut().for_each(|s| *s = false);
                 // Session captions arrive after mpv has selected embedded tracks.
@@ -1127,7 +1155,7 @@ impl App {
                 true
             }
             EngineEvent::Restarted => {
-                self.ui.pending_seek = None;
+                PendingSeek::restarted(&mut self.ui.pending_seek);
                 true
             }
             EngineEvent::EndFile(reason) => {
@@ -1148,17 +1176,16 @@ impl App {
                 true
             }
             EngineEvent::Reply { id, error } => {
+                PendingSeek::reply(&mut self.ui.pending_seek, id, error.is_none());
                 let skip = self
                     .auto_skip_seek
                     .take_if(|(want, _)| *want == id)
                     .map(|(_, kind)| kind);
                 match (error, skip) {
                     (Some(e), Some(kind)) => {
-                        self.ui.pending_seek = None;
                         self.say(Tone::Error, format!("Could not skip {kind}: {e}"));
                     }
                     (Some(e), None) => {
-                        self.ui.pending_seek = None;
                         self.say(Tone::Error, e);
                     }
                     (None, Some(kind)) => self.say(Tone::Info, format!("Skipped {kind}")),
@@ -1208,12 +1235,13 @@ impl App {
         }
         let end = self.media.duration.unwrap_or(f64::MAX);
         let t = target.clamp(0.0, (end - 0.5).max(0.0));
-        self.ui.pending_seek = Some(t);
-        let id = self.send_cmd(&["seek", &format!("{t:.3}"), "absolute"]);
-        if id.is_none() {
-            self.ui.pending_seek = None;
-        }
-        id
+        let id = self.send_cmd(&["seek", &format!("{t:.3}"), "absolute"])?;
+        self.ui.pending_seek = Some(PendingSeek {
+            id,
+            target: t,
+            accepted: false,
+        });
+        Some(id)
     }
 
     /// Whether ranges of this kind are skipped without asking.
@@ -2521,6 +2549,26 @@ pub fn redact(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_seek_survives_stale_replies_and_restarts() {
+        let seek = PendingSeek {
+            id: 2,
+            target: 10.0,
+            accepted: false,
+        };
+        let mut pending = Some(seek);
+        PendingSeek::reply(&mut pending, 1, false);
+        PendingSeek::reply(&mut pending, 1, true);
+        PendingSeek::restarted(&mut pending);
+        assert_eq!(pending.unwrap().target, 10.0);
+        PendingSeek::reply(&mut pending, 2, true);
+        PendingSeek::restarted(&mut pending);
+        assert!(pending.is_none());
+        pending = Some(seek);
+        PendingSeek::reply(&mut pending, 2, false);
+        assert!(pending.is_none());
+    }
 
     #[test]
     fn key_names_match_binding_names() {
