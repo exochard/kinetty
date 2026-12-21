@@ -1171,3 +1171,54 @@ fn eof_forgets_the_clock_and_keeps_marks() {
     assert!(state.join("queue.json").is_file());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn embedded_dialogue_seeks_on_commit() {
+    let dir = scratch("embedded");
+    let trace = dir.join("trace.txt");
+    let sub = dir.join("talk.srt");
+    let mkv = dir.join("talk.mkv");
+    std::fs::write(
+        &sub,
+        "1\n00:00:04,000 --> 00:00:06,000\nHello world\n\n2\n00:00:09,000 --> 00:00:12,000\nHello again\n",
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i", &clip(30), "-i"])
+            .arg(sub)
+            .args([
+                "-map",
+                "0:v",
+                "-map",
+                "1:s",
+                "-c",
+                "copy",
+                "-disposition:s:0",
+                "default"
+            ])
+            .arg(&mkv)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut t = Term::spawn(
+        "embedded-tty",
+        true,
+        &args(&[mkv.to_str().unwrap()]),
+        Stdio::null(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("\x1b_Ga=T", wait));
+    wait_for_trace(&trace, "file loaded", 1);
+    t.send(b" D");
+    assert!(t.wait_for("Hello again", wait));
+    t.send(b"/hello\rj");
+    assert!(t.wait_for("filter", wait));
+    t.send(b"\r");
+    wait_for_trace(&trace, "seek 9.000", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}

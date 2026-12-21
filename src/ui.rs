@@ -643,6 +643,7 @@ fn heading(label: &str) -> Row {
 pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
     let on = |b: bool| if b { "on" } else { "off" }.to_string();
     match kind {
+        MenuKind::Dialogue => vec![],
         MenuKind::Tracks => {
             let mut rows = vec![heading("Audio")];
             for t in app.media.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
@@ -889,6 +890,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
 
 fn menu_title(kind: &MenuKind) -> &'static str {
     match kind {
+        MenuKind::Dialogue => "Dialogue   / filter",
         MenuKind::Tracks => "Audio and subtitles",
         MenuKind::Episodes => "Episodes",
         MenuKind::Playlist(_) => "Playlist   J K move   d remove",
@@ -909,7 +911,12 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         return;
     }
     let max_body = bottom.saturating_sub(4) as usize;
-    let body = rows.len().min(max_body);
+    let total = if menu.kind == MenuKind::Dialogue {
+        app.nav.matches.len()
+    } else {
+        rows.len()
+    };
+    let body = total.min(max_body);
     let h = body as u16 + 2;
     let x = s.cols - w - 2;
     let y = bottom.saturating_sub(h + 1).max(1);
@@ -935,13 +942,38 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
     });
     // Keep the cursor in view.
     let selectable = !matches!(menu.kind, MenuKind::Help | MenuKind::Stats);
-    let mut first = menu.scroll.min(rows.len().saturating_sub(body));
+    let mut first = menu.scroll.min(total.saturating_sub(body));
     if selectable {
         if menu.cursor < first {
             first = menu.cursor;
         } else if menu.cursor >= first + body {
             first = menu.cursor + 1 - body;
         }
+    }
+    if menu.kind == MenuKind::Dialogue {
+        first = menu.cursor.saturating_sub(body / 2).min(total.saturating_sub(body));
+        for (offset, &at) in app.nav.matches.iter().skip(first).take(body).enumerate() {
+            let i = first + offset;
+            let focused = i == menu.cursor;
+            let time = clock((at + app.media.sub_delay).max(0.0));
+            let prefix = format!("{} {time}  ", if focused { g.focus } else { " " });
+            let room = (w as usize).saturating_sub(width(&prefix) + 2);
+            let text = fit(app.nav.transcript.line(at, &app.nav.query), room, g.ell);
+            let role = if focused { Role::Selected } else { Role::Text };
+            push(
+                &mut l.items,
+                x + 1,
+                y + 1 + offset as u16,
+                vec![
+                    (prefix, if focused { role } else { Role::Accent }),
+                    (text.clone(), role),
+                    (" ".repeat(room.saturating_sub(width(&text))), role),
+                ],
+                Some(Hit::MenuRow(i)),
+                false,
+            );
+        }
+        return;
     }
     for (i, r) in rows.iter().enumerate().skip(first).take(body) {
         let yy = y + 1 + (i - first) as u16;

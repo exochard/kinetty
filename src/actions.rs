@@ -37,6 +37,7 @@ pub enum ActionId {
     Stats,
     Help,
     Command,
+    Dialogue,
     Search,
     MatchNext,
     MatchPrev,
@@ -240,6 +241,12 @@ pub const ACTIONS: &[Spec] = &[
         name: "help",
         help: "Keys and commands",
         keys: &["?"],
+    },
+    Spec {
+        id: ActionId::Dialogue,
+        name: "dialogue",
+        help: "Browse dialogue",
+        keys: &["D"],
     },
     Spec {
         id: ActionId::Search,

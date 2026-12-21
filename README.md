@@ -36,6 +36,7 @@ kinetty --check
 | `3l` `35%` `gg` `G` | counts, percentages, beginning and end |
 | `Alt-h` `Alt-l` | jump back or forward through previous positions |
 | `j` `k` | volume |
+| `D` | browse dialogue without leaving the picture |
 | `/` `n` `N` | search the dialogue and step through matches |
 | `Ma` `'a` | set a mark, then jump back to it |
 | `v` | loop a section |
@@ -53,7 +54,7 @@ kinetty --check
 
 The mouse works too. Hover over the timeline to preview a frame, click to seek, scroll to change the volume.
 
-Dialogue search reads subtitle files that sit beside the video (SRT, VTT or ASS). It can't see embedded or burned-in subtitles yet.
+Press `D`, type `/` and a phrase, then choose a line with `j` or `k`. Enter plays it. Search reads local SRT, VTT and ASS files directly. Install FFmpeg to search embedded text in local videos.
 
 ## See what is playing
 

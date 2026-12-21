@@ -14,7 +14,8 @@ Every key, command and setting. The [README](../README.md) covers installation.
 | @: | repeat the last accepted command |
 | j k, ↓ ↑ | volume |
 | m | mute |
-| / | search the selected external subtitle file |
+| D | browse dialogue in the selected track |
+| / | search dialogue |
 | n N | next or previous dialogue match |
 | M then a–z | save the current time under a letter |
 | ' then a–z | jump to a saved mark |
@@ -40,7 +41,9 @@ in `[keys.playback]` keeps its assigned action.
 
 Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
 
-Search reads local VTT, SRT and ASS files on demand. Embedded and burned-in subtitles cannot be searched. A program that launches the player through a session can receive changed marks in the result file when playback ends.
+Press `D` to see the lines around the playhead. Type `/` and a phrase to filter, move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Image subtitles and text burned into the picture have no searchable cues.
+
+A program that launches the player through a session can receive changed marks in the result file when playback ends.
 
 Press `i` or enter `:stats` to inspect playback. Use `j` and `k` to scroll,
 `l` to page forward and `h` to close. Measured video bitrate comes from

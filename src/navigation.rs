@@ -1,6 +1,5 @@
 //! Per-file navigation. Read the selected text track only when a search runs.
 use std::collections::BTreeMap;
-use std::path::Path;
 
 #[derive(Default)]
 pub struct Navigation {
@@ -11,7 +10,7 @@ pub struct Navigation {
     pub mark_pending: Option<bool>,
     pub matches: Vec<f64>,
     pub query: String,
-    pub track: String,
+    pub track: Option<crate::dialogue::Source>,
     pub transcript: Transcript,
     pub loop_start: Option<f64>,
     pub looping: bool,
@@ -24,19 +23,8 @@ pub enum Prefix {
 }
 
 impl Navigation {
-    pub fn search(&mut self, path: &str, query: &str) -> Result<(), String> {
-        self.matches.clear();
+    pub fn filter(&mut self, query: &str) -> Result<(), String> {
         self.query = query.trim().to_lowercase();
-        if self.query.is_empty() || !Path::new(path).is_file() {
-            return Err("Select a local VTT, SRT or ASS subtitle track".into());
-        }
-        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        if self.track != path || modified.is_none() || self.transcript.modified != modified {
-            let text = std::fs::read_to_string(path).map_err(|_| "Cannot read this subtitle track")?;
-            self.transcript = Transcript::parse(&text);
-            self.transcript.modified = modified;
-            self.track = path.into();
-        }
         self.matches = self.transcript.find(&self.query);
         if self.matches.is_empty() {
             return Err("No matching dialogue".into());
@@ -88,7 +76,7 @@ fn plain(text: &str) -> String {
         })
         .collect::<String>()
         .replace("\\N", " ")
-        .to_lowercase()
+        .replace("\\n", " ")
 }
 
 struct Cue {
@@ -98,12 +86,11 @@ struct Cue {
 
 #[derive(Default)]
 pub struct Transcript {
-    modified: Option<std::time::SystemTime>,
     cues: Vec<Cue>,
 }
 
 impl Transcript {
-    fn parse(text: &str) -> Self {
+    pub fn parse(text: &str) -> Self {
         let mut cues = Vec::new();
         let mut lines = text.lines();
         while let Some(line) = lines.next() {
@@ -114,7 +101,7 @@ impl Transcript {
                 {
                     cues.push(Cue {
                         start,
-                        text: plain(body),
+                        text: crate::text::clean(&plain(body)),
                     });
                 }
             } else if let Some((start, _)) = line.split_once("-->")
@@ -127,19 +114,28 @@ impl Transcript {
                     .join(" ");
                 cues.push(Cue {
                     start,
-                    text: plain(&body),
+                    text: crate::text::clean(&plain(&body)),
                 });
             }
         }
         cues.sort_by(|a, b| a.start.total_cmp(&b.start));
-        Self { cues, modified: None }
+        Self { cues }
+    }
+
+    pub fn line(&self, time: f64, query: &str) -> &str {
+        let start = self.cues.partition_point(|cue| cue.start < time);
+        self.cues[start..]
+            .iter()
+            .take_while(|c| c.start == time)
+            .find(|c| c.text.to_lowercase().contains(query))
+            .map_or("", |c| &c.text)
     }
 
     fn find(&self, query: &str) -> Vec<f64> {
         let mut hits: Vec<_> = self
             .cues
             .iter()
-            .filter(|cue| cue.text.contains(query))
+            .filter(|cue| cue.text.to_lowercase().contains(query))
             .map(|cue| cue.start)
             .collect();
         hits.dedup();

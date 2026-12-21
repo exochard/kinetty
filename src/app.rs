@@ -200,6 +200,7 @@ impl Context {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuKind {
+    Dialogue,
     Playlist(Arc<[playlist::Item]>),
     Episodes,
     Themes,
@@ -286,6 +287,7 @@ pub struct App {
     pub nav: crate::navigation::Navigation,
     previews: Previews,
     reported_failure: Option<String>,
+    dialogue: Option<crate::dialogue::Load>,
 }
 
 /// The preview decoder, started on the first hover over the timeline and
@@ -733,6 +735,7 @@ impl App {
                 tx: mpsc::channel().0,
             },
             reported_failure: None,
+            dialogue: None,
         }
     }
 
@@ -918,6 +921,22 @@ impl App {
     fn tick(&mut self) -> bool {
         let now = Instant::now();
         let mut dirty = false;
+        if self.dialogue.as_ref().is_some_and(|job| job.ready())
+            && let Some(mut job) = self.dialogue.take()
+        {
+            self.ui.message = None;
+            if crate::dialogue::Source::selected(&self.engine).as_ref() == Some(&job.source) {
+                match job.read() {
+                    Ok(transcript) => {
+                        self.nav.track = Some(job.source.clone());
+                        self.nav.transcript = transcript;
+                        self.filter_dialogue(&job.query, job.browse);
+                    }
+                    Err(e) => self.say(Tone::Error, e),
+                }
+            }
+            dirty = true;
+        }
         if let Some(m) = &self.ui.message
             && now >= m.until
         {
@@ -1107,6 +1126,8 @@ impl App {
             }
             EngineEvent::FileLoaded => {
                 crate::text::trace("file loaded");
+                self.dialogue = None;
+                self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
                 self.nav = crate::navigation::Navigation {
                     marks: self.ctx.marks.clone(),
                     ..Default::default()
@@ -1265,11 +1286,51 @@ impl App {
         self.ctx.auto_skip.iter().any(|k| k == kind) || self.settings.playback.auto_skip.iter().any(|k| k == kind)
     }
 
+    fn dialogue(&mut self, query: String, browse: bool) {
+        self.dialogue = None;
+        if !self.media.loaded {
+            self.say(Tone::Info, "Waiting for media");
+            return;
+        }
+        let Some(source) = crate::dialogue::Source::selected(&self.engine) else {
+            self.say(Tone::Info, "Select a local text subtitle track");
+            return;
+        };
+        if self.nav.track.as_ref() == Some(&source) {
+            self.filter_dialogue(&query, browse);
+        } else {
+            match crate::dialogue::Load::start(source, query, browse) {
+                Ok(job) => {
+                    self.dialogue = Some(job);
+                    self.say(Tone::Info, "Reading dialogue…");
+                }
+                Err(e) => self.say(Tone::Error, e),
+            }
+        }
+    }
+
+    fn filter_dialogue(&mut self, query: &str, browse: bool) {
+        self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
+        if let Err(e) = self.nav.filter(query) {
+            self.say(Tone::Info, e);
+        } else if browse {
+            self.open(MenuKind::Dialogue);
+            let now = self.shown_time().unwrap_or_default() - self.media.sub_delay;
+            if let Some(menu) = self.ui.menus.last_mut() {
+                menu.cursor = self
+                    .nav
+                    .matches
+                    .partition_point(|&t| t < now)
+                    .min(self.nav.matches.len() - 1);
+            }
+        } else {
+            self.jump_match(false);
+        }
+    }
+
     fn jump_match(&mut self, backwards: bool) {
         let delay = self.media.sub_delay;
-        if self.engine.property("current-tracks/sub/external-filename").as_deref() != Some(&self.nav.track)
-            || self.nav.matches.is_empty()
-        {
+        if crate::dialogue::Source::selected(&self.engine) != self.nav.track || self.nav.matches.is_empty() {
             self.say(Tone::Info, "Search this subtitle track with /");
             return;
         }
@@ -1609,6 +1670,13 @@ impl App {
             ActionId::Frame => self.async_cmd(&["frame-step"]),
             ActionId::BackFrame => self.async_cmd(&["frame-back-step"]),
             ActionId::Loop => self.loop_point(),
+            ActionId::Dialogue => {
+                if self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue) {
+                    self.ui.menus.pop();
+                } else {
+                    self.dialogue(String::new(), true);
+                }
+            }
             ActionId::MatchNext | ActionId::MatchPrev => self.jump_match(id == ActionId::MatchPrev),
             ActionId::Mark | ActionId::Jump => {
                 self.nav.mark_pending = Some(id == ActionId::Mark);
@@ -1759,18 +1827,12 @@ impl App {
     fn submit(&mut self, io: &mut Io<'_>) {
         let Some(ed) = self.ui.prompt.take() else { return };
         let target = self.ui.prompt_target.take();
-        if ed.text.trim().is_empty() {
+        let browse = self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue);
+        if self.ui.searching && (browse || !ed.text.trim().is_empty()) {
+            self.dialogue(ed.text, browse);
             return;
         }
-        if self.ui.searching {
-            let path = self
-                .engine
-                .property("current-tracks/sub/external-filename")
-                .unwrap_or_default();
-            match self.nav.search(&path, &ed.text) {
-                Ok(()) => self.jump_match(false),
-                Err(e) => self.say(Tone::Error, e),
-            }
+        if ed.text.trim().is_empty() {
             return;
         }
         self.ui.history.record(ed.text.clone());
@@ -1917,6 +1979,13 @@ impl App {
             self.suspend(io);
             return;
         }
+        if self.dialogue.is_some() {
+            self.dialogue = None;
+            self.ui.message = None;
+            if k.code == KeyCode::Esc {
+                return;
+            }
+        }
         if let Some(set) = self.nav.mark_pending.take() {
             self.ui.message = None;
             if let KeyCode::Char(c) = k.code
@@ -2018,7 +2087,11 @@ impl App {
             return false;
         };
         let rows = ui::menu_rows(self, &menu.kind);
-        let count = rows.len();
+        let count = if menu.kind == MenuKind::Dialogue {
+            self.nav.matches.len()
+        } else {
+            rows.len()
+        };
         let selectable = !matches!(menu.kind, MenuKind::Help | MenuKind::Stats);
         let visible = self
             .ui
@@ -2030,12 +2103,16 @@ impl App {
         let step = |m: &mut Menu, d: isize| {
             for _ in 0..count {
                 m.cursor = (m.cursor as isize + d).rem_euclid(count.max(1) as isize) as usize;
-                if !rows[m.cursor].heading {
+                if menu.kind == MenuKind::Dialogue || !rows[m.cursor].heading {
                     break;
                 }
             }
         };
         match k.code {
+            KeyCode::Char('/') if menu.kind == MenuKind::Dialogue => {
+                self.ui.searching = true;
+                self.ui.prompt = Some(Editor::default());
+            }
             KeyCode::Char(key @ ('J' | 'K' | 'd'))
                 if matches!(menu.kind, MenuKind::Playlist(_))
                     && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
@@ -2135,6 +2212,15 @@ impl App {
             return;
         };
         let rows = ui::menu_rows(self, &menu.kind);
+        if menu.kind == MenuKind::Dialogue {
+            self.ui.menus.pop();
+            if crate::dialogue::Source::selected(&self.engine) != self.nav.track {
+                self.say(Tone::Info, "Subtitle track changed");
+            } else if let Some(&t) = self.nav.matches.get(row) {
+                self.seek_to(t + self.media.sub_delay);
+            }
+            return;
+        }
         let Some(r) = rows.get(row) else { return };
         let up = dir >= 0;
         match r.action.clone() {

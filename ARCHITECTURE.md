@@ -21,6 +21,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `render.rs`: render loop and target geometry. The terminal writer alternates image IDs after coalescing frames.
 - `kitty.rs`: capability probe, shared-memory and direct frame transport.
 - `term.rs`: terminal modes (`Session`), size, the writer.
+- `dialogue.rs` reads local subtitles on a worker and owns the optional FFmpeg extraction process.
 - `navigation.rs` holds per-file marks and loop points. It reuses parsed subtitle cues until the track changes.
 - `timeline.rs` maps media time to terminal columns and tracks jumps and pending seeks.
 - `schedule.rs` chooses the next redraw and wake-up deadlines.
