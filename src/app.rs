@@ -871,22 +871,16 @@ impl App {
 
     fn event_loop(&mut self, io: &mut Io<'_>) -> anyhow::Result<()> {
         self.refresh_layout(io);
-        let mut next_draw = Instant::now();
-        let mut dirty = true;
+        let mut schedule = crate::schedule::Schedule::new(Instant::now());
         loop {
-            let now = Instant::now();
-            let mut deadline = now + Duration::from_millis(if self.media.paused { 250 } else { 100 });
-            if dirty {
-                deadline = deadline.min(next_draw);
-            }
-            if let Some(until) = self.ui.reveal_until {
-                deadline = deadline.min(until);
-            }
-            if let Some(message) = &self.ui.message {
-                deadline = deadline.min(message.until);
-            }
-            match io.rx.recv_timeout(deadline.saturating_duration_since(now)) {
-                Ok(ev) => dirty |= self.handle(ev, io),
+            let wait = schedule.wait(
+                Instant::now(),
+                self.media.paused,
+                self.ui.reveal_until,
+                self.ui.message.as_ref().map(|m| m.until),
+            );
+            match io.rx.recv_timeout(wait) {
+                Ok(ev) => schedule.dirty |= self.handle(ev, io),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.end
@@ -896,21 +890,21 @@ impl App {
             // Drain what else is waiting so stale samples and mouse moves
             // cost one redraw, not one each.
             while let Ok(ev) = io.rx.try_recv() {
-                dirty |= self.handle(ev, io);
+                schedule.dirty |= self.handle(ev, io);
             }
             if io.signals.term.swap(false, Ordering::SeqCst) {
                 self.end.get_or_insert((EndKind::Cancelled, None));
             }
             if io.signals.winch.swap(false, Ordering::SeqCst) {
                 self.refresh_layout(io);
-                dirty = true;
+                schedule.dirty = true;
             }
             if self.end.is_some() {
                 break;
             }
-            dirty |= self.tick();
+            schedule.dirty |= self.tick();
             if self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Stats) {
-                dirty |= self.inspector.refresh(
+                schedule.dirty |= self.inspector.refresh(
                     &self.engine,
                     &self.renderer_stats,
                     io.writer,
@@ -920,11 +914,8 @@ impl App {
             } else {
                 self.inspector.hide();
             }
-            let now = Instant::now();
-            if dirty && now >= next_draw {
+            if schedule.draw_due(Instant::now()) {
                 self.draw(io)?;
-                next_draw = now + Duration::from_millis(30);
-                dirty = false;
             }
         }
         // Stop audio at once; the core is torn down after the loop.

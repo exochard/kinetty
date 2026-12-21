@@ -13,6 +13,7 @@ mod mpv;
 mod navigation;
 mod playlist;
 mod render;
+mod schedule;
 mod session;
 mod term;
 mod text;
