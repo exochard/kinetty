@@ -842,11 +842,21 @@ impl App {
 
     fn event_loop(&mut self, io: &mut Io<'_>) -> anyhow::Result<()> {
         self.refresh_layout(io);
-        let mut last_draw = Instant::now() - Duration::from_secs(1);
+        let mut next_draw = Instant::now();
         let mut dirty = true;
         loop {
-            let wait = if self.media.paused { 250 } else { 100 };
-            match io.rx.recv_timeout(Duration::from_millis(wait)) {
+            let now = Instant::now();
+            let mut deadline = now + Duration::from_millis(if self.media.paused { 250 } else { 100 });
+            if dirty {
+                deadline = deadline.min(next_draw);
+            }
+            if let Some(until) = self.ui.reveal_until {
+                deadline = deadline.min(until);
+            }
+            if let Some(message) = &self.ui.message {
+                deadline = deadline.min(message.until);
+            }
+            match io.rx.recv_timeout(deadline.saturating_duration_since(now)) {
                 Ok(ev) => dirty |= self.handle(ev, io),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -882,9 +892,9 @@ impl App {
                 self.inspector.hide();
             }
             let now = Instant::now();
-            if dirty && now.duration_since(last_draw) >= Duration::from_millis(30) {
+            if dirty && now >= next_draw {
                 self.draw(io)?;
-                last_draw = now;
+                next_draw = now + Duration::from_millis(30);
                 dirty = false;
             }
         }

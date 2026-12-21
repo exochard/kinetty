@@ -1007,3 +1007,17 @@ fn blocked_output_still_restores_termios_on_quit() {
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
     assert_eq!(termios(&t.slave), before);
 }
+
+#[test]
+fn paused_prompt_draws_the_last_key_without_another_event() {
+    let mut t = Term::spawn("prompt-latency", true, &args(&[SOURCE]), Stdio::null(), &[]);
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    t.send(b" /");
+    assert!(t.wait_for("Find", Duration::from_secs(5)));
+    t.send("Ω".as_bytes());
+    assert!(t.wait_for("Ω", Duration::from_millis(200)));
+    t.send(b"\x1b");
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+}
