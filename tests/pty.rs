@@ -1061,6 +1061,16 @@ fn standalone_restores_queue_marks_and_clock() {
     std::thread::sleep(Duration::from_millis(400));
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
+    let output = std::process::Command::new(BIN)
+        .args(["--list-marks", &third])
+        .env("XDG_STATE_HOME", &state)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!({"contract":1,"marks":{"a":3.0}})
+    );
     let mut r = Term::spawn("restore", true, &args(&["--resume"]), Stdio::null(), &env);
     assert!(r.wait_for("\x1b_Ga=T", wait), "{}", r.output());
     assert!(r.wait_for("fixture-6s", wait), "{}", r.output());

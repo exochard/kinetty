@@ -70,6 +70,17 @@ Sixteen palettes come built in, and `:theme` previews each one over the film. Ke
 
 The [manual](docs/manual.md) lists every key, command and setting. It also describes the session contract, which lets another program launch kinetty and follow its progress.
 
+## Script a review
+
+Save a mark with `Ma` and quit. Use the time in seconds to extract a still from the same file.
+
+```sh
+at=$(kinetty --list-marks movie.mkv | jq -er '.marks.a') &&
+    ffmpeg -ss "$at" -i movie.mkv -frames:v 1 still.png
+```
+
+For a separate review session, `python3 examples/review.py movie.mkv` prints the marks you set during that run. It leaves local playback history alone.
+
 ## Work on it
 
 ```sh

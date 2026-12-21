@@ -46,6 +46,9 @@ struct Cli {
     /// Print the caller contract and features as JSON, then exit.
     #[arg(long)]
     capabilities: bool,
+    /// Print saved marks for a local file as JSON without starting playback.
+    #[arg(long, exclusive = true, value_name = "FILE")]
+    list_marks: Option<String>,
     /// Settings profile to use.
     #[arg(long)]
     profile: Option<String>,
@@ -87,6 +90,16 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    if let Some(path) = cli.list_marks {
+        anyhow::ensure!(std::path::Path::new(&path).is_file(), "expected a local file");
+        let mut store = watch::Store::new().ok_or_else(|| anyhow::anyhow!("no state directory"))?;
+        let saved = store.open(&path)?;
+        println!(
+            "{}",
+            serde_json::json!({"contract":session::CONTRACT,"marks":saved.marks})
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     if cli.report {
         println!("kinetty {}", env!("CARGO_PKG_VERSION"));
         println!("session contract {}", session::CONTRACT);

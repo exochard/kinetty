@@ -129,6 +129,17 @@ A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bu
 
 `:reload` reads the file again. A broken file keeps the working settings and names the key and line.
 
+## Terminal compatibility
+
+| Environment | What to check |
+| --- | --- |
+| Local Linux with kitty | Run `kinetty --check` for graphics support and pixel dimensions. |
+| SSH | Direct graphics use the shell connection. Open `i` and compare Written with Replaced if playback stutters. |
+| A multiplexer or another terminal | Run the check inside the pane. Graphics replies and pixel dimensions must reach the player. Clipboard requests depend on OSC 52 support. |
+| A script without a controlling terminal | Use `--capabilities` or `--list-marks FILE`. Playback requires a terminal. |
+
+`kinetty --list-marks FILE` reads local history without opening the player. Its JSON has the shape `{"contract":1,"marks":{"a":3.0}}`. Times are seconds. A file without saved marks returns an empty marks object. A caller can check for `list-marks` in the features array from `--capabilities`.
+
 ## Callers
 
 Programs that browse media can hand playback to this player through a versioned contract: `--capabilities` prints it, `--session MANIFEST` plays a private JSON manifest, events stream to the caller's Unix socket, and a result file appears atomically when playback ends. See [`src/session.rs`](../src/session.rs) for the fields.

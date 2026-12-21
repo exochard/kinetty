@@ -22,7 +22,7 @@ pub fn capabilities() -> serde_json::Value {
         "version": env!("CARGO_PKG_VERSION"),
         "contract": CONTRACT,
         "features": ["manifest", "events-socket", "events-stdout", "stream-bitrate", "result-file", "skips", "chapters", "qualities",
-                     "external-audio", "external-subs", "headers", "previous-next", "sharpen", "navigation"],
+                     "external-audio", "external-subs", "headers", "previous-next", "sharpen", "navigation", "list-marks"],
     })
 }
 
