@@ -548,6 +548,38 @@ fn session_selects_primary_captions_without_input() {
 }
 
 #[test]
+fn the_inspector_distinguishes_the_stream_rate_and_video_clock() {
+    let dir = scratch("inspector");
+    let (path, _) = manifest(&dir, &clip(30), r#","stream_bps":2160000"#, None);
+    let mut t = Term::spawn(
+        "inspector-term",
+        true,
+        &["--session", path.to_str().unwrap()],
+        Stdio::null(),
+        &[],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("\x1b_Ga=T", wait));
+    t.send(b"i");
+    for expected in [
+        "Playback inspector",
+        "320×180",
+        "25.000 fps",
+        "Measured video",
+        "Declared stream",
+        "2.16 Mb/s",
+        "Written",
+        "Player RSS",
+    ] {
+        assert!(t.wait_for(expected, wait), "missing {expected}");
+    }
+    t.send(b"h");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_session_reports_events_and_a_result() {
     let dir = scratch("session-quit");
     let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();

@@ -21,7 +21,7 @@ pub fn capabilities() -> serde_json::Value {
         "name": "kinetty",
         "version": env!("CARGO_PKG_VERSION"),
         "contract": CONTRACT,
-        "features": ["manifest", "events-socket", "events-stdout", "result-file", "skips", "chapters", "qualities",
+        "features": ["manifest", "events-socket", "events-stdout", "stream-bitrate", "result-file", "skips", "chapters", "qualities",
                      "external-audio", "external-subs", "headers", "previous-next", "sharpen", "navigation"],
     })
 }
@@ -100,6 +100,8 @@ pub struct Manifest {
     pub next: bool,
     #[serde(default)]
     pub events: Option<PathBuf>,
+    #[serde(default)]
+    pub stream_bps: Option<u64>,
     pub result: PathBuf,
     #[serde(default)]
     pub options: BTreeMap<String, String>,

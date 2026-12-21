@@ -782,7 +782,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 RowAction::FullTerminal,
                 false,
             ));
-            rows.push(row("Statistics", "", RowAction::Stats, false));
+            rows.push(row("Playback inspector", "", RowAction::Stats, false));
             rows
         }
         MenuKind::Quality => app
@@ -831,90 +831,19 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             rows
         }
         MenuKind::Stats => {
-            let m = &app.media;
-            let frames = app.renderer_stats.frames.load(std::sync::atomic::Ordering::Relaxed);
-            let us = app.renderer_stats.render_us.load(std::sync::atomic::Ordering::Relaxed);
-            let secs = app.started.elapsed().as_secs_f64().max(0.1);
-            let (_, _, vw, vh) = app.ui.layout.video_px;
-            let cached: f64 = m.cached.iter().map(|(a, b)| b - a).sum();
-            vec![
-                heading("Video"),
-                row(
-                    "Source",
-                    format!("{}×{}", m.width.unwrap_or(0.0), m.height.unwrap_or(0.0)),
-                    RowAction::None,
-                    false,
-                ),
-                row("Drawn at", format!("{vw}×{vh} px"), RowAction::None, false),
-                row(
-                    "Decoder",
-                    if m.hwdec.is_empty() || m.hwdec == "no" {
-                        "software".into()
-                    } else {
-                        m.hwdec.clone()
-                    },
-                    RowAction::None,
-                    false,
-                ),
-                row(
-                    "Source rate",
-                    m.fps.map(|f| format!("{f:.3} fps")).unwrap_or_else(|| "—".into()),
-                    RowAction::None,
-                    false,
-                ),
-                row(
-                    "Frames sent",
-                    format!("{frames} ({:.1}/s)", frames as f64 / secs),
-                    RowAction::None,
-                    false,
-                ),
-                row(
-                    "Render",
-                    format!("{:.1} ms", us as f64 / frames.max(1) as f64 / 1000.0),
-                    RowAction::None,
-                    false,
-                ),
-                row(
-                    "Renderer",
-                    if app.renderer_stats.gpu.load(std::sync::atomic::Ordering::Relaxed) {
-                        "GPU (OpenGL)"
-                    } else if app
-                        .renderer_stats
-                        .gpu_failure
-                        .lock()
-                        .map(|f| f.is_some())
-                        .unwrap_or(false)
-                    {
-                        "software (no GPU context)"
-                    } else {
-                        "software"
-                    },
-                    RowAction::None,
-                    false,
-                ),
-                row(
-                    "Transport",
-                    match app.ui.transport {
-                        crate::kitty::Transport::SharedMemory
-                            if app.renderer_stats.fell_back.load(std::sync::atomic::Ordering::Relaxed) =>
-                        {
-                            "direct (shared memory failed)"
-                        }
-                        crate::kitty::Transport::SharedMemory => "shared memory",
-                        crate::kitty::Transport::Direct => "direct",
-                    },
-                    RowAction::None,
-                    false,
-                ),
-                heading("Network"),
-                row("Buffered", format!("{cached:.0} s"), RowAction::None, false),
-                row(
-                    "Speed",
-                    format!("{:.1} MB/s", m.cache_speed / 1e6),
-                    RowAction::None,
-                    false,
-                ),
-            ]
+            let (_, _, w, h) = app.ui.layout.video_px;
+            let mut rows = vec![heading("Source")];
+            for (label, value) in &app.inspector.rows {
+                if let Some(value) = value {
+                    rows.push(row(*label, value, RowAction::None, false));
+                } else {
+                    rows.push(heading(label));
+                    if *label == "Output" {
+                        rows.push(row("Viewport", format!("{w}×{h} px"), RowAction::None, false));
+                    }
+                }
+            }
+            rows
         }
     }
 }
@@ -927,7 +856,7 @@ fn menu_title(kind: &MenuKind) -> &'static str {
         MenuKind::Settings => "Settings",
         MenuKind::Quality => "Quality",
         MenuKind::Help => "Keys and commands",
-        MenuKind::Stats => "Statistics",
+        MenuKind::Stats => "Playback inspector",
     }
 }
 

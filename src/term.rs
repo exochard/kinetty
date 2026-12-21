@@ -6,7 +6,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -143,6 +143,8 @@ struct Slots {
     video: Mutex<Option<Frame>>,
     thumb: Mutex<Option<Frame>>,
     woken: AtomicBool,
+    written: AtomicU64,
+    replaced: AtomicU64,
 }
 
 impl Slots {
@@ -171,6 +173,9 @@ impl FrameSender {
             &self.slots.thumb
         };
         if let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(frame) {
+            if old.z < 0 {
+                self.slots.replaced.fetch_add(1, Ordering::Relaxed);
+            }
             old.discard();
         }
         if !self.slots.woken.swap(true, Ordering::SeqCst) {
@@ -200,6 +205,13 @@ impl Writer {
             slots,
             handle: Some(handle),
         })
+    }
+
+    pub fn video_counts(&self) -> (u64, u64) {
+        (
+            self.slots.written.load(Ordering::Relaxed),
+            self.slots.replaced.load(Ordering::Relaxed),
+        )
     }
 
     /// The reliable path, for text and control.
@@ -279,6 +291,9 @@ fn write_loop(tty: File, rx: Receiver<Out>, slots: &Slots) {
             }
             return;
         }
+        if frames.iter().any(|frame| frame.z < 0) {
+            slots.written.fetch_add(1, Ordering::Relaxed);
+        }
         for s in syncs {
             let _ = s.send(());
         }
@@ -352,6 +367,7 @@ mod tests {
         assert!(sender.put(frame(10, 99)));
         // One wake for the whole burst, not one per frame.
         assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(sender.slots.replaced.load(Ordering::Relaxed), 49);
         let held = sender.slots.take();
         assert_eq!(held.len(), 2);
         let video = held.iter().find(|f| f.z < 0).unwrap();

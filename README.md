@@ -45,7 +45,7 @@ Uninstalling is removing that file; settings live in `~/.config/kinetty/`.
 | [ ] | previous or next chapter |
 | < > | previous or next item |
 | Tab | skip the opening or ending under the play head |
-| t o i | tracks, settings, statistics |
+| t o i | tracks, settings, playback inspector |
 | ? | keys and commands |
 | : | command line |
 | f | switch between filling the terminal and fitting the entire picture |
@@ -55,6 +55,17 @@ Uninstalling is removing that file; settings live in `~/.config/kinetty/`.
 Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
 
 Search reads local VTT, SRT and ASS files on demand. Embedded and burned-in subtitles cannot be searched. A mark lasts for the current file. A program that launches the player can receive changed marks in the result file.
+
+Press `i` or enter `:stats` to inspect playback. Use `j` and `k` to scroll,
+`l` to page forward and `h` to close. Measured video bitrate comes from
+mpv between keyframes. A caller can supply a declared stream rate in
+bits per second with the optional `stream_bps` manifest field. A dash
+means the value is unavailable.
+
+Written counts video images flushed to the terminal, including redraws.
+Replaced counts waiting images superseded by newer ones. The terminal
+does not report when a display shows an image. Render time includes
+any wait inside libmpv. Player RSS excludes the terminal process.
 
 ## Commands
 

@@ -7,6 +7,7 @@ mod command;
 mod config;
 mod engine;
 mod gl;
+mod inspector;
 mod kitty;
 mod mpv;
 mod navigation;

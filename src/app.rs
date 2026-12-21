@@ -66,9 +66,6 @@ pub struct Media {
     pub cached: Vec<(f64, f64)>,
     pub width: Option<f64>,
     pub height: Option<f64>,
-    pub fps: Option<f64>,
-    pub hwdec: String,
-    pub cache_speed: f64,
     pub idle: bool,
     pub playlist_pos: Option<usize>,
     pub playlist_count: usize,
@@ -111,6 +108,7 @@ pub struct Context {
     pub audio_files: Vec<String>,
     pub sub_files: Vec<crate::session::SubFile>,
     pub chapter_marks: Vec<Chapter>,
+    pub stream_bps: Option<u64>,
     pub result: Option<PathBuf>,
     pub options: Vec<(String, String)>,
     pub sharpen: Option<f64>,
@@ -136,6 +134,7 @@ impl Context {
             audio_files: Vec::new(),
             sub_files: Vec::new(),
             chapter_marks: Vec::new(),
+            stream_bps: None,
             result: None,
             options: Vec::new(),
             sharpen: None,
@@ -177,6 +176,7 @@ impl Context {
                     time: c.time,
                 })
                 .collect(),
+            stream_bps: m.stream_bps.filter(|v| *v > 0),
             result: Some(m.result),
             options: m.options.into_iter().collect(),
             sharpen: m.sharpen,
@@ -269,7 +269,7 @@ pub struct App {
     /// The automatic skip waiting for mpv's answer: request id and label.
     auto_skip_seek: Option<(u64, String)>,
     pub renderer_stats: Arc<render::Stats>,
-    pub started: Instant,
+    pub inspector: crate::inspector::Inspector,
     end: Option<(EndKind, Option<String>)>,
     last_progress: Option<Instant>,
     last_error: Option<String>,
@@ -697,7 +697,7 @@ impl App {
             skipped,
             auto_skip_seek: None,
             renderer_stats,
-            started: Instant::now(),
+            inspector: Default::default(),
             end: None,
             last_progress: None,
             last_error: None,
@@ -863,6 +863,17 @@ impl App {
                 break;
             }
             dirty |= self.tick();
+            if self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Stats) {
+                dirty |= self.inspector.refresh(
+                    &self.engine,
+                    &self.renderer_stats,
+                    io.writer,
+                    self.ui.transport,
+                    self.ctx.stream_bps,
+                );
+            } else {
+                self.inspector.hide();
+            }
             let now = Instant::now();
             if dirty && now.duration_since(last_draw) >= Duration::from_millis(30) {
                 self.draw(io)?;
@@ -935,9 +946,6 @@ impl App {
         {
             self.last_progress = Some(now);
             self.send_progress();
-            if self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Stats) {
-                dirty = true;
-            }
         }
         dirty
     }
@@ -1046,9 +1054,6 @@ impl App {
                     Prop::Cached(v) => m.cached = v,
                     Prop::Width(v) => m.width = v,
                     Prop::Height(v) => m.height = v,
-                    Prop::CacheSpeed(v) => m.cache_speed = v,
-                    Prop::Fps(v) => m.fps = v,
-                    Prop::Hwdec(v) => m.hwdec = v,
                     Prop::Idle(v) => {
                         m.idle = v;
                         // Idle after something played: the playlist is done.
@@ -1852,14 +1857,20 @@ impl App {
         let Some(menu) = self.ui.menus.last().cloned() else {
             return false;
         };
-        let count = ui::menu_rows(self, &menu.kind).len();
+        let rows = ui::menu_rows(self, &menu.kind);
+        let count = rows.len();
         let selectable = !matches!(menu.kind, MenuKind::Help | MenuKind::Stats);
-        let headings: Vec<bool> = ui::menu_rows(self, &menu.kind).iter().map(|r| r.heading).collect();
+        let visible = self
+            .ui
+            .layout
+            .menu
+            .map_or(1, |rect| rect.height.saturating_sub(2) as usize);
+        let last = count.saturating_sub(visible);
         // Move to the next row that is not a heading.
         let step = |m: &mut Menu, d: isize| {
             for _ in 0..count {
                 m.cursor = (m.cursor as isize + d).rem_euclid(count.max(1) as isize) as usize;
-                if !headings.get(m.cursor).copied().unwrap_or(false) {
+                if !rows[m.cursor].heading {
                     break;
                 }
             }
@@ -1870,7 +1881,7 @@ impl App {
                     if selectable {
                         step(m, 1)
                     } else {
-                        m.scroll = (m.scroll + 1).min(count.saturating_sub(1))
+                        m.scroll = (m.scroll + 1).min(last)
                     }
                 }
             }
@@ -1879,18 +1890,19 @@ impl App {
                     if selectable {
                         step(m, -1)
                     } else {
-                        m.scroll = m.scroll.saturating_sub(1)
+                        m.scroll = m.scroll.min(last).saturating_sub(1)
                     }
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Right if !selectable => {
+                if let Some(m) = self.ui.menus.last_mut() {
+                    m.scroll = (m.scroll + visible).min(last);
                 }
             }
             KeyCode::Char('l') | KeyCode::Right if selectable => self.menu_activate(menu.cursor, 1, io),
             KeyCode::Enter if selectable => self.menu_activate(menu.cursor, 0, io),
             KeyCode::Char('h') | KeyCode::Left => {
-                if selectable
-                    && ui::menu_rows(self, &menu.kind)
-                        .get(menu.cursor)
-                        .is_some_and(|r| r.adjustable)
-                {
+                if selectable && rows.get(menu.cursor).is_some_and(|r| r.adjustable) {
                     self.menu_activate(menu.cursor, -1, io);
                 } else {
                     self.ui.menus.pop();
