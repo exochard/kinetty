@@ -469,10 +469,27 @@ pub fn run(
         tty: &tty,
         session: &mut session,
     };
-    if app.event_loop(&mut io).is_err() {
-        // Drawing fails when the terminal is gone. What was watched still counts.
-        app.end.get_or_insert((EndKind::Cancelled, None));
+    // However the loop ends, what was watched still counts.
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.event_loop(&mut io)));
+    match ran {
+        Ok(Ok(())) => {}
+        // Drawing fails when the terminal is gone.
+        Ok(Err(_)) if term::hung_up(&tty) => {
+            app.end.get_or_insert((EndKind::Cancelled, None));
+        }
+        Ok(Err(e)) => {
+            app.end.get_or_insert((EndKind::Error, Some(format!("{e:#}"))));
+        }
+        // `main` adds what the panic said.
+        Err(_) => app.end = Some((EndKind::Error, Some("internal error".into()))),
     }
+    // mpv discards the active index on stop, so the queue is copied first.
+    if app.media.loaded
+        && let Some(store) = &mut app.ctx.store
+    {
+        store.snapshot(&app.engine);
+    }
+    let _ = app.engine.command(&["stop"]);
     let saved = app.ctx.store.as_mut().map(|store| {
         store.finish(app.media.time, &app.nav.marks, &app.nav.changed)?;
         store.save_queue()
@@ -957,13 +974,6 @@ impl App {
                 self.draw(io)?;
             }
         }
-        // mpv discards the active index on stop. Copy the edited queue once.
-        if self.media.loaded
-            && let Some(store) = &mut self.ctx.store
-        {
-            store.snapshot(&self.engine);
-        }
-        let _ = self.engine.command(&["stop"]);
         Ok(())
     }
 
@@ -1215,6 +1225,8 @@ impl App {
                     match store.open(&path) {
                         Ok(saved) => {
                             self.nav.marks = saved.marks;
+                            // Leaving before the first picture keeps the place.
+                            self.media.time = self.media.time.or(saved.position);
                         }
                         Err(_) => self.say(Tone::Error, "Cannot read local history"),
                     }
@@ -1672,6 +1684,7 @@ impl App {
         let mut overrides = self.overrides.clone();
         overrides.retain(|o| !o.starts_with("theme.name="));
         if index == 0 {
+            overrides.push("theme.name=default".into());
             return Ok((config::Theme::default(), overrides));
         }
         let name = &self.ui.themes[index - 1];
@@ -2799,10 +2812,19 @@ impl App {
         let _ = self.engine.command(&["set", "pause", "yes"]);
         let left = io.writer.hold(true) && io.session.suspend().is_ok();
         if left {
-            let asked = Instant::now();
-            term::stop_job();
-            // A signal sent meanwhile arrives together with the wake-up.
-            std::thread::sleep(Duration::from_millis(20));
+            let mut asked;
+            loop {
+                asked = Instant::now();
+                term::stop_job();
+                let stopped = asked.elapsed() > Duration::from_millis(5);
+                // A signal sent meanwhile arrives together with the wake-up.
+                std::thread::sleep(Duration::from_millis(20));
+                // `bg` wakes the player too, but the screen is still the shell's.
+                let ended = io.signals.end.load(Ordering::SeqCst);
+                if ended || !stopped || !term::in_background(io.tty) {
+                    break;
+                }
+            }
             if io.signals.end.load(Ordering::SeqCst) || io.session.resume().is_err() {
                 // Ended while stopped, or the shell is gone: the screen is
                 // someone else's now. The writer stays on hold.

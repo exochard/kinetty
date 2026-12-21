@@ -200,7 +200,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 
 /// Run the player and turn a panic into an error. Its message would appear on
 /// the alternate screen and vanish with it.
-fn caught<T>(run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+fn caught(run: impl FnOnce() -> anyhow::Result<session::Outcome>) -> anyhow::Result<session::Outcome> {
     use std::sync::Mutex;
     static MESSAGE: Mutex<Option<String>> = Mutex::new(None);
     std::panic::set_hook(Box::new(|info| {
@@ -212,10 +212,16 @@ fn caught<T>(run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     let message = MESSAGE.lock().unwrap_or_else(|e| e.into_inner()).take();
     match (result, message) {
         (Ok(result), None) => result,
-        // Another thread failed while playback went on.
         (Ok(result), Some(message)) => {
-            text::complain(&format!("internal error: {message}"));
-            result
+            let message = text::redact(&format!("internal error: {message}"));
+            result.map(|mut outcome| {
+                if outcome.reason != session::EndKind::Error {
+                    // Another thread failed while playback went on.
+                    text::complain(&message);
+                }
+                outcome.error = Some(message);
+                outcome
+            })
         }
         (Err(_), message) => anyhow::bail!("internal error: {}", message.unwrap_or_default()),
     }

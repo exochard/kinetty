@@ -431,8 +431,14 @@ pub fn resolve(layers: &[Layer], profile: Option<&str>, themes: &Path) -> Result
             .try_into()
             .map_err(|e: toml::de::Error| format!("{}: {}", layer.origin, e.message()))?;
         // Earlier sample files set it; nothing in the player moves.
-        if let Some(Value::Table(ui)) = t.get_mut("ui") {
-            ui.remove("reduced_motion");
+        let still = |t: &mut toml::Table| {
+            if let Some(Value::Table(ui)) = t.get_mut("ui") {
+                ui.remove("reduced_motion");
+            }
+        };
+        still(&mut t);
+        if let Some(Value::Table(named)) = t.get_mut("profiles") {
+            named.iter_mut().filter_map(|(_, p)| p.as_table_mut()).for_each(still);
         }
         if let Some(Value::Table(p)) = t.remove("profiles") {
             merge(&mut profiles, p);
@@ -478,6 +484,8 @@ pub fn resolve(layers: &[Layer], profile: Option<&str>, themes: &Path) -> Result
                     _ => file.table,
                 }
             }
+            // The palette the player starts with, over one named elsewhere.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "default" => toml::Table::new(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => THEMES
                 .get(name)
                 .cloned()
@@ -711,6 +719,18 @@ mod tests {
             assert_eq!(theme.name.as_ref(), Some(name));
             assert_ne!(theme.text, theme.panel);
         }
+    }
+
+    #[test]
+    fn the_default_palette_overrides_a_named_theme() {
+        let file = layer(
+            "c",
+            "[theme]\nname = \"tokyo-night\"\n[profiles.old.ui]\nreduced_motion = true\n",
+        );
+        let picked = Layer::from_overrides(&["theme.name=default".into()]).unwrap();
+        // The profile holds a setting that no longer exists.
+        let theme = resolve(&[file, picked], Some("old"), &no_themes()).unwrap().theme;
+        assert_eq!(theme.text, Theme::default().text);
     }
 
     #[test]
