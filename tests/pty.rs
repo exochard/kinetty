@@ -291,14 +291,26 @@ fn refuses_a_terminal_without_graphics_and_restores_it() {
 }
 
 #[test]
-fn theme_picker_previews_cancels_and_applies() {
+fn help_shows_jump_keys_over_video() {
     let source = clip(30);
-    let mut t = Term::spawn("theme", true, &args(&[&source]), Stdio::null(), &[]);
+    let mut t = Term::spawn("help", true, &args(&[&source]), Stdio::null(), &[]);
     let wait = Duration::from_secs(5);
     assert!(t.wait_for("Skip opening", wait));
     t.send(b" ?");
     assert!(t.wait_for("Keys and commands", wait));
     assert!(!t.output().contains("48;2;"), "help painted an opaque background");
+    assert!(t.wait_for("alt-h", wait));
+    assert!(t.wait_for("alt-l", wait));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+}
+
+#[test]
+fn theme_picker_previews_cancels_and_applies() {
+    let source = clip(30);
+    let mut t = Term::spawn("theme", true, &args(&[&source]), Stdio::null(), &[]);
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("Skip opening", wait));
     t.send(b":colo\r");
     assert!(t.wait_for("tokyo-night", wait));
     t.send(b"j");
@@ -1020,4 +1032,27 @@ fn paused_prompt_draws_the_last_key_without_another_event() {
     std::thread::sleep(Duration::from_millis(300));
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+}
+
+#[test]
+fn jumps_follow_commands_and_percentage_keys() {
+    let dir = scratch("jumps");
+    let trace = dir.join("trace");
+    let mut t = Term::spawn(
+        "jump-keys",
+        true,
+        &args(&[&clip(30)]),
+        Stdio::null(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(5)));
+    t.send(b" 20%:15\r");
+    wait_for_trace(&trace, "seek 15.000", 1);
+    t.send(b"\x1bh");
+    wait_for_trace(&trace, "seek 6.000", 2);
+    t.send(b"\x1bl");
+    wait_for_trace(&trace, "seek 15.000", 2);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
 }

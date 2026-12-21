@@ -4,6 +4,7 @@ use std::path::Path;
 
 #[derive(Default)]
 pub struct Navigation {
+    pub jumps: crate::timeline::Jumps,
     pub prefix: Option<Prefix>,
     pub marks: BTreeMap<char, f64>,
     pub changed: BTreeMap<char, f64>,

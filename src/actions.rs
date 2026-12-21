@@ -11,6 +11,8 @@ pub enum ActionId {
     End,
     Percent,
     Repeat,
+    JumpBack,
+    JumpForward,
     SeekBack,
     SeekForward,
     SeekBackLong,
@@ -64,6 +66,18 @@ pub const ACTIONS: &[Spec] = &[
         name: "pause",
         help: "Play or pause",
         keys: &["space"],
+    },
+    Spec {
+        id: ActionId::JumpBack,
+        name: "jump-back",
+        help: "Previous position",
+        keys: &["alt-h"],
+    },
+    Spec {
+        id: ActionId::JumpForward,
+        name: "jump-forward",
+        help: "Next position",
+        keys: &["alt-l"],
     },
     Spec {
         id: ActionId::SeekBack,

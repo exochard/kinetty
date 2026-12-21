@@ -26,6 +26,7 @@ use crate::render::{self, Renderer, Target};
 use crate::session::{EndKind, Events, Manifest, Outcome, Skip};
 use crate::term::{self, Out, TextSink};
 use crate::thumbs::{Thumb, Thumbnailer};
+use crate::timeline::{Motion, PendingSeek, Scrub};
 use crate::ui::{self, Hit, Layout};
 
 pub enum AppEvent {
@@ -223,45 +224,12 @@ pub struct Message {
     pub until: Instant,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Scrub {
-    pub target: f64,
-    pub last_sent: Option<Instant>,
-}
-
 /// A skip range currently under the play head.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveSkip {
     pub index: usize,
     pub label: String,
     pub end: f64,
-}
-
-#[derive(Clone, Copy)]
-pub struct PendingSeek {
-    id: u64,
-    target: f64,
-    accepted: bool,
-}
-
-impl PendingSeek {
-    fn reply(pending: &mut Option<Self>, id: u64, success: bool) {
-        if let Some(seek) = pending
-            && seek.id == id
-        {
-            if success {
-                seek.accepted = true;
-            } else {
-                *pending = None;
-            }
-        }
-    }
-
-    fn restarted(pending: &mut Option<Self>) {
-        // Playback restarts carry no request id. Ignore queued restarts
-        // until mpv has acknowledged the latest command.
-        pending.take_if(|seek| seek.accepted);
-    }
 }
 
 pub struct Ui {
@@ -970,7 +938,7 @@ impl App {
                 && self.ui.pending_seek.is_none()
                 && !self.media.seeking
                 && self.media.can_seek()
-                && let Some(id) = self.seek_to(active.end)
+                && let Some(id) = self.move_to(active.end, Motion::Automatic, None)
             {
                 // Taken once whatever the answer; it is announced when mpv confirms the seek.
                 self.skipped[active.index] = true;
@@ -1120,6 +1088,7 @@ impl App {
                     ..Default::default()
                 };
                 self.ui.pending_seek = None;
+                self.ui.scrub = None;
                 self.media.loaded = true;
                 self.skipped.iter_mut().for_each(|s| *s = false);
                 // Session captions arrive after mpv has selected embedded tracks.
@@ -1222,18 +1191,21 @@ impl App {
     // ---- actions -------------------------------------------------------
 
     fn seek_to(&mut self, target: f64) -> Option<u64> {
+        self.move_to(target, Motion::Jump, self.shown_time())
+    }
+
+    fn move_to(&mut self, target: f64, motion: Motion, origin: Option<f64>) -> Option<u64> {
         if !self.media.can_seek() {
             self.say(Tone::Info, "This stream cannot seek");
             return None;
         }
         let end = self.media.duration.unwrap_or(f64::MAX);
-        let t = target.clamp(0.0, (end - 0.5).max(0.0));
+        let t = crate::timeline::resolve(SeekTarget::Absolute(target), 0.0, end);
         let id = self.send_cmd(&["seek", &format!("{t:.3}"), "absolute"])?;
-        self.ui.pending_seek = Some(PendingSeek {
-            id,
-            target: t,
-            accepted: false,
-        });
+        if let Some(from) = origin {
+            self.nav.jumps.record(motion, from, t);
+        }
+        self.ui.pending_seek = Some(PendingSeek::new(id, t));
         Some(id)
     }
 
@@ -1535,6 +1507,18 @@ impl App {
             },
             ActionId::Repeat => self.nav.prefix = Some(Prefix::Repeat),
             ActionId::TogglePause => self.async_cmd(&["cycle", "pause"]),
+            ActionId::JumpBack | ActionId::JumpForward => {
+                let motion = if id == ActionId::JumpBack {
+                    Motion::Back
+                } else {
+                    Motion::Forward
+                };
+                if let Some(t) = self.nav.jumps.destination(motion) {
+                    self.move_to(t, motion, self.shown_time());
+                } else {
+                    self.say(Tone::Info, "No more jumps");
+                }
+            }
             ActionId::SeekBack => self.seek_by(-p.seek * steps),
             ActionId::SeekForward => self.seek_by(p.seek * steps),
             ActionId::SeekBackLong => self.seek_by(-p.seek_long * steps),
@@ -1633,12 +1617,7 @@ impl App {
                     return Err("this stream cannot seek".into());
                 }
                 let dur = self.media.duration.unwrap_or(0.0);
-                let target = match t {
-                    SeekTarget::Relative(d) => now + d,
-                    SeekTarget::Absolute(a) => a,
-                    SeekTarget::Percent(p) => dur * p / 100.0,
-                }
-                .clamp(0.0, (dur - 0.5).max(0.0));
+                let target = crate::timeline::resolve(t, now, dur);
                 let chap = self
                     .current_chapter_title(target)
                     .map(|c| format!(" · {c}"))
@@ -2275,6 +2254,7 @@ impl App {
                             && self.media.can_seek()
                         {
                             self.ui.scrub = Some(Scrub {
+                                origin: self.shown_time(),
                                 target: t,
                                 last_sent: None,
                             });
@@ -2331,7 +2311,10 @@ impl App {
                         } else {
                             self.ui.scrub.and_then(|s| s.last_sent)
                         };
-                        self.ui.scrub = Some(Scrub { target: t, last_sent });
+                        if let Some(scrub) = &mut self.ui.scrub {
+                            scrub.target = t;
+                            scrub.last_sent = last_sent;
+                        }
                     }
                     self.update_thumb(Some(&Hit::Timeline), col, io);
                 }
@@ -2339,7 +2322,7 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some(s) = self.ui.scrub.take() {
-                    self.seek_to(s.target);
+                    self.move_to(s.target, Motion::Jump, s.origin);
                 }
                 true
             }
@@ -2555,26 +2538,6 @@ pub fn redact(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn latest_seek_survives_stale_replies_and_restarts() {
-        let seek = PendingSeek {
-            id: 2,
-            target: 10.0,
-            accepted: false,
-        };
-        let mut pending = Some(seek);
-        PendingSeek::reply(&mut pending, 1, false);
-        PendingSeek::reply(&mut pending, 1, true);
-        PendingSeek::restarted(&mut pending);
-        assert_eq!(pending.unwrap().target, 10.0);
-        PendingSeek::reply(&mut pending, 2, true);
-        PendingSeek::restarted(&mut pending);
-        assert!(pending.is_none());
-        pending = Some(seek);
-        PendingSeek::reply(&mut pending, 2, false);
-        assert!(pending.is_none());
-    }
 
     #[test]
     fn key_names_match_binding_names() {

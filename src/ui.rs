@@ -106,7 +106,7 @@ impl Layout {
             return None;
         }
         let x = col.clamp(bar.x, bar.x + bar.width - 1) - bar.x;
-        Some(d * f64::from(x) / f64::from(bar.width - 1))
+        Some(crate::timeline::time_at(x.into(), bar.width.into(), d))
     }
 }
 
@@ -541,11 +541,11 @@ pub fn key_label(k: &str) -> String {
 /// One cell per character: played, buffered, rest, with markers.
 fn timeline_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Vec<(String, Role)> {
     let d = app.media.duration.unwrap_or(1.0).max(0.001);
-    let col_of = |x: f64| ((x / d) * (w - 1) as f64).round().clamp(0.0, (w - 1) as f64) as usize;
+    let col_of = |x: f64| crate::timeline::column_at(x, w, d);
     let mut cells: Vec<(String, Role)> = Vec::with_capacity(w);
     let head = col_of(t);
     for i in 0..w {
-        let at = d * i as f64 / (w - 1).max(1) as f64;
+        let at = crate::timeline::time_at(i, w, d);
         let buffered = app.media.cached.iter().any(|(a, b)| at >= *a && at <= *b);
         let role = if i < head {
             Role::Played

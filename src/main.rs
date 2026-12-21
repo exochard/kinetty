@@ -18,6 +18,7 @@ mod session;
 mod term;
 mod text;
 mod thumbs;
+mod timeline;
 mod ui;
 
 use std::io::IsTerminal;

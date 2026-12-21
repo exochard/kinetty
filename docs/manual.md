@@ -9,6 +9,7 @@ Every key, command and setting. The [README](../README.md) covers installation.
 | Space | play or pause |
 | h l, ← → | seek 5 s; H L 60 s |
 | gg, G | beginning, end |
+| Alt-h, Alt-l | go back or forward through jumps in this file |
 | 35% | jump to 35 percent |
 | @: | repeat the last accepted command |
 | j k, ↓ ↑ | volume |

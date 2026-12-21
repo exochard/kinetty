@@ -31,6 +31,7 @@ kinetty --check
 | `Space` | play or pause |
 | `h` `l` | seek 5 seconds, or 60 with `H` `L` |
 | `3l` `35%` `gg` `G` | counts, percentages, beginning and end |
+| `Alt-h` `Alt-l` | jump back or forward through previous positions |
 | `j` `k` | volume |
 | `/` `n` `N` | search the dialogue and step through matches |
 | `Ma` `'a` | set a mark, then jump back to it |
