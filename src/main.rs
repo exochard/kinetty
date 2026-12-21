@@ -20,6 +20,7 @@ mod text;
 mod thumbs;
 mod timeline;
 mod ui;
+mod watch;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -32,6 +33,12 @@ use clap::Parser;
 struct Cli {
     /// Files, URLs or playlists to play; `-` reads standard input.
     media: Vec<String>,
+    /// Reopen the last local queue at the playing item.
+    #[arg(long, conflicts_with_all = ["session","media","no_history"])]
+    resume: bool,
+    /// Play without reading or updating local history.
+    #[arg(long, conflicts_with = "session")]
+    no_history: bool,
     /// Play the session a caller described in a private manifest (contract 1).
     #[arg(long, value_name = "MANIFEST", conflicts_with = "media")]
     session: Option<PathBuf>,
@@ -112,6 +119,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let m = session::Manifest::load(path)?;
             app::Context::from_manifest(m).map_err(anyhow::Error::msg)?
         }
+        None if cli.resume => {
+            let queue = watch::resume()?;
+            let mut ctx = app::Context::standalone(queue.files);
+            ctx.queue_start = Some(queue.index);
+            ctx
+        }
         None => {
             if cli.media.is_empty() {
                 anyhow::bail!("nothing to play. Give a file, a URL or - for standard input (see --help).");
@@ -128,6 +141,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             app::Context::standalone(cli.media.clone())
         }
     };
+    if !cli.no_history && cli.session.is_none() && ctx.sources.iter().all(|s| s != "-" && !s.contains("://")) {
+        ctx.store = watch::Store::new();
+    }
     if let Some(s) = &cli.start {
         let secs = text::parse_clock(s).ok_or_else(|| anyhow::anyhow!("--start {s}: not a time"))?;
         ctx.start = Some(secs);

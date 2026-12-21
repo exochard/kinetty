@@ -264,9 +264,13 @@ pub struct Outcome {
 /// Write the result through a temporary file and rename it into place, so
 /// the caller never reads half a result.
 pub fn write_result(path: &Path, outcome: &Outcome) -> std::io::Result<()> {
+    write_json(path, outcome)
+}
+
+pub fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let body = serde_json::to_vec(value).map_err(std::io::Error::other)?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("result");
-    let body = serde_json::to_vec(outcome).map_err(std::io::Error::other)?;
     let mut suffix = String::new();
     let mut sequence = 0u64;
     let (tmp, mut file) = loop {

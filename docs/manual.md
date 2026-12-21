@@ -68,12 +68,22 @@ A sign moves relative to the playhead. A clock time or percentage picks a positi
 Use `:ls` to browse files in playback order, including directories and playlists
 opened by mpv. Press `j` or `k` to select an item and Enter to play it. Move
 the selected item with `J` or `K`. Press `d` to remove a nonplaying item
-from the queue. Edits last for this run and leave files on disk untouched.
+from the queue. Editing the queue leaves the source files untouched.
 Use `:b 3` to play the third item directly.
 
 With an episode list, `:ls` opens it and `:b 3` plays episode 3. Use `:n` for the next episode and `:N` for the previous one. Within an episode, `:ch 3` goes to chapter 3.
 
 `:set` opens settings. To change one value during playback, use `:set vol=80` or `:set sub=eng`. Choose a theme with `:colo`, open help with `:h` and quit with `:q`. Long commands such as `:seek +30` and `:speed 1` still work.
+
+## Resume local playback
+
+Open a local file again to continue where you left off. When you reach the end, the next play starts from the beginning. Letter marks survive both quitting and finishing. Use `--start 0` to start at the beginning without losing your marks.
+
+Run `kinetty --resume` to reopen the last local queue with your edits. Missing files are skipped. If the current file is gone, playback starts with the next available item or the last remaining one.
+
+The queue contains absolute paths. Kinetty writes it on exit under `$XDG_STATE_HOME/kinetty` (default `~/.local/state/kinetty`). Each local file has a separate record for its marks and position. Replacing the file or changing its modification time starts a fresh record.
+
+Use `--no-history` to leave saved playback state untouched and start without it. URLs and standard input on the command line disable history for that run. Caller sessions keep their own state.
 
 ## Settings
 

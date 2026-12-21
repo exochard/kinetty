@@ -99,6 +99,8 @@ pub struct Context {
     pub episode: Option<String>,
     pub marks: std::collections::BTreeMap<char, f64>,
     pub sources: Vec<String>,
+    pub store: Option<crate::watch::Store>,
+    pub queue_start: Option<usize>,
     pub title: Option<String>,
     pub headers: Vec<String>,
     pub skips: Vec<Skip>,
@@ -122,6 +124,8 @@ impl Context {
     pub fn standalone(sources: Vec<String>) -> Self {
         Context {
             sources,
+            store: None,
+            queue_start: None,
             episodes: vec![],
             episode: None,
             marks: Default::default(),
@@ -149,6 +153,8 @@ impl Context {
         let events = Events::connect(m.events.as_deref())?;
         Ok(Context {
             sources: vec![m.source],
+            store: None,
+            queue_start: None,
             episodes: m
                 .episodes
                 .into_iter()
@@ -378,16 +384,22 @@ pub fn run(
         }
     }
 
-    let first = ctx.sources.first().cloned().unwrap_or_default();
     // Paths travel as separate list items; no option string is built.
     for a in &ctx.audio_files {
         mpv.command(&["change-list", "audio-files", "append", a])
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
-    mpv.command(&["loadfile", &first, "replace"])
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    for s in ctx.sources.iter().skip(1) {
-        mpv.command(&["loadfile", s, "append"])
+    for (i, source) in ctx.sources.iter().enumerate() {
+        let mode = if i == 0 && ctx.queue_start.is_none() {
+            "replace"
+        } else {
+            "append"
+        };
+        mpv.command(&["loadfile", source, mode])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    if let Some(index) = ctx.queue_start {
+        mpv.command(&["playlist-play-index", &index.to_string()])
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
 
@@ -425,6 +437,10 @@ pub fn run(
         session: &mut session,
     };
     let result = app.event_loop(&mut io);
+    let saved = app.ctx.store.as_mut().map(|store| {
+        store.finish(app.media.time, &app.nav.marks)?;
+        store.save_queue()
+    });
 
     // Teardown order: output producers, the render context, the event
     // thread, then the core, then the screen.
@@ -441,6 +457,9 @@ pub fn run(
     drop(writer);
     drop(session);
     result?;
+    if let Some(Err(e)) = saved {
+        eprintln!("kinetty: could not save local history: {e}");
+    }
     Ok(outcome)
 }
 
@@ -886,7 +905,12 @@ impl App {
                 self.draw(io)?;
             }
         }
-        // Stop audio at once; the core is torn down after the loop.
+        // mpv discards the active index on stop. Copy the edited queue once.
+        if self.media.loaded
+            && let Some(store) = &mut self.ctx.store
+        {
+            store.snapshot(&self.engine);
+        }
         let _ = self.engine.command(&["stop"]);
         Ok(())
     }
@@ -1089,6 +1113,22 @@ impl App {
                 };
                 self.ui.pending_seek = None;
                 self.ui.scrub = None;
+                if let Some(store) = &mut self.ctx.store {
+                    let path = self.engine.property("path").unwrap_or_default();
+                    match store.open(&path) {
+                        Ok(saved) => {
+                            self.nav.marks = saved.marks;
+                            if self.ctx.start.is_none()
+                                && !self.settings.engine.options.contains_key("start")
+                                && let Some(t) = saved.position
+                            {
+                                crate::text::trace(&format!("resume at {t:.3}"));
+                                self.async_cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
+                            }
+                        }
+                        Err(_) => self.say(Tone::Error, "Cannot read local history"),
+                    }
+                }
                 self.media.loaded = true;
                 self.skipped.iter_mut().for_each(|s| *s = false);
                 // Session captions arrive after mpv has selected embedded tracks.
@@ -1121,6 +1161,17 @@ impl App {
                 true
             }
             EngineEvent::EndFile(reason) => {
+                if let Some(store) = &mut self.ctx.store {
+                    let pos = if matches!(reason, EndReason::Eof) {
+                        None
+                    } else {
+                        self.media.time
+                    };
+                    if store.finish(pos, &self.nav.marks).is_err() {
+                        self.say(Tone::Error, "Cannot save local history");
+                    }
+                    self.media.time = None;
+                }
                 match reason {
                     EndReason::Error(e) => {
                         let msg = format!("Playback failed: {e}");

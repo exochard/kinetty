@@ -157,6 +157,7 @@ impl Term {
                 Stdio::piped()
             })
             .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_STATE_HOME", dir.join("state"))
             .env_remove("NO_COLOR")
             .env_remove("SSH_CONNECTION")
             .env("KINETTY_NO_SHM", "1");
@@ -568,6 +569,7 @@ fn navigation_keeps_marks_and_requests_an_episode() {
     assert_eq!(r["reason"], "episode");
     assert_eq!(r["episode"], "2");
     assert_eq!(r["marks"]["b"], 4.0);
+    assert!(!t.dir.join("state/kinetty").exists());
     let log = std::fs::read_to_string(trace).unwrap();
     for event in [
         "set ab-loop-a 4",
@@ -1035,6 +1037,67 @@ fn paused_prompt_draws_the_last_key_without_another_event() {
 }
 
 #[test]
+fn standalone_restores_queue_marks_and_clock() {
+    let dir = scratch("remember");
+    let state = dir.join("state");
+    let trace = dir.join("trace");
+    let env = [
+        ("XDG_STATE_HOME", state.to_str().unwrap()),
+        ("KINETTY_TRACE", trace.to_str().unwrap()),
+    ];
+    let wait = Duration::from_secs(5);
+    let first = clip(30);
+    let second = clip(10);
+    let third = clip(6);
+    let mut t = Term::spawn("save", true, &args(&[&first, &second, &third]), Stdio::null(), &env);
+    assert!(t.wait_for("\x1b_Ga=T", wait));
+    t.send(b" :ls\r");
+    assert!(t.wait_for("fixture-6s", wait));
+    t.send(b"jJdh:b 2\r");
+    wait_for_trace(&trace, "file loaded", 2);
+    t.send(b"50%Ma");
+    wait_for_trace(&trace, "say Mark a", 1);
+    std::thread::sleep(Duration::from_millis(400));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    let mut r = Term::spawn("restore", true, &args(&["--resume"]), Stdio::null(), &env);
+    assert!(r.wait_for("\x1b_Ga=T", wait), "{}", r.output());
+    assert!(r.wait_for("fixture-6s", wait), "{}", r.output());
+    r.send(b" Mb");
+    wait_for_trace(&trace, "say Mark b · 0:03", 1);
+    r.send(b":ls\r");
+    assert!(r.wait_for("fixture-30s", wait));
+    assert!(!r.output().contains("fixture-10s"));
+    r.send(b"hgg'a");
+    r.send(b"Mc");
+    wait_for_trace(&trace, "say Mark c · 0:03", 1);
+    let log = std::fs::read_to_string(&trace).unwrap();
+    assert_eq!(log.lines().filter(|l| *l == "seek 3.000 absolute").count(), 2);
+    assert!(!log.contains("No mark"));
+    r.send(b"q");
+    assert_eq!(r.wait_exit(wait), Some(0));
+    assert!(std::fs::read_to_string(&trace).unwrap().contains("resume at 3."));
+    let queue = state.join("kinetty/queue.json");
+    let saved = std::fs::read(&queue).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&queue).unwrap().permissions().mode() & 0o777, 0o600);
+    let mut private = Term::spawn("private", true, &args(&["--no-history", &third]), Stdio::null(), &env);
+    assert!(private.wait_for("\x1b_Ga=T", wait));
+    private.send(b"'a");
+    assert!(private.wait_for("No mark", wait));
+    private.send(b"q");
+    assert_eq!(private.wait_exit(wait), Some(0));
+    assert_eq!(std::fs::read(&queue).unwrap(), saved);
+    let mut fresh = Term::spawn("fresh", true, &args(&["--start", "0", &third]), Stdio::null(), &env);
+    assert!(fresh.wait_for("\x1b_Ga=T", wait));
+    fresh.send(b"q");
+    assert_eq!(fresh.wait_exit(wait), Some(0));
+    let log = std::fs::read_to_string(&trace).unwrap();
+    assert_eq!(log.matches("resume at ").count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn jumps_follow_commands_and_percentage_keys() {
     let dir = scratch("jumps");
     let trace = dir.join("trace");
@@ -1054,5 +1117,57 @@ fn jumps_follow_commands_and_percentage_keys() {
     wait_for_trace(&trace, "seek 15.000", 2);
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unavailable_queue_does_not_open_a_terminal() {
+    let dir = scratch("missing");
+    let run = || {
+        Command::new(BIN)
+            .env("XDG_STATE_HOME", &dir)
+            .arg("--resume")
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No saved playlist"));
+    std::fs::create_dir(dir.join("kinetty")).unwrap();
+    let queue = dir.join("kinetty/queue.json");
+    std::fs::write(&queue, r#"{"files":["https://invalid.example/private","-"],"index":0}"#).unwrap();
+    let out = run();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No files left"));
+    std::fs::write(&queue, "broken").unwrap();
+    assert!(!run().status.success());
+    assert_eq!(std::fs::read_to_string(queue).unwrap(), "broken");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn eof_forgets_the_clock_and_keeps_marks() {
+    let dir = scratch("finished-state");
+    let state = dir.join("state");
+    let trace = dir.join("trace");
+    let env = [
+        ("XDG_STATE_HOME", state.to_str().unwrap()),
+        ("KINETTY_TRACE", trace.to_str().unwrap()),
+    ];
+    let media = clip(6);
+    let mut t = Term::spawn("finished", true, &args(&["--start", "4", &media]), Stdio::null(), &env);
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(5)));
+    t.send(b"Ma");
+    wait_for_trace(&trace, "say Mark a", 1);
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    let state = state.join("kinetty");
+    let file = std::fs::read_dir(&state)
+        .unwrap()
+        .flatten()
+        .find(|f| f.file_name() != "queue.json")
+        .unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+    assert!(data["position"].is_null(), "{data}");
+    assert!(data["marks"]["a"].as_f64().unwrap() >= 4.0);
+    assert!(state.join("queue.json").is_file());
     std::fs::remove_dir_all(dir).unwrap();
 }

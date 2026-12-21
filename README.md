@@ -9,9 +9,12 @@ libmpv does the decoding, so whatever mpv can open plays here: local files, fold
 ```sh
 kinetty movie.mkv
 kinetty ~/Videos/
+kinetty --resume
 kinetty 'https://example.org/stream.m3u8'
 yt-dlp -o - URL | kinetty -
 ```
+
+Local files remember your position and marks. `kinetty --resume` reopens your last local queue. For a private run, use `kinetty --no-history movie.mkv`.
 
 ## Install
 

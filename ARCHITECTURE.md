@@ -21,7 +21,10 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `render.rs`: render loop and target geometry. The terminal writer alternates image IDs after coalescing frames.
 - `kitty.rs`: capability probe, shared-memory and direct frame transport.
 - `term.rs`: terminal modes (`Session`), size, the writer.
-- `navigation.rs` holds per-file marks, loop points, subtitle matches and the prompt history.
+- `navigation.rs` holds per-file marks and loop points. It reuses parsed subtitle cues until the track changes.
+- `timeline.rs` maps media time to terminal columns and tracks jumps and pending seeks.
+- `schedule.rs` chooses the next redraw and wake-up deadlines.
+- `watch.rs` saves standalone local playback under the XDG state directory. Caller sessions bypass this store.
 - `app.rs`: the event loop, actions, the command line, mouse handling.
 - `ui.rs`: `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
 - `actions.rs`: the action registry used by bindings, help and the config sample.

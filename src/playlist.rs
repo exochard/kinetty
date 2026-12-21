@@ -25,13 +25,21 @@ fn label(path: &str) -> String {
     crate::text::clean(path.rsplit('/').next().unwrap_or(path))
 }
 
-pub fn read(engine: &Mpv) -> Result<Vec<Item>, &'static str> {
+fn entries(engine: &Mpv) -> Result<Vec<Entry>, &'static str> {
     let list = engine.property("playlist").ok_or("Playlist unavailable")?;
     let entries: Vec<Entry> = serde_json::from_str(&list).map_err(|_| "Cannot read playlist")?;
     if entries.is_empty() {
         return Err("Playlist is empty");
     }
-    Ok(entries
+    Ok(entries)
+}
+
+pub fn filenames(engine: &Mpv) -> Option<Vec<String>> {
+    Some(entries(engine).ok()?.into_iter().map(|e| e.filename).collect())
+}
+
+pub fn read(engine: &Mpv) -> Result<Vec<Item>, &'static str> {
+    Ok(entries(engine)?
         .into_iter()
         .map(|e| Item {
             id: e.id,
