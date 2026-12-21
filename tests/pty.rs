@@ -1368,6 +1368,124 @@ fn jumps_follow_commands_and_percentage_keys() {
 }
 
 #[test]
+fn quick_steps_add_up_before_mpv_confirms_them() {
+    let dir = scratch("steps");
+    for name in ["one.srt", "two.srt", "three.srt"] {
+        std::fs::write(dir.join(name), "1\n00:00:00,000 --> 00:00:05,000\nHello\n").unwrap();
+    }
+    let list = |name| dir.join(name).to_str().unwrap().to_owned();
+    let subs = format!(
+        "engine.options.sub-files={}:{}:{}",
+        list("one.srt"),
+        list("two.srt"),
+        list("three.srt")
+    );
+    let mut t = Term::spawn(
+        "steps-tty",
+        true,
+        &args(&["--set", &subs, &clip(30)]),
+        Stdio::null(),
+        &[],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    t.send(b" ");
+    wait_for_trace(&t.trace, "cycle pause", 1);
+    for (keys, last) in [
+        (b"kkkjk".as_slice(), "set volume 115"),
+        (b"}}}{", "set speed 1.2"),
+        (b":volume +5\r:volume +5\r", "set volume 125"),
+        (b":speed +0.5\r:speed +0.5\r", "set speed 2.2"),
+        (b":sub 1\rss", "set sid 3"),
+        (b"s", "set sid no"),
+    ] {
+        t.send(keys);
+        wait_for_trace(&t.trace, last, 1);
+    }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reload_changes_what_is_playing_and_keeps_the_rest() {
+    let dir = scratch("reload");
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "[playback]\nvolume = 80\n").unwrap();
+    let file = config.to_str().unwrap().to_owned();
+    let mut t = Term::spawn(
+        "reload-tty",
+        true,
+        &args(&["--config", &file, &clip(30)]),
+        Stdio::null(),
+        &[],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    t.send(b" ");
+    wait_for_trace(&t.trace, "cycle pause", 1);
+    t.send(b"k");
+    wait_for_trace(&t.trace, "set volume 85", 1);
+    let reload = |t: &mut Term, text: &str, count: usize| {
+        std::fs::write(&config, text).unwrap();
+        t.send(b":reload\r");
+        wait_for_trace(&t.trace, "say Settings reloaded", count);
+        std::fs::read_to_string(&t.trace).unwrap()
+    };
+    let changed = "[playback]\nvolume = 80\nsub_lang = 'jpn'\n[ui]\nfull_terminal = true\n\
+        [subtitles]\nscale = 1.5\nfont = 'Serif'\nposition = 40\nkeep_ass_style = false\n";
+    let log = reload(&mut t, changed, 1);
+    for line in [
+        "set panscan 1",
+        "set sub-scale 1.50",
+        "set sub-font Serif",
+        "set sub-pos 40",
+        "set sub-ass-override force",
+        "set slang jpn",
+    ] {
+        assert!(log.lines().any(|l| l == line), "missing {line}\n{log}");
+    }
+    // The file asks for the same volume as before, so the viewer's stays.
+    assert!(!log.contains("set volume 80"), "{log}");
+    let log = reload(&mut t, "[playback]\nvolume = 60\n", 2);
+    let back = log.rsplit_once("set slang jpn").unwrap().1;
+    for line in [
+        "set panscan 0",
+        "set sub-scale 1",
+        "set sub-font sans-serif",
+        "set sub-ass-override no",
+        "set volume 60",
+    ] {
+        assert!(back.lines().any(|l| l.starts_with(line)), "missing {line}\n{back}");
+    }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_review_example_runs_with_an_ordinary_umask() {
+    let dir = scratch("review");
+    std::fs::create_dir_all(dir.join("kinetty")).unwrap();
+    std::fs::write(
+        dir.join("kinetty/config.toml"),
+        "[engine.options]\nao = 'null'\nhwdec = 'no'\n",
+    )
+    .unwrap();
+    let script = r#"umask 022; PATH="${0%/*}:$PATH" python3 examples/review.py "$1""#;
+    let env = [(SHELL_JOB, script), ("XDG_CONFIG_HOME", dir.to_str().unwrap())];
+    let mut t = Term::spawn("review-tty", true, &[&clip(30)], Stdio::null(), &env);
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(Duration::from_secs(10)), "{}", t.output());
+    t.send(b" 50%Ma");
+    wait_for_trace(&t.trace, "say Mark a", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.stdout(), "{\"a\": 15.0}\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_key_before_the_media_opens_says_so() {
     // The pipe stays empty, so the player waits like on a slow connection.
     let mut t = Term::spawn("early", true, &args(&["-"]), Stdio::piped(), &[]);

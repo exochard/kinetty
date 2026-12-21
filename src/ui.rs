@@ -317,18 +317,18 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         }
         if app.media.mute {
             right.push((vec![("muted".into(), Role::Muted)], Some(Hit::Button(ActionId::Mute))));
-        } else if (app.media.volume - 100.0).abs() > 0.5 || app.ui.hover.is_some() && cols >= 80 {
+        } else if (app.volume() - 100.0).abs() > 0.5 || app.ui.hover.is_some() && cols >= 80 {
             right.push((
                 vec![
                     ("vol ".into(), Role::Muted),
-                    (format!("{:.0}", app.media.volume), Role::Text),
+                    (format!("{:.0}", app.volume()), Role::Text),
                 ],
                 Some(Hit::Button(ActionId::Mute)),
             ));
         }
-        if (app.media.speed - 1.0).abs() > 0.001 {
+        if (app.speed() - 1.0).abs() > 0.001 {
             right.push((
-                vec![(format!("{:.2}×", app.media.speed), Role::Text)],
+                vec![(format!("{:.2}×", app.speed()), Role::Text)],
                 Some(Hit::Button(ActionId::SpeedReset)),
             ));
         }
@@ -806,7 +806,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                     false,
                 ),
                 heading("Playback"),
-                row("Speed", format!("{:.2}×", app.media.speed), RowAction::Speed, true),
+                row("Speed", format!("{:.2}×", app.speed()), RowAction::Speed, true),
                 row(
                     "Audio language",
                     if s.playback.audio_lang.is_empty() {

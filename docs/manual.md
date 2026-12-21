@@ -14,6 +14,7 @@ Every key, command and setting. The [README](../README.md) covers installation.
 | @: | repeat the last accepted command |
 | j k, ↓ ↑ | volume |
 | m | mute |
+| { }, Backspace | slower, faster, normal speed |
 | D | browse dialogue in the selected track |
 | / | search dialogue |
 | p | preview a position without seeking |
@@ -131,7 +132,7 @@ name = "tokyo-night"
 
 A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bundled palette of the same name. `NO_COLOR` uses reverse video for focus.
 
-`:reload` reads the file again. A broken file keeps the working settings and names the key and line.
+`:reload` reads the file again and applies what changed to the playing item. Volume and captions you adjusted by hand stay unless the file asks for something new. Options under `[engine]` need a restart. A broken file keeps the working settings and names the key and line.
 
 ## Terminal compatibility
 

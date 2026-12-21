@@ -1,6 +1,7 @@
 //! The event loop. One thread owns all state: it applies input, engine
 //! events and timers, sends commands to mpv and redraws.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -255,7 +256,10 @@ pub struct Ui {
     pub reveal_until: Option<Instant>,
     pub hover: Option<(u16, u16)>,
     pub scrub: Option<Scrub>,
-    pending_delay: Option<(u64, f64)>,
+    /// Values asked of mpv and not confirmed yet, by property name. The next
+    /// key or quit can arrive before mpv reports the change, so steps start
+    /// from here. A track is its id, or 0 for none.
+    asked: BTreeMap<&'static str, (u64, f64)>,
     earlier_delays: Vec<f64>,
     /// The filter to return to when the one being typed is cancelled.
     kept_filter: Option<String>,
@@ -351,15 +355,8 @@ pub fn run(
     for (k, v) in &settings.engine.options {
         options.push((k.clone(), v.clone()));
     }
-    options.extend(subtitle_options(&settings));
-    if !settings.playback.audio_lang.is_empty() {
-        options.push(("alang".into(), settings.playback.audio_lang.clone()));
-    }
-    if !settings.playback.sub_lang.is_empty() {
-        options.push(("slang".into(), settings.playback.sub_lang.clone()));
-    }
-    if let Some(v) = settings.playback.volume {
-        options.push(("volume".into(), format!("{v}")));
+    for (name, value) in player_options(&settings) {
+        options.extend(value.map(|value| (name.into(), value)));
     }
     options.extend(ctx.options.iter().cloned());
     if let Some(t) = &ctx.title {
@@ -501,25 +498,24 @@ fn line_shader(mpv: &crate::mpv::Mpv) -> anyhow::Result<std::fs::File> {
     Ok(file)
 }
 
-fn subtitle_options(s: &Settings) -> Vec<(String, String)> {
-    let mut o = Vec::new();
-    if (s.subtitles.scale - 1.0).abs() > f64::EPSILON {
-        o.push(("sub-scale".into(), format!("{:.2}", s.subtitles.scale)));
-    }
-    if !s.subtitles.font.is_empty() {
-        o.push(("sub-font".into(), s.subtitles.font.clone()));
-    }
-    if let Some(b) = s.subtitles.border {
-        o.push(("sub-border-size".into(), format!("{b}")));
-    }
-    if let Some(p) = s.subtitles.position {
-        o.push(("sub-pos".into(), format!("{}", p.clamp(0.0, 150.0))));
-    }
-    o.push((
-        "sub-ass-override".into(),
-        if s.subtitles.keep_ass_style { "no" } else { "force" }.into(),
-    ));
-    o
+/// The mpv options the settings decide, unset where they leave mpv's own.
+fn player_options(s: &Settings) -> [(&'static str, Option<String>); 8] {
+    let text = |t: &String| Some(t.clone()).filter(|t| !t.is_empty());
+    let sub = &s.subtitles;
+    let scaled = (sub.scale - 1.0).abs() > f64::EPSILON;
+    [
+        ("sub-scale", scaled.then(|| format!("{:.2}", sub.scale))),
+        ("sub-font", text(&sub.font)),
+        ("sub-border-size", sub.border.map(|b| format!("{b}"))),
+        ("sub-pos", sub.position.map(|p| format!("{}", p.clamp(0.0, 150.0)))),
+        (
+            "sub-ass-override",
+            Some(if sub.keep_ass_style { "no" } else { "force" }.into()),
+        ),
+        ("alang", text(&s.playback.audio_lang)),
+        ("slang", text(&s.playback.sub_lang)),
+        ("volume", s.playback.volume.map(|v| format!("{v}"))),
+    ]
 }
 
 /// Handles the event loop borrows while it runs.
@@ -698,7 +694,7 @@ impl App {
                 reveal_until: Some(Instant::now() + Duration::from_secs(3)),
                 hover: None,
                 scrub: None,
-                pending_delay: None,
+                asked: BTreeMap::new(),
                 earlier_delays: Vec::new(),
                 kept_filter: None,
                 pending_seek: None,
@@ -1229,11 +1225,7 @@ impl App {
                 true
             }
             EngineEvent::Reply { id, error } => {
-                if let Some((_, value)) = self.ui.pending_delay.take_if(|(request, _)| *request == id)
-                    && error.is_none()
-                {
-                    self.media.sub_delay = value;
-                }
+                self.confirm(id, error.is_none());
                 PendingSeek::reply(&mut self.ui.pending_seek, id, error.is_none());
                 let skip = self
                     .auto_skip_seek
@@ -1477,19 +1469,22 @@ impl App {
             );
             return;
         }
-        let cur = tracks.iter().position(|t| t.selected);
+        let asked = self.asked(if kind == TrackKind::Audio { "aid" } else { "sid" });
+        let cur = match asked {
+            Some(id) => tracks.iter().position(|t| t.id == id as i64),
+            None => tracks.iter().position(|t| t.selected),
+        };
         // Subtitles cycle through "off" after the last track.
         let next = match (cur, kind) {
             (Some(i), TrackKind::Sub) if i + 1 == tracks.len() => None,
             (Some(i), _) => Some(tracks[(i + 1) % tracks.len()]),
             (None, _) => Some(tracks[0]),
         };
-        let prop = if kind == TrackKind::Audio { "aid" } else { "sid" };
         match next {
             Some(t) => {
                 let label = t.label();
                 let id = t.id;
-                self.set_prop(prop, id.to_string());
+                self.set_track(kind, Some(id));
                 self.say(
                     Tone::Info,
                     format!(
@@ -1499,21 +1494,20 @@ impl App {
                 );
             }
             None => {
-                self.set_prop(prop, "no".into());
+                self.set_track(kind, None);
                 self.say(Tone::Info, "Subtitles off");
             }
         }
     }
 
     fn pick_track(&mut self, kind: TrackKind, pick: &TrackPick) -> Result<(), String> {
-        let prop = if kind == TrackKind::Audio { "aid" } else { "sid" };
         match pick {
             TrackPick::Next => {
                 self.cycle_track(kind);
                 Ok(())
             }
             TrackPick::Off => {
-                self.set_prop(prop, "no".into());
+                self.set_track(kind, None);
                 Ok(())
             }
             TrackPick::Id(id) => {
@@ -1521,7 +1515,7 @@ impl App {
                 if !found {
                     return Err(format!("no track {id}"));
                 }
-                self.set_prop(prop, id.to_string());
+                self.set_track(kind, Some(*id));
                 Ok(())
             }
             TrackPick::Lang(lang) => {
@@ -1534,7 +1528,7 @@ impl App {
                     })
                     .map(|t| t.id)
                     .ok_or_else(|| format!("no {lang} track"))?;
-                self.set_prop(prop, id.to_string());
+                self.set_track(kind, Some(id));
                 Ok(())
             }
         }
@@ -1714,14 +1708,8 @@ impl App {
             ActionId::SeekForward => self.seek_by(p.seek * steps),
             ActionId::SeekBackLong => self.seek_by(-p.seek_long * steps),
             ActionId::SeekForwardLong => self.seek_by(p.seek_long * steps),
-            ActionId::VolumeUp => self.set_prop(
-                "volume",
-                format!("{}", (self.media.volume + p.volume_step * steps).min(130.0)),
-            ),
-            ActionId::VolumeDown => self.set_prop(
-                "volume",
-                format!("{}", (self.media.volume - p.volume_step * steps).max(0.0)),
-            ),
+            ActionId::VolumeUp => self.set_volume(self.volume() + p.volume_step * steps),
+            ActionId::VolumeDown => self.set_volume(self.volume() - p.volume_step * steps),
             ActionId::Mute => self.async_cmd(&["cycle", "mute"]),
             ActionId::CycleAudio => self.cycle_track(TrackKind::Audio),
             ActionId::CycleSub => self.cycle_track(TrackKind::Sub),
@@ -1740,8 +1728,8 @@ impl App {
             ActionId::Previous => self.go(false),
             ActionId::Next => self.go(true),
             ActionId::Skip => self.skip(),
-            ActionId::SpeedDown => self.set_speed(self.media.speed - p.speed_step * steps),
-            ActionId::SpeedUp => self.set_speed(self.media.speed + p.speed_step * steps),
+            ActionId::SpeedDown => self.set_speed(self.speed() - p.speed_step * steps),
+            ActionId::SpeedUp => self.set_speed(self.speed() + p.speed_step * steps),
             ActionId::SpeedReset => self.set_speed(1.0),
             ActionId::Tracks => self.open(MenuKind::Tracks),
             ActionId::Settings => self.open(MenuKind::Settings),
@@ -1843,16 +1831,67 @@ impl App {
         self.reveal();
     }
 
-    // The next key or quit can arrive before mpv reports the previous change.
+    fn asked(&self, property: &str) -> Option<f64> {
+        self.ui.asked.get(property).map(|(_, v)| *v)
+    }
+
+    fn ask(&mut self, property: &'static str, v: f64, text: &str) -> bool {
+        let sent = self.send_cmd(&["set", property, text]);
+        if let Some(id) = sent {
+            self.ui.asked.insert(property, (id, v));
+        }
+        sent.is_some()
+    }
+
+    /// mpv answered request `id`; its own change event may still be on the way.
+    fn confirm(&mut self, id: u64, done: bool) {
+        let Some((&property, &(_, v))) = self.ui.asked.iter().find(|(_, (request, _))| *request == id) else {
+            return;
+        };
+        self.ui.asked.remove(property);
+        if !done {
+            return;
+        }
+        let kind = match property {
+            "sub-delay" => return self.media.sub_delay = v,
+            "volume" => return self.media.volume = v,
+            "speed" => return self.media.speed = v,
+            "aid" => TrackKind::Audio,
+            _ => TrackKind::Sub,
+        };
+        for track in self.media.tracks.iter_mut().filter(|t| t.kind == kind) {
+            track.selected = track.id == v as i64;
+        }
+    }
+
     pub fn subtitle_delay(&self) -> f64 {
-        self.ui.pending_delay.map_or(self.media.sub_delay, |(_, v)| v)
+        self.asked("sub-delay").unwrap_or(self.media.sub_delay)
+    }
+
+    pub fn volume(&self) -> f64 {
+        self.asked("volume").unwrap_or(self.media.volume)
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.asked("speed").unwrap_or(self.media.speed)
+    }
+
+    fn set_volume(&mut self, v: f64) {
+        let v = v.clamp(0.0, 130.0);
+        self.ask("volume", v, &format!("{v}"));
+    }
+
+    /// Select a track, or none.
+    fn set_track(&mut self, kind: TrackKind, id: Option<i64>) {
+        let property = if kind == TrackKind::Audio { "aid" } else { "sid" };
+        let text = id.map_or("no".into(), |id| id.to_string());
+        self.ask(property, id.unwrap_or(0) as f64, &text);
     }
 
     fn set_sub_delay(&mut self, v: f64) {
         let v = (v * 1000.0).round() / 1000.0;
         let before = self.subtitle_delay();
-        if let Some(id) = self.send_cmd(&["set", "sub-delay", &format!("{v:.3}")]) {
-            self.ui.pending_delay = Some((id, v));
+        if self.ask("sub-delay", v, &format!("{v:.3}")) {
             self.ui.earlier_delays.push(before);
             self.say(Tone::Info, format!("Subtitle delay {v:+.3} s"));
         }
@@ -1860,7 +1899,7 @@ impl App {
 
     fn set_speed(&mut self, v: f64) {
         let v = ((v.clamp(0.1, 8.0)) * 100.0).round() / 100.0;
-        self.set_prop("speed", format!("{v}"));
+        self.ask("speed", v, &format!("{v}"));
     }
 
     // ---- the command line ----------------------------------------------
@@ -1886,11 +1925,8 @@ impl App {
                     .unwrap_or_default();
                 (format!("{}{chap}", crate::text::clock(target)), Some(target))
             }
-            Command::Speed(a) => (format!("speed {:.2}×", a.apply(self.media.speed).clamp(0.1, 8.0)), None),
-            Command::Volume(a) => (
-                format!("volume {:.0}%", a.apply(self.media.volume).clamp(0.0, 130.0)),
-                None,
-            ),
+            Command::Speed(a) => (format!("speed {:.2}×", a.apply(self.speed()).clamp(0.1, 8.0)), None),
+            Command::Volume(a) => (format!("volume {:.0}%", a.apply(self.volume()).clamp(0.0, 130.0)), None),
             Command::SubDelay(a) => (format!("subtitle delay {:+.2} s", a.apply(self.subtitle_delay())), None),
             Command::Chapter(c) => {
                 let chapters = self.chapters();
@@ -2021,11 +2057,11 @@ impl App {
                 Ok(())
             }
             Command::Speed(a) => {
-                self.set_speed(a.apply(self.media.speed));
+                self.set_speed(a.apply(self.speed()));
                 Ok(())
             }
             Command::Volume(a) => {
-                self.set_prop("volume", format!("{}", a.apply(self.media.volume).clamp(0.0, 130.0)));
+                self.set_volume(a.apply(self.volume()));
                 Ok(())
             }
             Command::SubDelay(a) => {
@@ -2083,11 +2119,11 @@ impl App {
                 Ok(())
             }
             Command::Reload => {
-                self.reload(None);
+                self.reload(None, io);
                 Ok(())
             }
             Command::Profile(name) => {
-                self.reload(Some(name));
+                self.reload(Some(name), io);
                 Ok(())
             }
             Command::Quit => {
@@ -2103,12 +2139,60 @@ impl App {
     }
 
     /// Re-read settings. A broken file leaves the working settings in place.
-    fn reload(&mut self, profile: Option<String>) {
+    /// Bring what is playing in line with settings read again. Values the
+    /// file did not change keep the viewer's own adjustments.
+    fn apply_settings(&mut self, before: &Settings, io: &mut Io<'_>) {
+        let old = player_options(before);
+        for ((name, value), (_, was)) in player_options(&self.settings).into_iter().zip(old) {
+            if value == was || self.ctx.options.iter().any(|(k, _)| k == name) {
+                continue;
+            }
+            // Back to what the player would have started with.
+            let value = value
+                .or_else(|| self.settings.engine.options.get(name).cloned())
+                .or_else(|| self.engine.property(&format!("option-info/{name}/default-value")))
+                .unwrap_or_default();
+            match name {
+                "volume" => self.set_volume(value.parse().unwrap_or(100.0)),
+                _ => self.set_prop(name, value),
+            }
+            if name == "sub-pos" {
+                // The next draw places captions itself unless a setting does.
+                self.ui.subtitle_position = u32::MAX;
+            }
+        }
+        for (kind, was, now) in [
+            (
+                TrackKind::Audio,
+                &before.playback.audio_lang,
+                self.settings.playback.audio_lang.clone(),
+            ),
+            (
+                TrackKind::Sub,
+                &before.playback.sub_lang,
+                self.settings.playback.sub_lang.clone(),
+            ),
+        ] {
+            if *was != now && !now.is_empty() {
+                let _ = self.pick_track(kind, &TrackPick::Lang(now));
+            }
+        }
+        let full = self.settings.ui.full_terminal;
+        if full != before.ui.full_terminal && full != self.ui.full_terminal {
+            self.toggle_full(io);
+        }
+        if !self.settings.ui.thumbnails {
+            self.previews.worker = None;
+        }
+    }
+
+    fn reload(&mut self, profile: Option<String>, io: &mut Io<'_>) {
         let profile = profile.or_else(|| self.profile_arg.clone());
         match config::load(profile.as_deref(), &self.overrides, self.config_file.as_deref()) {
             Ok(s) => {
                 let engine_changed = s.engine != self.settings.engine;
-                self.settings = s;
+                let before = std::mem::replace(&mut self.settings, s);
+                self.apply_settings(&before, io);
                 self.ui.themes = list_themes();
                 let note = if engine_changed {
                     " (engine options apply when the player starts again)"
@@ -2487,7 +2571,7 @@ impl App {
             }
             ui::RowAction::Speed => {
                 let s = self.settings.playback.speed_step;
-                self.set_speed(self.media.speed + if up { s } else { -s });
+                self.set_speed(self.speed() + if up { s } else { -s });
             }
             ui::RowAction::Language(kind) => {
                 // Cycle the preferred language through those on offer.

@@ -13,6 +13,8 @@ def review(video):
     with tempfile.TemporaryDirectory() as work:
         result = Path(work) / "result.json"
         manifest = Path(work) / "session.json"
+        # The player refuses a manifest that other users can read.
+        manifest.touch(mode=0o600)
         manifest.write_text(json.dumps({
             "contract": 1,
             "source": str(video.resolve(strict=True)),
