@@ -647,6 +647,29 @@ fn ctrl_z_without_a_shell_to_resume_it_keeps_playing() {
 }
 
 #[test]
+fn library_messages_stay_off_the_picture() {
+    let spawn = |name: &str, source: &str| {
+        let media = args(&[source]);
+        Term::spawn_with_output(name, true, &media, Stdio::null(), Stdio::piped(), true, &[])
+    };
+    let mut t = spawn("quiet", SOURCE);
+    assert!(t.playing(Duration::from_secs(10)));
+    // Drivers print to the player's stderr, which is this terminal.
+    let stderr = std::fs::read_link(format!("/proc/{}/fd/2", t.child.id())).unwrap();
+    assert_eq!(stderr, std::path::Path::new("/dev/null"));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    // The player's own words still arrive once the screen is back.
+    let broken = scratch("quiet-broken").join("film.mkv");
+    std::fs::write(&broken, "not a film").unwrap();
+    let mut t = spawn("quiet-error", broken.to_str().unwrap());
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
+    let out = t.output();
+    let after = out.rsplit_once("\x1b[?1049l").unwrap().1;
+    assert!(after.contains("kinetty: "), "{after:?}");
+}
+
+#[test]
 fn ctrl_z_stops_the_whole_job_and_fg_brings_it_back() {
     // The player's parent is a script, as when a program starts it.
     let script = r#"bash -c '"$@"; exit $?' script "$0" "$@"; echo "stopped $?"; fg >/dev/null; echo "ended $?""#;

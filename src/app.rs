@@ -337,6 +337,8 @@ pub fn run(
     let tty = term::open_tty().context("this player needs a terminal (/dev/tty)")?;
     let signals = term::Signals::install()?;
     let mut session = term::Session::enter(&signals).context("cannot set up the terminal")?;
+    // Declared after the session, so an early return can still say why.
+    let quiet = term::QuietStderr::new();
     let mut probe_tty = tty.try_clone()?;
     let transport = match kitty::probe(&mut probe_tty, kitty::allow_shm(), &signals.end) {
         Ok(t) => t,
@@ -494,6 +496,7 @@ pub fn run(
         drop(terminal);
     }
     drop(writer);
+    drop(quiet);
     drop(session);
     kitty::unlink_unread();
     if let Some(Err(e)) = saved {
