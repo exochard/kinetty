@@ -23,6 +23,8 @@ pub struct Queue {
 pub struct Store {
     dir: PathBuf,
     active: Option<PathBuf>,
+    /// Where the open file was left the last time.
+    pub left: Option<f64>,
     queue: Option<Queue>,
 }
 
@@ -87,6 +89,7 @@ impl Store {
         Some(Self {
             dir: directory()?,
             active: None,
+            left: None,
             queue: None,
         })
     }
@@ -97,10 +100,12 @@ impl Store {
 
     pub fn open(&mut self, path: &str) -> io::Result<Bookmark> {
         self.active = None;
+        self.left = None;
         let Some((key, saved)) = self.read(path)? else {
             return Ok(Bookmark::default());
         };
         self.active = Some(key);
+        self.left = saved.position;
         Ok(saved)
     }
 
@@ -212,6 +217,7 @@ fn records_survive_a_new_device_number_and_another_window() {
     let store = || Store {
         dir: dir.clone(),
         active: None,
+        left: None,
         queue: None,
     };
     let marks = |c, t| BTreeMap::from([(c, t)]);

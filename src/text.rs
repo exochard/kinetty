@@ -135,14 +135,24 @@ fn redact_address(address: &str, out: &mut String) {
     let head = &address[..slash];
     let cut = head.find(['?', '#']).unwrap_or(slash);
     let port = |text: &str| text.chars().all(|c| c.is_ascii_digit());
-    let host = if head[..cut].contains(':') && head.contains('@') {
-        // A password may hold `?` or `#`.
+    let past = head[cut..].matches('@').count();
+    if let Some((before, last)) = head[..cut].rsplit_once(':')
+        && past > 0
+    {
+        // A password may hold `?` or `#`, and a query may hold `@`. Unless
+        // only one reading is left, nothing of it is safe to show.
+        if past > 1 || port(last) || before.contains('@') || last.contains('@') {
+            out.push('…');
+            return;
+        }
+    }
+    let host = if past > 0 && head[..cut].contains(':') || head[..cut].contains('@') {
         head.rfind('@')
     } else if !head.starts_with('[') && head.rsplit_once(':').is_some_and(|(_, p)| !port(p)) {
         // What follows the colon is no port, so it is a password with a `/`.
         address.find('@')
     } else {
-        head[..cut].rfind('@')
+        None
     };
     let shown = &address[host.map_or(0, |at| at + 1)..];
     let end = shown.find(['?', '#']).unwrap_or(shown.len());
@@ -296,11 +306,14 @@ mod tests {
             ),
             ("rtsp://admin:s#1@cam/live", "rtsp://cam/live"),
             ("rtsp://admin:s?1@cam/live?t=1", "rtsp://cam/live?…"),
-            ("https://cdn.x:443?u=a@b", "https://b"),
+            ("https://cdn.x:443?u=a@b", "https://…"),
             ("edl://https://me:s@cdn.x/v.mkv", "edl://https://cdn.x/v.mkv"),
             ("fish & chips = lunch", "fish & chips = lunch"),
             ("Q&A=questions", "Q&A=questions"),
-            ("https://bob:20#pw@cam/live", "https://cam/live"),
+            ("https://bob:20#pw@cam/live", "https://…"),
+            ("http://cam:8080?token=ab@zz9secret", "http://…"),
+            ("http://me:pw@cam?sig=ab@zz9secret", "http://…"),
+            ("http://cam?to=ab@zz9secret", "http://cam?…"),
             ("https://bob:p/w@cam/live", "https://cam/live"),
             ("https://proxy/https://me:p?w@cam/a", "https://proxy/https://cam/a"),
             ("two http://a/?x=1 http://b/?y=2", "two http://a/?… http://b/?…"),

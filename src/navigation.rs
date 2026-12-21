@@ -46,7 +46,8 @@ impl Navigation {
         // A sign or a watermark stays up while other lines come and go. It is
         // not what someone is saying.
         let long = |c: &Cue| c.end - c.start > 10.0;
-        let beside = |c: &Cue, other: &Cue| other.end > c.start + 1.0 && (other.end <= now || !long(other));
+        // Two speakers overlap for a moment only.
+        let beside = |c: &Cue, other: &Cue| other.end > c.start + 2.0 && (other.end <= now || !long(other));
         let sign = |i: usize, c: &Cue| {
             long(c) && (0..after).any(|j| j != i && self.cue(j).is_some_and(|other| beside(c, other)))
         };
@@ -160,6 +161,12 @@ mod tests {
         for (now, entry) in [(10.5, 0), (12.0, 0), (15.0, 2), (17.0, 2)] {
             assert_eq!(nav.nearest(now), entry, "at {now}");
         }
+        // A long narration that cuts in on the line before is still speech.
+        nav.transcript = Transcript::parse(
+            "1\n00:00:08,000 --> 00:00:11,500\nWait\n\n2\n00:00:10,000 --> 00:00:22,000\nIt was a long winter\n",
+        );
+        nav.filter("");
+        assert_eq!(nav.nearest(15.0), 1);
     }
 
     #[test]

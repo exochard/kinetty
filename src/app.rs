@@ -324,6 +324,9 @@ struct Previews {
     tx: Sender<AppEvent>,
 }
 
+/// Stands in for what the panic hook caught until `main` adds it.
+pub const PANICKED: &str = "internal error";
+
 /// Run a full playback session. Returns the outcome after the terminal is
 /// restored.
 pub fn run(
@@ -481,7 +484,7 @@ pub fn run(
             app.end.get_or_insert((EndKind::Error, Some(format!("{e:#}"))));
         }
         // `main` adds what the panic said.
-        Err(_) => app.end = Some((EndKind::Error, Some("internal error".into()))),
+        Err(_) => app.end = Some((EndKind::Error, Some(PANICKED.into()))),
     }
     // mpv discards the active index on stop, so the queue is copied first.
     if app.media.loaded
@@ -491,7 +494,8 @@ pub fn run(
     }
     let _ = app.engine.command(&["stop"]);
     let saved = app.ctx.store.as_mut().map(|store| {
-        store.finish(app.media.time, &app.nav.marks, &app.nav.changed)?;
+        // Leaving before the first picture keeps the place.
+        store.finish(app.media.time.or(store.left), &app.nav.marks, &app.nav.changed)?;
         store.save_queue()
     });
 
@@ -1225,8 +1229,6 @@ impl App {
                     match store.open(&path) {
                         Ok(saved) => {
                             self.nav.marks = saved.marks;
-                            // Leaving before the first picture keeps the place.
-                            self.media.time = self.media.time.or(saved.position);
                         }
                         Err(_) => self.say(Tone::Error, "Cannot read local history"),
                     }
@@ -1280,7 +1282,7 @@ impl App {
                     let pos = if matches!(reason, EndReason::Eof) {
                         None
                     } else {
-                        self.media.time
+                        self.media.time.or(store.left)
                     };
                     if store.finish(pos, &self.nav.marks, &self.nav.changed).is_err() {
                         self.say(Tone::Error, "Cannot save local history");
