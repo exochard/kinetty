@@ -135,7 +135,7 @@ fn track_title(title: &str, file: &str) -> String {
     match title.rsplit_once('.') {
         _ if file.is_empty() => title,
         Some((stem, ext)) if caption(ext) && !stem.is_empty() => stem.into(),
-        None if caption(&title) => "File".into(),
+        None if caption(&title) => "file".into(),
         _ => title,
     }
 }
@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(parse_tracks(signed)[0].label(), "cdn.x");
         for (title, file, shown) in [
             ("English (2).vtt", "/run/subs/English (2).vtt", "English (2)"),
-            ("srt", "/films/film.srt", "File"),
+            ("srt", "/films/film.srt", "file"),
             ("Vol. 2.ass notes", "/films/x.ass", "Vol. 2.ass notes"),
             ("Signs.ass", "", "Signs.ass"),
         ] {

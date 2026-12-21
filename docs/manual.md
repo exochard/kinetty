@@ -44,6 +44,8 @@ Prefix a step with a count. With the default bindings, `3l` seeks forward
 long seeks, speed and subtitle delay. Esc cancels a prefix. A digit bound
 in `[keys.playback]` keeps its assigned action.
 
+The row above the status line is the timeline. It fills as the file plays, names the chapters where they start and shows marks as their letter. Panels open beside the picture, or below it in a terminal narrower than 100 columns.
+
 Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
 
 Press `D` to open the dialogue at the line being spoken, or at the next one during a silence. Type `/` and a phrase to narrow the list as you type. Enter keeps the filter and Esc brings back the previous one. Move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Files in an older encoding use the text mpv decoded, which needs a libmpv with the `sub-lines` property. Image subtitles and text burned into the picture have no searchable cues.

@@ -426,10 +426,15 @@ fn help_shows_jump_keys_over_video() {
     let source = clip(30);
     let mut t = Term::spawn("help", true, &args(&[&source]), Stdio::null(), &[]);
     let wait = Duration::from_secs(5);
-    assert!(t.wait_for("Skip opening", wait));
+    assert!(t.wait_for("skip opening", wait));
     t.send(b" ?");
     assert!(t.wait_for("Keys and commands", wait));
-    assert!(!t.output().contains("48;2;"), "help painted an opaque background");
+    // The panel stands beside the picture, which keeps its own columns.
+    let screen = t.sees("Previous position");
+    assert!(
+        screen[..38].iter().all(|r| r.find('│') == screen[0].find('│')),
+        "{screen:?}"
+    );
     assert!(t.wait_for("alt-h", wait));
     assert!(t.wait_for("alt-l", wait));
     t.send(b"q");
@@ -441,7 +446,7 @@ fn theme_picker_previews_cancels_and_applies() {
     let source = clip(30);
     let mut t = Term::spawn("theme", true, &args(&[&source]), Stdio::null(), &[]);
     let wait = Duration::from_secs(5);
-    assert!(t.wait_for("Skip opening", wait));
+    assert!(t.wait_for("skip opening", wait));
     t.send(b":colo\r");
     assert!(t.wait_for("tokyo-night", wait));
     t.send(b"j");
@@ -459,15 +464,18 @@ fn theme_picker_previews_cancels_and_applies() {
 fn paused_controls_show_only_contextual_actions() {
     let source = clip(30);
     let mut t = Term::spawn("controls", true, &args(&[&source]), Stdio::null(), &[]);
-    assert!(t.wait_for("Skip opening", Duration::from_secs(10)));
+    assert!(t.wait_for("skip opening", Duration::from_secs(10)));
     t.send(b" ");
-    assert!(t.wait_for("AUSE", Duration::from_secs(5)));
+    t.sees("PAUSE");
     let output = t.output();
     assert!(!output.contains("quit"));
     assert!(output.contains("38;2;"), "expected coloured text");
+    // Words stand on the last two rows, and the picture above has none.
+    let screen = t.screen();
+    assert!(screen[..38].iter().all(String::is_empty), "{screen:?}");
     assert!(
-        !output.contains("48;2;"),
-        "controls covered the picture with cell backgrounds"
+        screen[38].contains("Part A") && screen[39].contains("PAUSE"),
+        "{screen:?}"
     );
     // The test terminal is 1200x800. A 16:9 clip fits in 1200x675.
     assert!(t.wait_for("s=1200,v=675,", Duration::from_secs(5)));
@@ -527,9 +535,9 @@ fn separate_hovers_render_both_previews_with_one_decoder() {
     );
     assert!(t.playing(Duration::from_secs(10)));
     t.send(b" ");
-    assert!(t.wait_for("AUSE", Duration::from_secs(5)));
+    t.sees("PAUSE");
     for (count, col) in [(1, 42), (2, 87)] {
-        t.send(format!("\x1b[<35;{col};38M").as_bytes());
+        t.send(format!("\x1b[<35;{col};39M").as_bytes());
         wait_for_trace(&trace, "thumbnail ", count);
         t.send(b"\x1b[<35;65;20M");
     }
@@ -664,7 +672,7 @@ fn ctrl_z_stops_the_whole_job_and_fg_brings_it_back() {
     let wait = Duration::from_secs(5);
     assert!(t.playing(Duration::from_secs(10)));
     t.send(b" ");
-    assert!(t.wait_for("AUSE", wait));
+    t.sees("PAUSE");
     t.send(b"\x1a");
     assert!(t.wait_for("\x1b[?1049l", wait));
     // Nothing new is decoded while paused, so the picture has to be asked for.
@@ -855,7 +863,7 @@ fn navigation_keeps_marks_and_requests_an_episode() {
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
     let wait = Duration::from_secs(5);
-    assert!(t.wait_for("ENG", wait));
+    assert!(!t.sees("subs eng").is_empty());
     t.send(b" /hello\r");
     assert!(
         t.wait_for("1/2", wait),
@@ -910,7 +918,7 @@ fn session_selects_primary_captions_without_input() {
         Stdio::null(),
         &[],
     );
-    assert!(t.wait_for("ENG", Duration::from_secs(5)));
+    assert!(!t.sees("subs eng").is_empty());
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
@@ -1001,7 +1009,7 @@ fn a_session_that_plays_to_the_end_reports_eof_once_and_skips_on_request() {
     let log = std::fs::read_to_string(&trace).unwrap();
     assert_eq!(log.lines().filter(|l| l.starts_with("seek 3.000")).count(), 1, "{log}");
     assert!(
-        t.output().contains("Skipped opening"),
+        log.contains("say Skipped opening"),
         "the confirmed skip was not announced"
     );
     assert!(r["position"].as_f64().is_some_and(|p| p >= 3.0), "{r}");
@@ -1278,7 +1286,7 @@ fn resizing_a_paused_picture_preserves_graphics_until_replacement() {
     let wait = Duration::from_secs(5);
     assert!(t.wait_for("s=1200,v=675,", wait));
     t.send(b" ");
-    assert!(t.wait_for("AUSE", wait));
+    t.sees("PAUSE");
     let before = t.out.lock().unwrap().len();
     for (cols, rows, width, height) in [
         (110, 66, 1100, 619),
@@ -1577,7 +1585,7 @@ fn paused(name: &str, extra: &[&str], cols: u16, rows: u16) -> Term {
     t.send(b" ");
     wait_for_trace(&t.trace, "cycle pause", 1);
     t.resize(cols, rows);
-    t.see("the resized status row", |s| s[rows as usize - 2].contains("PAUSE"));
+    t.see("the resized status row", |s| s[rows as usize - 1].contains("PAUSE"));
     t
 }
 
@@ -1585,7 +1593,7 @@ fn paused(name: &str, extra: &[&str], cols: u16, rows: u16) -> Term {
 fn the_wheel_reaches_both_ends_of_a_panel() {
     let mut t = paused("wheel", &[&clip(30)], 40, 12);
     t.send(b"o");
-    let top = t.sees("SUBTITLES");
+    let top = t.sees("Subtitles");
     let row = top.iter().position(|r| r.contains("Size")).unwrap() + 1;
     let wheel = |code: u8| format!("\x1b[<{code};20;{row}M").repeat(30);
     t.send(wheel(65).as_bytes());
@@ -1595,7 +1603,7 @@ fn the_wheel_reaches_both_ends_of_a_panel() {
     std::thread::sleep(Duration::from_millis(100));
     t.sees("Fill terminal");
     t.send(wheel(64).as_bytes());
-    let back = t.see("the first heading", |s| s.iter().any(|r| r.contains("SUBTITLES")));
+    let back = t.see("the first heading", |s| s.iter().any(|r| r.contains("Subtitles")));
     assert!(
         back.iter().any(|r| r.contains("› Size") || r.contains("Size")),
         "{back:?}"
@@ -1607,7 +1615,7 @@ fn the_wheel_reaches_both_ends_of_a_panel() {
 #[test]
 fn narrow_terminals_keep_the_time_and_a_usable_panel() {
     let mut t = paused("narrow", &["--set", "ui.controls=always", &clip(30)], 18, 7);
-    let status = |s: &[String]| s[5].clone();
+    let status = |s: &[String]| s[6].clone();
     let shown = t.see("the time", |s| status(s).contains(" 0:0"));
     assert!(status(&shown).chars().count() <= 18);
     t.send(b"o");
@@ -1647,13 +1655,13 @@ fn times_reach_the_last_frame_and_forward_never_goes_back() {
 #[test]
 fn a_drag_lands_where_the_button_is_released() {
     let mut t = paused("release", &[&clip(30)], 42, 12);
-    t.see("the timeline", |s| s[9].contains('━') || s[9].contains('─'));
-    // Column 32 of the 40-cell bar, 1-based, is cell 30 of 39.
-    t.send(b"\x1b[<0;12;10M\x1b[<32;22;10M\x1b[<0;32;10m");
-    wait_for_trace(&t.trace, "seek 23.077 absolute", 1);
+    t.see("the ruler", |s| s[10].contains("Part A"));
+    // Column 32 of 42, 1-based, is cell 31 of 41.
+    t.send(b"\x1b[<0;12;11M\x1b[<32;22;11M\x1b[<0;32;11m");
+    wait_for_trace(&t.trace, "seek 22.683 absolute", 1);
     // A release beside the row keeps following the column.
-    t.send(b"\x1b[<0;12;10M\x1b[<32;22;10M\x1b[<0;12;4m");
-    wait_for_trace(&t.trace, "seek 7.692 absolute", 1);
+    t.send(b"\x1b[<0;12;11M\x1b[<32;22;11M\x1b[<0;12;4m");
+    wait_for_trace(&t.trace, "seek 8.049 absolute", 1);
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
 }
@@ -1899,7 +1907,7 @@ fn sync_starts_on_the_spoken_line_previews_and_undoes() {
         assert!(t.wait_for(line, wait), "missing {line}");
     }
     t.send(b"=");
-    assert!(t.wait_for("= apply", wait));
+    t.sees("= apply");
     assert!(!log().contains("set sub-delay"), "{}", log());
     // Moving the cursor withdraws the offer.
     t.send(b"jk=");

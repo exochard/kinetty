@@ -29,7 +29,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `schedule.rs` chooses the next redraw and wake-up deadlines.
 - `watch.rs` saves standalone local playback under the XDG state directory. Caller sessions bypass this store.
 - `app.rs`: the event loop, actions, the command line, mouse handling.
-- `ui.rs`: `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
+- `ui.rs`: the ruler, the status line and the panels. An open panel is a split: the picture gets the cells beside or above it. `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
 - `actions.rs`: the action registry used by bindings, help and the config sample.
 - `command.rs`: `:` command parsing, completion and the line editor.
 - `playlist.rs`: standalone playlist snapshots, selection and edits through libmpv.
@@ -39,6 +39,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 ## Invariants
 
 - One writer. No other code writes to the terminal while a session runs, so graphics escapes never interleave with text.
+- Text stands on solid cells and never blends into the picture, so it reads the same on a white frame as on a black one. Frames leave mpv unshaded.
 - The previous frame stays until its replacement is placed: frames alternate between image ids 1 and 2, and the old id is deleted after the new placement.
 - Teardown order: thumbnails, input, render context, event thread, mpv core, then the screen. The render context holds an `Arc<Mpv>`, so it can never outlive the core.
 - mpv owns the clock. The UI shows the last observed time, or a pending seek target that is cleared when mpv confirms or rejects the seek.
