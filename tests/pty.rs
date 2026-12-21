@@ -120,7 +120,7 @@ fn split_pixels_never_satisfy_text_assertions() {
 
 impl Term {
     fn spawn(name: &str, kitty: bool, args: &[&str], stdin: Stdio, env: &[(&str, &str)]) -> Term {
-        Self::spawn_with_output(name, kitty, args, stdin, Stdio::piped(), env)
+        Self::spawn_with_output(name, kitty, args, stdin, Stdio::piped(), false, env)
     }
 
     fn spawn_with_output(
@@ -129,6 +129,7 @@ impl Term {
         args: &[&str],
         stdin: Stdio,
         stdout: Stdio,
+        stderr_on_tty: bool,
         env: &[(&str, &str)],
     ) -> Term {
         let dir = scratch(name);
@@ -150,7 +151,11 @@ impl Term {
         cmd.args(args)
             .stdin(stdin)
             .stdout(stdout)
-            .stderr(Stdio::piped())
+            .stderr(if stderr_on_tty {
+                Stdio::from(slave.try_clone().unwrap())
+            } else {
+                Stdio::piped()
+            })
             .env("XDG_CONFIG_HOME", dir.join("config"))
             .env_remove("NO_COLOR")
             .env_remove("SSH_CONNECTION")
@@ -636,6 +641,7 @@ fn a_session_reports_events_and_a_result() {
         &["--session", path.to_str().unwrap()],
         Stdio::null(),
         Stdio::from(OwnedFd::from(writer)),
+        false,
         &[],
     );
     assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
@@ -979,4 +985,25 @@ fn resizing_a_paused_picture_preserves_graphics_until_replacement() {
         resized.matches("\x1b[?2026h").count(),
         resized.matches("\x1b[?2026l").count()
     );
+}
+
+#[test]
+fn blocked_output_still_restores_termios_on_quit() {
+    let mut t = Term::spawn_with_output(
+        "blocked",
+        true,
+        &args(&[SOURCE]),
+        Stdio::null(),
+        Stdio::piped(),
+        true,
+        &[],
+    );
+    let before = termios(&t.slave);
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    // SAFETY: apply output flow control only to our live PTY slave.
+    assert_eq!(unsafe { libc::tcflow(t.slave.as_raw_fd(), libc::TCOOFF) }, 0);
+    std::thread::sleep(Duration::from_millis(250));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(termios(&t.slave), before);
 }

@@ -6,6 +6,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -50,6 +52,14 @@ pub fn open_tty() -> io::Result<File> {
     OpenOptions::new().read(true).write(true).open("/dev/tty")
 }
 
+// A fresh open keeps O_NONBLOCK off the input and probe descriptors.
+fn output_tty() -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/tty")
+}
+
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[2J";
 const LEAVE: &[u8] = b"\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[0m\x1b[2J\x1b[?25h\x1b[?1049l";
 
@@ -62,8 +72,8 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn enter(tty: &File) -> io::Result<Self> {
-        let tty = tty.try_clone()?;
+    pub fn enter() -> io::Result<Self> {
+        let tty = output_tty()?;
         let mut saved: libc::termios = unsafe { std::mem::zeroed() };
         // SAFETY: tcgetattr fills a termios we own.
         if unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut saved) } != 0 {
@@ -109,19 +119,24 @@ impl Session {
         out.extend_from_slice(LEAVE);
         let written = (&self.tty).write_all(&out).and_then(|_| (&self.tty).flush());
         // SAFETY: restore the exact modes saved at entry.
-        let restored = unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSADRAIN, &self.saved) };
-        written?;
+        let restored = unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.saved) };
         if restored != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        written
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         if let Err(e) = self.suspend() {
-            eprintln!("kinetty: could not restore the terminal: {e}");
+            // stderr may be the same stalled tty. Never block again trying
+            // to report a screen reset that could not be written.
+            if e.kind() == io::ErrorKind::WouldBlock {
+                crate::text::trace("terminal output blocked during screen reset");
+            } else {
+                eprintln!("kinetty: could not restore the terminal: {e}");
+            }
         }
     }
 }
@@ -183,15 +198,61 @@ impl FrameSender {
     }
 }
 
+// Only wait for writable space after a short write. Shutdown wakes a blocked
+// poll even if the terminal has stopped consuming graphics altogether.
+struct Output {
+    tty: File,
+    cancel: UnixStream,
+}
+
+impl Write for Output {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.tty.write(data) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.tty.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.cancel.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: both owned descriptors and the array live through poll.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if fds[1].revents != 0 || fds[0].revents & libc::POLLOUT == 0 {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "terminal output stopped"));
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tty.flush()
+    }
+}
+
 pub struct Writer {
+    cancel: UnixStream,
     tx: Sender<Out>,
     slots: Arc<Slots>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Writer {
-    pub fn spawn(tty: &File) -> io::Result<Self> {
-        let tty = tty.try_clone()?;
+    pub fn spawn() -> io::Result<Self> {
+        let (cancel, wake) = UnixStream::pair()?;
+        let tty = Output {
+            tty: output_tty()?,
+            cancel: wake,
+        };
         let (tx, rx) = mpsc::channel();
         let slots = Arc::new(Slots::default());
         let theirs = slots.clone();
@@ -199,6 +260,7 @@ impl Writer {
             .name("tty-writer".into())
             .spawn(move || write_loop(tty, rx, &theirs))?;
         Ok(Writer {
+            cancel,
             tx,
             slots,
             handle: Some(handle),
@@ -236,6 +298,7 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         self.sync();
+        let _ = self.cancel.shutdown(std::net::Shutdown::Both);
         // The thread ends when every sender is gone; senders held by other
         // threads are dropped before the writer in shutdown order.
         if let Some(h) = self.handle.take() {
@@ -251,7 +314,7 @@ struct Shown {
     video: Option<u32>,
 }
 
-fn write_loop(tty: File, rx: Receiver<Out>, slots: &Slots) {
+fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots) {
     let mut shown = Shown { video: None };
     let mut tty = io::BufWriter::with_capacity(1 << 16, tty);
     let mut buf = Vec::new();

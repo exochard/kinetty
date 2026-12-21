@@ -211,7 +211,7 @@ fn check(report: bool) -> anyhow::Result<ExitCode> {
     };
     let size = term::size(&tty)?;
     let probe = {
-        let _session = term::Session::enter(&tty)?;
+        let _session = term::Session::enter()?;
         let mut t = tty.try_clone()?;
         kitty::probe(&mut t, kitty::allow_shm())
     };

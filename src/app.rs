@@ -306,7 +306,7 @@ pub fn run(
 ) -> anyhow::Result<Outcome> {
     use anyhow::Context as _;
     let tty = term::open_tty().context("this player needs a terminal (/dev/tty)")?;
-    let mut session = term::Session::enter(&tty).context("cannot set up the terminal")?;
+    let mut session = term::Session::enter().context("cannot set up the terminal")?;
     let mut probe_tty = tty.try_clone()?;
     let transport = match kitty::probe(&mut probe_tty, kitty::allow_shm()) {
         Ok(t) => t,
@@ -320,7 +320,7 @@ pub fn run(
 
     let signals = Signals::install()?;
     let (tx, rx) = mpsc::channel::<AppEvent>();
-    let writer = term::Writer::spawn(&tty)?;
+    let writer = term::Writer::spawn()?;
     let input = InputThread::spawn(tx.clone())?;
 
     let mut options = crate::engine::base_options();
