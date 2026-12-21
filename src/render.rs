@@ -201,7 +201,7 @@ fn render_loop(
                 Err(Fault::Render(e)) => Err(e),
             },
             Transport::Direct => {
-                let mut scratch = vec![0; len];
+                let mut scratch = out.video_buffer(len);
                 match ctx.render(t.width, t.height, stride, &mut scratch) {
                     Ok(()) => {
                         finish_frame(&mut scratch, t);

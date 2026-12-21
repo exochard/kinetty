@@ -158,11 +158,16 @@ struct Slots {
     video: Mutex<Option<Frame>>,
     thumb: Mutex<Option<Frame>>,
     woken: AtomicBool,
+    spare: Mutex<Option<Vec<u8>>>,
     written: AtomicU64,
     replaced: AtomicU64,
 }
 
 impl Slots {
+    fn recycle(&self, bytes: Vec<u8>) {
+        *self.spare.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+    }
+
     fn take(&self) -> Vec<Frame> {
         self.woken.store(false, Ordering::SeqCst);
         [&self.video, &self.thumb]
@@ -180,6 +185,12 @@ pub struct FrameSender {
 }
 
 impl FrameSender {
+    /// Only fully overwritten direct video frames can reuse this storage.
+    pub fn video_buffer(&self, len: usize) -> Vec<u8> {
+        let spare = self.slots.spare.lock().unwrap_or_else(|e| e.into_inner()).take();
+        spare.filter(|b| b.len() == len).unwrap_or_else(|| vec![0; len])
+    }
+
     /// Replace the waiting frame of this role. False once the writer is gone.
     pub fn put(&self, frame: Frame) -> bool {
         let slot = if frame.z < 0 {
@@ -188,7 +199,10 @@ impl FrameSender {
             &self.slots.thumb
         };
         let old = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(frame);
-        if old.is_some_and(|f| f.z < 0) {
+        if let Some(old) = old.filter(|f| f.z < 0) {
+            if let kitty::FramePixels::Bytes(b) = old.pixels {
+                self.slots.recycle(b);
+            }
             self.slots.replaced.fetch_add(1, Ordering::Relaxed);
         }
         if !self.slots.woken.swap(true, Ordering::SeqCst) {
@@ -357,6 +371,10 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots) {
         for frame in frames {
             if frame.z < 0 {
                 slots.written.fetch_add(1, Ordering::Relaxed);
+                if let kitty::FramePixels::Bytes(b) = frame.pixels {
+                    slots.recycle(b);
+                    continue;
+                }
             }
             frame.sent();
         }
@@ -452,6 +470,8 @@ mod tests {
         // One wake for the whole burst, not one per frame.
         assert_eq!(rx.try_iter().count(), 1);
         assert_eq!(sender.slots.replaced.load(Ordering::Relaxed), 49);
+        assert_eq!(sender.video_buffer(4), vec![48; 4]);
+        assert_eq!(sender.video_buffer(8), vec![0; 8]);
         let held = sender.slots.take();
         assert_eq!(held.len(), 2);
         let video = held.iter().find(|f| f.z < 0).unwrap();
