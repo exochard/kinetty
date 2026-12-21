@@ -386,6 +386,9 @@ impl TextSink {
 
 impl Write for TextSink {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.is_empty() && !data.is_empty() {
+            self.buf.extend_from_slice(b"\x1b[?2026h");
+        }
         self.buf.extend_from_slice(data);
         Ok(data.len())
     }
@@ -393,12 +396,13 @@ impl Write for TextSink {
         // Ratatui flushes ED 2 separately on resize (twice on shrink).
         // Kitty also removes images on ED 2. Erase only the text rows and
         // present them together with the next overlay in one update.
-        if self.buf == b"\x1b[2J" {
+        if self.buf == b"\x1b[?2026h\x1b[2J" {
             self.buf.clear();
             self.clear_text = true;
             return Ok(());
         }
         if !self.buf.is_empty() {
+            self.buf.extend_from_slice(b"\x1b[?2026l");
             let mut chunk = std::mem::take(&mut self.buf);
             if std::mem::take(&mut self.clear_text) {
                 let (_, rows) = crossterm::terminal::size()?;
@@ -407,8 +411,7 @@ impl Write for TextSink {
                     overlay.extend_from_slice(b"\x1b[2K\x1b[B");
                 }
                 overlay.extend_from_slice(b"\x1b[H");
-                overlay.append(&mut chunk);
-                overlay.extend_from_slice(b"\x1b[?2026l");
+                overlay.extend_from_slice(&chunk[b"\x1b[?2026h".len()..]);
                 chunk = overlay;
             }
             self.tx
