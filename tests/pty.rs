@@ -291,7 +291,7 @@ fn plays_quits_and_leaves_the_terminal_as_found() {
     let mut t = Term::spawn("quit", true, &args(&[SOURCE]), Stdio::null(), &[]);
     let before = termios(&t.slave);
     assert!(
-        t.wait_for("\x1b_Ga=T,f=32", Duration::from_secs(10)),
+        t.wait_for("\x1b_Ga=T,f=24", Duration::from_secs(10)),
         "no frame: {:?}",
         t.output().get(..300)
     );

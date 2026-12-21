@@ -252,8 +252,12 @@ impl Frame {
         let Placement { col, row, x_off, y_off } = self.place;
         // Save cursor, move, transmit+place, restore cursor.
         write!(out, "\x1b7\x1b[{};{}H", row + 1, col + 1)?;
+        let depth = match self.pixels {
+            FramePixels::Shared(_) => 32,
+            FramePixels::Bytes(_) => 24,
+        };
         let head = format!(
-            "a=T,f=32,s={},v={},i={},p=1,q=2,C=1,X={x_off},Y={y_off},z={}",
+            "a=T,f={depth},s={},v={},i={},p=1,q=2,C=1,X={x_off},Y={y_off},z={}",
             self.width, self.height, self.image_id, self.z
         );
         match &self.pixels {
@@ -266,9 +270,11 @@ impl Frame {
                 )?;
             }
             FramePixels::Bytes(bytes) => {
-                // Three bytes encode to four. Only the last packet may have padding.
+                // Controls are already blended. Drop opaque alpha while packing
+                // one Kitty packet, without allocating a second frame.
+                let mut rgb = [0; 3072];
                 let mut packet = [0; 4096];
-                let chunks = bytes.chunks(packet.len() / 4 * 3);
+                let chunks = bytes.chunks(4096);
                 let count = chunks.len();
                 for (i, chunk) in chunks.enumerate() {
                     let more = u8::from(i + 1 < count);
@@ -277,7 +283,13 @@ impl Frame {
                     } else {
                         write!(out, "\x1b_Gm={more},q=2;")?;
                     }
-                    let n = B64.encode_slice(chunk, &mut packet).expect("one Kitty packet");
+                    let pixels = chunk.as_chunks::<4>().0;
+                    for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+                        dst.copy_from_slice(&src[..3]);
+                    }
+                    let n = B64
+                        .encode_slice(&rgb[..pixels.len() * 3], &mut packet)
+                        .expect("one Kitty packet");
                     out.write_all(&packet[..n])?;
                     out.write_all(b"\x1b\\")?;
                 }
@@ -319,9 +331,9 @@ mod tests {
 
     #[test]
     fn direct_frames_are_chunked_and_terminated() {
-        let original: Vec<u8> = (0..=255).cycle().take(64 * 64 * 4).collect();
+        let original: Vec<u8> = (0..=255).cycle().take(65 * 64 * 4).collect();
         let frame = Frame {
-            width: 64,
+            width: 65,
             height: 64,
             pixels: FramePixels::Bytes(original.clone()),
             place: Placement {
@@ -336,7 +348,7 @@ mod tests {
         let mut out = Vec::new();
         frame.encode(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.starts_with("\x1b7\x1b[4;3H\x1b_Ga=T,f=32,s=64,v=64,i=1,p=1,q=2,C=1,X=1,Y=0,z=-1,t=d,m=1;"));
+        assert!(text.starts_with("\x1b7\x1b[4;3H\x1b_Ga=T,f=24,s=65,v=64,i=1,p=1,q=2,C=1,X=1,Y=0,z=-1,t=d,m=1;"));
         assert!(text.ends_with("\x1b\\\x1b8"));
         let pixels: Vec<u8> = text
             .split("\x1b_G")
@@ -347,9 +359,14 @@ mod tests {
                 B64.decode(payload).unwrap()
             })
             .collect();
-        assert_eq!(pixels, original);
-        // 16 KiB of pixels in base64 needs several 4 KiB chunks.
-        assert!(text.matches("\x1b_Gm=1,q=2;").count() >= 4);
+        let expected: Vec<_> = original
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| p[..3].iter().copied())
+            .collect();
+        assert_eq!(pixels, expected);
+        assert_eq!(text.matches("\x1b_Gm=1,q=2;").count(), 3);
         assert_eq!(text.matches("\x1b_Gm=0,q=2;").count(), 1);
     }
 
