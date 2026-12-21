@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: build check install
+.PHONY: build check install dist
 
 PREFIX ?= $(HOME)/.local
 CARGO ?= cargo
@@ -16,3 +16,7 @@ check:
 
 install: build
 	install -Dm755 "$(BIN)" "$(DESTDIR)$(PREFIX)/bin/kinetty"
+
+dist:
+	RUSTFLAGS="$${RUSTFLAGS:-} --remap-path-prefix=$$HOME=~ --remap-path-prefix=$$PWD=." $(CARGO) build --locked --release
+	python3 scripts/package.py "$(BIN)" "$$(rustc -vV | sed -n 's/^host: //p')"

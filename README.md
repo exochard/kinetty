@@ -27,6 +27,19 @@ kinetty --check
 
 `--check` tests your terminal and libmpv before you play anything. Other terminals that speak the protocol and report their size in pixels may work. If yours can't show the picture, kinetty says so and exits.
 
+### Install a local Linux build
+
+`make dist` creates a native archive and a SHA-256 file in `target/dist` using Python 3 and the release build. A compatible Linux machine needs the same libmpv runtime and system libraries. Rust is only needed on the build machine. To install from a directory containing one trusted archive and its checksum, run
+
+```sh
+sha256sum -c kinetty-*.tar.gz.sha256
+tar -xzf kinetty-*.tar.gz
+install -Dm755 kinetty-*/bin/kinetty "$HOME/.local/bin/kinetty"
+kinetty --check
+```
+
+For a guided clip with embedded subtitles, run `bash examples/demo.sh` from the source or extracted directory with FFmpeg and kinetty on your PATH. Press Space, then `D` to explore the lines.
+
 ## Drive it like Vim
 
 | Key | Action |
