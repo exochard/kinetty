@@ -46,6 +46,7 @@ pub struct MenuShade {
 pub struct Stats {
     pub frames: AtomicU64,
     pub render_us: AtomicU64,
+    pub readback_us: AtomicU64,
     /// Set after shared memory failed and frames went inline instead.
     pub fell_back: AtomicBool,
     /// A persistent render failure the viewer must hear about.
@@ -252,6 +253,11 @@ fn render_loop(
         stats
             .render_us
             .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if ctx.is_gpu() {
+            stats
+                .readback_us
+                .fetch_add(ctx.readback.as_micros() as u64, Ordering::Relaxed);
+        }
         stats.frames.fetch_add(1, Ordering::Relaxed);
         // A resize can finish while libmpv is still drawing the old size.
         // Leave the displayed image in place until the new target is ready.

@@ -52,7 +52,7 @@ impl Inspector {
         {
             return false;
         }
-        let (sent, replaced) = writer.video_counts();
+        let (sent, replaced, write_us) = writer.video_counts();
         let rate = self
             .last
             .map(|(t, n)| (sent - n) as f64 / now.duration_since(t).as_secs_f64());
@@ -130,6 +130,14 @@ impl Inspector {
             "Render + wait",
             (frames > 0).then(|| format!("{:.2} ms", render as f64 / frames as f64 / 1000.0)),
         );
+        self.add(
+            "Encode + flush",
+            (sent > 0).then(|| format!("{:.2} ms", write_us as f64 / sent as f64 / 1000.)),
+        );
+        if gpu && frames > 0 {
+            let us = stats.readback_us.load(Ordering::Relaxed);
+            self.add("Readback", Some(format!("{:.2} ms", us as f64 / frames as f64 / 1000.)));
+        }
         self.rows.push(("Resources", None));
         self.add(
             "Buffer ahead",

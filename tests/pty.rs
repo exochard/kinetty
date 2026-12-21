@@ -633,6 +633,7 @@ fn the_inspector_distinguishes_the_stream_rate_and_video_clock() {
         "Declared stream",
         "2.16 Mb/s",
         "Written",
+        "Encode + flush",
         "Player RSS",
     ] {
         assert!(t.wait_for(expected, wait), "missing {expected}");

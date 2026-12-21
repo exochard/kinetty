@@ -159,6 +159,7 @@ struct Slots {
     thumb: Mutex<Option<Frame>>,
     woken: AtomicBool,
     spare: Mutex<Option<Vec<u8>>>,
+    write_us: AtomicU64,
     written: AtomicU64,
     replaced: AtomicU64,
 }
@@ -281,10 +282,11 @@ impl Writer {
         })
     }
 
-    pub fn video_counts(&self) -> (u64, u64) {
+    pub fn video_counts(&self) -> (u64, u64, u64) {
         (
             self.slots.written.load(Ordering::Relaxed),
             self.slots.replaced.load(Ordering::Relaxed),
+            self.slots.write_us.load(Ordering::Relaxed),
         )
     }
 
@@ -344,6 +346,7 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots) {
             handle(m, &mut buf);
         }
         let mut frames = slots.take();
+        let start = std::time::Instant::now();
         let written = (|| -> io::Result<()> {
             for f in &mut frames {
                 // Pick the spare ID here, after the slot has coalesced frames.
@@ -370,6 +373,9 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots) {
         }
         for frame in frames {
             if frame.z < 0 {
+                slots
+                    .write_us
+                    .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
                 slots.written.fetch_add(1, Ordering::Relaxed);
                 if let kitty::FramePixels::Bytes(b) = frame.pixels {
                     slots.recycle(b);

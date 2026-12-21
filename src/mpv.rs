@@ -475,6 +475,7 @@ pub struct RenderContext {
     /// Declared after `ctx` and dropped after it: the context must be freed
     /// while its GL context is still current.
     gl: Option<crate::gl::Surface>,
+    pub readback: std::time::Duration,
     _mpv: Arc<Mpv>,
 }
 
@@ -545,6 +546,7 @@ impl RenderContext {
             ctx,
             signal,
             gl,
+            readback: std::time::Duration::ZERO,
             _mpv: mpv,
         })
     }
@@ -616,7 +618,10 @@ impl RenderContext {
             // SAFETY: the FBO belongs to the current context; params outlive the call.
             let code = unsafe { ffi::mpv_render_context_render(self.ctx.as_ptr(), params.as_mut_ptr()) };
             check(code, || "render".into())?;
-            return surface.read(stride, target).map_err(fail);
+            let start = std::time::Instant::now();
+            let result = surface.read(stride, target).map_err(fail);
+            self.readback = start.elapsed();
+            return result;
         }
         let mut size = [width as c_int, height as c_int];
         let mut stride_v = stride;

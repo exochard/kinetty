@@ -57,10 +57,12 @@ mpv between keyframes. A caller can supply a declared stream rate in
 bits per second with the optional `stream_bps` manifest field. A dash
 means the value is unavailable.
 
+Encode + flush averages the time the writer spends sending each batch that includes video. It includes time waiting for the terminal to accept bytes.
+
 Written counts video images flushed to the terminal, including redraws.
 Replaced counts waiting images superseded by newer ones. The terminal
 does not report when a display shows an image. Render time includes
-any wait inside libmpv. Player RSS excludes the terminal process.
+any wait inside libmpv. With OpenGL, Readback shows the part spent copying the picture from the GPU, including any wait for drawing to finish. Player RSS excludes the terminal process.
 
 ## Commands
 
