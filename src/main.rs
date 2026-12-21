@@ -84,7 +84,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("kinetty: {}", text::redact(&format!("{e:#}")));
+            text::complain(&format!("{e:#}"));
             ExitCode::from(1)
         }
     }
@@ -168,13 +168,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
 
     let result_path = ctx.result.clone();
-    let outcome = match app::run(settings, ctx, cli.config.clone(), cli.profile.clone(), cli.set.clone()) {
+    let run = || app::run(settings, ctx, cli.config.clone(), cli.profile.clone(), cli.set.clone());
+    let outcome = match caught(run) {
         Ok(o) => o,
         Err(e) => {
             if let Some(p) = &result_path {
                 let failed = session::Outcome::unplayed(session::EndKind::Error, Some(text::redact(&format!("{e:#}"))));
                 if let Err(w) = session::write_result(p, &failed) {
-                    eprintln!("kinetty: could not write the result: {w}");
+                    text::complain(&format!("could not write the result: {w}"));
                 }
             }
             return Err(e);
@@ -188,13 +189,36 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if result_path.is_none()
                 && let Some(e) = &outcome.error
             {
-                eprintln!("kinetty: {e}");
+                text::complain(e);
             }
             ExitCode::from(1)
         }
         session::EndKind::Cancelled => ExitCode::from(130),
         _ => ExitCode::SUCCESS,
     })
+}
+
+/// Run the player and turn a panic into an error. Its message would appear on
+/// the alternate screen and vanish with it.
+fn caught<T>(run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    use std::sync::Mutex;
+    static MESSAGE: Mutex<Option<String>> = Mutex::new(None);
+    std::panic::set_hook(Box::new(|info| {
+        let mut first = MESSAGE.lock().unwrap_or_else(|e| e.into_inner());
+        first.get_or_insert_with(|| info.to_string());
+    }));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    let _ = std::panic::take_hook();
+    let message = MESSAGE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match (result, message) {
+        (Ok(result), None) => result,
+        // Another thread failed while playback went on.
+        (Ok(result), Some(message)) => {
+            text::complain(&format!("internal error: {message}"));
+            result
+        }
+        (Err(_), message) => anyhow::bail!("internal error: {}", message.unwrap_or_default()),
+    }
 }
 
 fn print_config(s: &config::Settings) {

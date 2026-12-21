@@ -165,11 +165,11 @@ fn own(g: &Glyph, text: String) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
-            '·' | '–' => out.push('-'),
+            '·' | '–' | '—' => out.push('-'),
             '×' => out.push('x'),
             '…' => out.push_str("..."),
-            '←' => out.push_str("Left"),
-            '→' => out.push_str("Right"),
+            '←' => out.push_str("<-"),
+            '→' => out.push_str("->"),
             '↑' => out.push_str("Up"),
             '↓' => out.push_str("Down"),
             '‹' => out.push('<'),
@@ -388,7 +388,7 @@ fn layout_status(
     g: &Glyph,
 ) {
     let cols = app.ui.size.cols;
-    let state = if app.media.buffering || !app.media.loaded {
+    let state = if app.media.buffering || !app.media.ready() {
         "WAIT"
     } else if app.media.paused {
         "PAUSE"
@@ -414,7 +414,7 @@ fn layout_status(
                 .find(|text| usize::from(x) + width(text) < cols.into())
                 .unwrap_or_else(|| format!(" {left}"))
         }
-        _ if app.media.loaded && app.media.duration.is_none() => " live".into(),
+        _ if app.media.ready() && app.media.duration.is_none() => " live".into(),
         _ => format!(" {}", clock(t)),
     };
     let moving = app.ui.scrub.is_some() || app.ui.pending_seek.is_some();

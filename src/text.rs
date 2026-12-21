@@ -81,59 +81,80 @@ pub fn parse_clock(s: &str) -> Option<f64> {
 /// Cut credentials and query strings out of the addresses in a message, so a
 /// signed link reaches neither the screen nor a log.
 pub fn redact(text: &str) -> String {
-    let mut short = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(body) = rest.find("://").map(|at| at + 3) {
         let before = rest[..body - 3]
             .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "+.-".contains(c))
             .chars()
             .next_back();
+        out.push_str(&rest[..body]);
+        rest = &rest[body..];
         let quote = before.filter(|c| matches!(c, '\'' | '"'));
         let closes = |i: usize| {
-            let after = rest[body + i + 1..].chars().next();
+            let after = rest[i + 1..].chars().next();
             after.is_none_or(|c| c.is_whitespace() || ".,:;)".contains(c))
         };
-        let end = rest[body..]
+        let end = rest
             .char_indices()
             .find(|&(i, c)| match quote {
                 Some(q) => c == q && closes(i),
                 None => c.is_whitespace(),
             })
-            .map_or(rest.len(), |(i, _)| body + i);
-        let address = &rest[..end];
-        match address[body..].find(['?', '#']) {
-            Some(cut) => {
-                short.push_str(&address[..body + cut]);
-                short.push_str("?…");
-            }
-            None => short.push_str(address),
-        }
+            .map_or(rest.len(), |(i, _)| i);
+        redact_address(&rest[..end], &mut out);
         rest = &rest[end..];
-    }
-    short.push_str(rest);
-
-    let mut out = String::with_capacity(short.len());
-    let mut rest = short.as_str();
-    while let Some(body) = rest.find("://").map(|at| at + 3) {
-        let host = rest[body..]
-            .find(|c: char| c == '/' || c.is_whitespace())
-            .map_or(rest.len(), |i| body + i);
-        let shown = rest[body..host].rfind('@').map_or(body, |i| body + i + 1);
-        out.push_str(&rest[..body]);
-        out.push_str(&rest[shown..host]);
-        rest = &rest[host..];
     }
     out.push_str(rest);
 
-    // A name cut from an address keeps the query without the scheme.
+    // A name cut from an address keeps the query without the scheme, and a
+    // query with spaces goes on in the next words.
     out.split_inclusive(char::is_whitespace)
-        .map(|word| match word.split_once('?') {
-            Some((name, query)) if query.contains('=') => {
-                format!("{name}?…{}", &query[query.trim_end().len()..])
+        .map(|word| match word.find(['?', '&']) {
+            Some(at) if word[at..].contains('=') => {
+                format!("{}?…{}", &word[..at], &word[word.trim_end().len()..])
             }
             _ => word.to_string(),
         })
         .collect()
+}
+
+/// An address after its scheme, without user, password, query and fragment.
+fn redact_address(address: &str, out: &mut String) {
+    let slash = address.find('/').unwrap_or(address.len());
+    // `edl://https://…`: what looks like the host is another scheme.
+    if address[..slash].ends_with(':') && address[slash..].starts_with("//") {
+        out.push_str(&address[..slash + 2]);
+        return redact_address(&address[slash + 2..], out);
+    }
+    let head = &address[..slash];
+    let cut = head.find(['?', '#']).unwrap_or(slash);
+    // A password may hold `?` or `#`; a port is digits.
+    let password = head[..cut]
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.chars().all(|c| c.is_ascii_digit()));
+    let user = if password { slash } else { cut };
+    let host = head[..user].rfind('@').map_or(0, |at| at + 1);
+    let shown = &address[host..];
+    let end = shown.find(['?', '#']).unwrap_or(shown.len());
+    // Addresses inside the path carry their own credentials.
+    match shown[..end].find("://") {
+        Some(at) => {
+            out.push_str(&shown[..at + 3]);
+            redact_address(&shown[at + 3..end], out);
+        }
+        None => out.push_str(&shown[..end]),
+    }
+    if end < shown.len() {
+        out.push_str("?…");
+    }
+}
+
+/// Tell the person at the shell. The terminal may be gone, and a failed write
+/// must not end the program before it has saved its state.
+pub fn complain(message: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "kinetty: {}", redact(message));
 }
 
 const MEDIA: [&str; 21] = [
@@ -198,6 +219,10 @@ pub fn media_name(title: &str, path: &str) -> String {
     if remote {
         let plain = unescape(path);
         let plain = plain.split('\0').next().unwrap_or_default();
+        // A plain word that is also the last part of a plain address is a title.
+        if !title.is_empty() && !title.contains('.') && !path.contains(['?', '#', '@']) {
+            return clean(title);
+        }
         if path.ends_with(title) || plain.ends_with(title) {
             return address_name(path);
         }
@@ -261,6 +286,15 @@ mod tests {
                 "https://proxy/https://x.org/a?… end",
             ),
             ("a.mkv?ticket=abc: Not found\n", "a.mkv?… Not found\n"),
+            (
+                "https://cdn.x/a.srt?name=My Subs&token=s end",
+                "https://cdn.x/a.srt?… Subs?… end",
+            ),
+            ("rtsp://admin:s#1@cam/live", "rtsp://cam/live"),
+            ("rtsp://admin:s?1@cam/live?t=1", "rtsp://cam/live?…"),
+            ("https://cdn.x:443?u=a@b", "https://cdn.x:443?…"),
+            ("edl://https://me:s@cdn.x/v.mkv", "edl://https://cdn.x/v.mkv"),
+            ("fish & chips = lunch", "fish & chips = lunch"),
             ("two http://a/?x=1 http://b/?y=2", "two http://a/?… http://b/?…"),
         ] {
             assert_eq!(redact(text), shown);
@@ -287,6 +321,8 @@ mod tests {
         assert_eq!(media_name("a.mkv?key=x%2Fsecret", signed), "a.mkv");
         assert_eq!(media_name("", signed), "a.mkv");
         assert_eq!(media_name("Night train", signed), "Night train");
+        assert_eq!(media_name("Alien", "https://cdn.x/films/Alien"), "Alien");
+        assert_eq!(media_name("master.m3u8", "https://cdn.x/a/master.m3u8"), "cdn.x");
         assert_eq!(media_name("what?.mkv", "/films/what?.mkv"), "what?.mkv");
         assert_eq!(media_name("lavfi:testsrc", "av://lavfi:testsrc"), "lavfi:testsrc");
     }

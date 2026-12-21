@@ -1352,13 +1352,18 @@ fn paused_prompt_draws_the_last_key_without_another_event() {
     assert!(t.playing(Duration::from_secs(10)));
     t.send(b" /");
     assert!(t.wait_for("Find", Duration::from_secs(5)));
-    // Without its own wake-up a key waits for the 250 ms idle tick, every time.
-    // A busy machine can delay one of them, so the quickest counts.
-    let prompt = ["Ω", "Ж", "ß", "λ", "Ю"].iter().any(|key| {
-        t.send(key.as_bytes());
-        t.wait_for(key, Duration::from_millis(200))
+    // A key right behind another falls between two draws. Without its own
+    // wake-up it waits for the 250 ms idle tick, every time. A busy machine
+    // can delay a pair, so most of them count.
+    let pairs = [("Ω", "Ж"), ("ß", "λ"), ("Ю", "Ψ"), ("Д", "Σ"), ("Ф", "Θ")];
+    let prompt = pairs.iter().filter(|(first, second)| {
+        std::thread::sleep(Duration::from_millis(300));
+        t.send(first.as_bytes());
+        std::thread::sleep(Duration::from_millis(8));
+        t.send(second.as_bytes());
+        t.wait_for(second, Duration::from_millis(200))
     });
-    assert!(prompt);
+    assert!(prompt.count() >= 3);
     t.send(b"\x1b");
     std::thread::sleep(Duration::from_millis(300));
     t.send(b"q");
@@ -1541,7 +1546,16 @@ fn reload_changes_what_is_playing_and_keeps_the_rest() {
     }
     // The file asks for the same volume as before, so the viewer's stays.
     assert!(!log.contains("set volume 80"), "{log}");
-    let log = reload(&mut t, "[playback]\nvolume = 60\n", 2);
+    // The same goes for what the settings panel changed.
+    t.send(b"o");
+    t.sees("Subtitles");
+    t.send(b"l");
+    wait_for_trace(&t.trace, "set sub-scale 1.6", 1);
+    t.send(b"\x1b");
+    t.see("the panel closed", |s| !s.iter().any(|r| r.contains("Subtitles")));
+    let log = reload(&mut t, changed, 2);
+    assert_eq!(log.matches("set sub-scale").count(), 2, "{log}");
+    let log = reload(&mut t, "[playback]\nvolume = 60\n", 3);
     let back = log.rsplit_once("set slang jpn").unwrap().1;
     for line in [
         "set panscan 0",
@@ -1595,14 +1609,18 @@ fn the_wheel_reaches_both_ends_of_a_panel() {
     t.send(b"o");
     let top = t.sees("Subtitles");
     let row = top.iter().position(|r| r.contains("Size")).unwrap() + 1;
-    let wheel = |code: u8| format!("\x1b[<{code};20;{row}M").repeat(30);
-    t.send(wheel(65).as_bytes());
+    let wheel = |code: u8| format!("\x1b[<{code};20;{row}M");
+    // One notch at a time, as a hand turns it.
+    for _ in 0..30 {
+        t.send(wheel(65).as_bytes());
+        std::thread::sleep(Duration::from_millis(15));
+    }
     t.sees("Fill terminal");
     // The focus came along, so the keyboard goes on from what is visible.
     t.send(b"k");
     std::thread::sleep(Duration::from_millis(100));
     t.sees("Fill terminal");
-    t.send(wheel(64).as_bytes());
+    t.send(wheel(64).repeat(30).as_bytes());
     let back = t.see("the first heading", |s| s.iter().any(|r| r.contains("Subtitles")));
     assert!(
         back.iter().any(|r| r.contains("› Size") || r.contains("Size")),
