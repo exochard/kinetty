@@ -109,6 +109,8 @@ A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bu
 
 Programs that browse media can hand playback to this player through a versioned contract: `--capabilities` prints it, `--session MANIFEST` plays a private JSON manifest, events stream to the caller's Unix socket, and a result file appears atomically when playback ends. See `src/session.rs` for the fields.
 
+Callers with a connected Unix socket on standard output can set `"events":"-"` when `--capabilities` lists `events-stdout`. This avoids creating a socket file. The terminal still uses `/dev/tty` and standard input remains available for media.
+
 ## Development
 
 ```sh

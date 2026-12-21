@@ -21,7 +21,7 @@ pub fn capabilities() -> serde_json::Value {
         "name": "kinetty",
         "version": env!("CARGO_PKG_VERSION"),
         "contract": CONTRACT,
-        "features": ["manifest", "events-socket", "result-file", "skips", "chapters", "qualities",
+        "features": ["manifest", "events-socket", "events-stdout", "result-file", "skips", "chapters", "qualities",
                      "external-audio", "external-subs", "headers", "previous-next", "sharpen", "navigation"],
     })
 }
@@ -302,7 +302,22 @@ impl Events {
         let Some(path) = path else {
             return Ok(Events { stream: None });
         };
-        let stream = UnixStream::connect(path).map_err(|e| format!("cannot reach the caller's event socket: {e}"))?;
+        let stream = if path == Path::new("-") {
+            // Terminal output uses /dev/tty. Require a connected socket before
+            // changing flags on the caller's stdout.
+            use std::os::fd::AsFd;
+            let fd = std::io::stdout()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|e| e.to_string())?;
+            let socket = UnixStream::from(fd);
+            socket
+                .peer_addr()
+                .map_err(|_| "events require a connected Unix socket on stdout".to_string())?;
+            socket
+        } else {
+            UnixStream::connect(path).map_err(|e| format!("cannot reach the caller's event socket: {e}"))?
+        };
         stream.set_nonblocking(true).map_err(|e| e.to_string())?;
         let mut ev = Events { stream: Some(stream) };
         ev.send(&serde_json::json!({"event": "hello", "contract": CONTRACT, "pid": std::process::id()}));

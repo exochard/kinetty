@@ -78,6 +78,17 @@ fn termios(fd: &OwnedFd) -> (u32, u32, u32) {
 
 impl Term {
     fn spawn(name: &str, kitty: bool, args: &[&str], stdin: Stdio, env: &[(&str, &str)]) -> Term {
+        Self::spawn_with_output(name, kitty, args, stdin, Stdio::piped(), env)
+    }
+
+    fn spawn_with_output(
+        name: &str,
+        kitty: bool,
+        args: &[&str],
+        stdin: Stdio,
+        stdout: Stdio,
+        env: &[(&str, &str)],
+    ) -> Term {
         let dir = scratch(name);
         let (mut m, mut s) = (0, 0);
         let ws = libc::winsize {
@@ -96,7 +107,7 @@ impl Term {
         let mut cmd = Command::new(BIN);
         cmd.args(args)
             .stdin(stdin)
-            .stdout(Stdio::piped())
+            .stdout(stdout)
             .stderr(Stdio::piped())
             .env("XDG_CONFIG_HOME", dir.join("config"))
             .env_remove("NO_COLOR")
@@ -438,9 +449,8 @@ fn manifest(dir: &Path, source: &str, extra: &str, sock: Option<&Path>) -> (Path
     (path, result)
 }
 
-fn collect_events(listener: std::os::unix::net::UnixListener) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
+fn collect_events(stream: std::os::unix::net::UnixStream) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
     std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
         let reader = std::io::BufReader::new(stream);
         use std::io::BufRead;
         reader
@@ -540,15 +550,15 @@ fn session_selects_primary_captions_without_input() {
 #[test]
 fn a_session_reports_events_and_a_result() {
     let dir = scratch("session-quit");
-    let sock = dir.join("events.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-    let (path, result) = manifest(&dir, &clip(30), "", Some(&sock));
-    let events = collect_events(listener);
-    let mut t = Term::spawn(
+    let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (path, result) = manifest(&dir, &clip(30), "", Some(Path::new("-")));
+    let events = collect_events(reader);
+    let mut t = Term::spawn_with_output(
         "session",
         true,
         &["--session", path.to_str().unwrap()],
         Stdio::null(),
+        Stdio::from(OwnedFd::from(writer)),
         &[],
     );
     assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
