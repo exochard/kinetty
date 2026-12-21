@@ -212,17 +212,19 @@ fn caught(run: impl FnOnce() -> anyhow::Result<session::Outcome>) -> anyhow::Res
     let message = MESSAGE.lock().unwrap_or_else(|e| e.into_inner()).take();
     match (result, message) {
         (Ok(result), None) => result,
-        (Ok(result), Some(message)) => {
+        (Ok(Ok(mut outcome)), Some(message)) => {
             let message = text::redact(&format!("internal error: {message}"));
-            result.map(|mut outcome| {
-                if outcome.reason != session::EndKind::Error {
-                    // Another thread failed while playback went on.
-                    text::complain(&message);
-                }
+            let known = outcome.error.as_deref().is_some_and(|e| e != app::PANICKED);
+            // Another thread failed while playback went on.
+            if known || outcome.reason != session::EndKind::Error {
+                text::complain(&message);
+            }
+            if !known {
                 outcome.error = Some(message);
-                outcome
-            })
+            }
+            Ok(outcome)
         }
+        (Ok(Err(e)), Some(message)) => Err(e.context(format!("internal error: {message}"))),
         (Err(_), message) => anyhow::bail!("internal error: {}", message.unwrap_or_default()),
     }
 }
