@@ -66,11 +66,22 @@ pub struct Layout {
     pub bar: Option<Rect>,
     pub hover_tip: Option<Rect>,
     pub fade_y: Option<u32>,
+    controls_top: Option<u32>,
     pub menu: Option<Rect>,
     pub video_cells: Option<Rect>,
 }
 
 impl Layout {
+    /// mpv positions text relative to the picture, with 100 at the bottom.
+    pub fn subtitle_position(&self) -> u32 {
+        let (_, y, _, height) = self.video_px;
+        let Some(top) = self.controls_top else { return 100 };
+        if height == 0 {
+            return 100;
+        }
+        top.saturating_sub(y).min(height) * 100 / height
+    }
+
     /// Topmost item under a cell.
     pub fn hit(&self, col: u16, row: u16) -> Option<Hit> {
         self.items
@@ -492,6 +503,8 @@ pub fn layout(app: &App, now: Instant) -> Layout {
 
     if visible || app.ui.prompt.is_some() || skip.is_some() || app.ui.message.is_some() {
         let first = if visible { timeline_y } else { prompt_y };
+        let top = l.bar.map_or(if visible { status_y } else { prompt_y }, |r| r.y);
+        l.controls_top = Some(u32::from(top) * s.cell_h());
         l.fade_y = Some(u32::from(first.saturating_sub(2)) * s.cell_h());
     }
     if let Some(menu) = app.ui.menus.last() {
@@ -1115,6 +1128,21 @@ pub fn draw(f: &mut Frame, app: &App, l: &Layout) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captions_use_letterbox_space_before_moving_up() {
+        let mut layout = Layout {
+            video_px: (0, 100, 1600, 800),
+            ..Layout::default()
+        };
+        assert_eq!(layout.subtitle_position(), 100);
+        layout.controls_top = Some(920);
+        assert_eq!(layout.subtitle_position(), 100);
+        layout.controls_top = Some(820);
+        assert_eq!(layout.subtitle_position(), 90);
+        layout.controls_top = None;
+        assert_eq!(layout.subtitle_position(), 100);
+    }
 
     #[test]
     fn prompt_follows_cursor_in_a_narrow_terminal() {

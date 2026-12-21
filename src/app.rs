@@ -277,6 +277,7 @@ pub struct Ui {
     pub hover: Option<(u16, u16)>,
     pub scrub: Option<Scrub>,
     pub pending_seek: Option<PendingSeek>,
+    subtitle_position: u32,
     pub message: Option<Message>,
     pub full_terminal: bool,
     pub layout: Layout,
@@ -714,6 +715,7 @@ impl App {
                 hover: None,
                 scrub: None,
                 pending_seek: None,
+                subtitle_position: 100,
                 message: None,
                 full_terminal: full,
                 layout: Layout::default(),
@@ -2130,6 +2132,7 @@ impl App {
                 let v = (cur + if up { 2.0 } else { -2.0 }).clamp(0.0, 150.0);
                 self.settings.subtitles.position = Some(v);
                 self.set_prop("sub-pos", format!("{v}"));
+                self.ui.subtitle_position = v as u32;
             }
             ui::RowAction::SubDelay => {
                 let s = self.settings.playback.sub_delay_step;
@@ -2525,6 +2528,18 @@ impl App {
             .filter(|_| !self.ui.searching)
             .and_then(|ed| Some((ed.text.clone(), self.preview(&ed.text).ok()?.1?)));
         self.ui.layout = ui::layout(self, now);
+        // Respect explicit placement and authored ASS styling. Move only
+        // default text captions, without changing the video viewport.
+        if self.settings.subtitles.position.is_none()
+            && !self.settings.engine.options.contains_key("sub-pos")
+            && !self.ctx.options.iter().any(|(key, _)| key == "sub-pos")
+        {
+            let position = self.ui.layout.subtitle_position();
+            if position != self.ui.subtitle_position {
+                self.ui.subtitle_position = position;
+                self.set_prop("sub-pos", position.to_string());
+            }
+        }
         self.update_target(io);
         let app = &*self;
         io.terminal.draw(|f| ui::draw(f, app, &app.ui.layout))?;
