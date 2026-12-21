@@ -884,3 +884,24 @@ fn counted_motions_repeat_history_and_custom_keys() {
     assert!(log.lines().any(|line| line == "cycle mute"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn report_checks_the_terminal_without_echoing_broken_config() {
+    let dir = scratch("private-sentinel");
+    std::fs::create_dir(dir.join("kinetty")).unwrap();
+    std::fs::write(dir.join("kinetty/config.toml"), "private-sentinel = [").unwrap();
+    let mut t = Term::spawn(
+        "report",
+        true,
+        &["--report"],
+        Stdio::null(),
+        &[("XDG_CONFIG_HOME", dir.to_str().unwrap())],
+    );
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
+    let report = t.stdout();
+    assert!(report.contains("config: invalid"), "{report}");
+    assert!(report.contains("1200x800 px") && report.contains("Direct"), "{report}");
+    assert!(!report.contains("private-sentinel"));
+    assert!(t.stderr().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}

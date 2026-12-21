@@ -53,6 +53,9 @@ struct Cli {
     /// Check the terminal and the engine without playing anything.
     #[arg(long)]
     check: bool,
+    /// Print shareable config, libmpv and terminal checks without opening media.
+    #[arg(long, exclusive = true)]
+    report: bool,
     /// Start position, in seconds or [h:]m:s.
     #[arg(long)]
     start: Option<String>,
@@ -73,6 +76,17 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    if cli.report {
+        println!("kinetty {}", env!("CARGO_PKG_VERSION"));
+        println!("session contract {}", session::CONTRACT);
+        let valid = config::load(None, &[], None).is_ok();
+        println!("config: {}", if valid { "valid" } else { "invalid" });
+        let result = check(true).unwrap_or_else(|_| {
+            println!("terminal: probe failed");
+            ExitCode::FAILURE
+        });
+        return Ok(if valid { result } else { ExitCode::FAILURE });
+    }
     if cli.capabilities {
         println!("{}", session::capabilities());
         return Ok(ExitCode::SUCCESS);
@@ -87,7 +101,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if cli.check {
-        return check();
+        return check(false);
     }
 
     let mut ctx = match &cli.session {
@@ -176,7 +190,7 @@ fn print_config(s: &config::Settings) {
 }
 
 /// Probe what playback needs, without media: the terminal and libmpv.
-fn check() -> anyhow::Result<ExitCode> {
+fn check(report: bool) -> anyhow::Result<ExitCode> {
     let (maj, min) = mpv::client_api_version();
     println!("libmpv client API {maj}.{min}");
     if maj != 2 {
@@ -186,7 +200,11 @@ fn check() -> anyhow::Result<ExitCode> {
     let tty = match term::open_tty() {
         Ok(t) => t,
         Err(e) => {
-            println!("terminal: none ({e})");
+            if report {
+                println!("terminal: none");
+            } else {
+                println!("terminal: none ({e})");
+            }
             return Ok(ExitCode::from(1));
         }
     };
@@ -194,7 +212,7 @@ fn check() -> anyhow::Result<ExitCode> {
     let probe = {
         let _session = term::Session::enter(&tty)?;
         let mut t = tty.try_clone()?;
-        kitty::probe(&mut t, std::env::var_os("SSH_CONNECTION").is_none())
+        kitty::probe(&mut t, kitty::allow_shm())
     };
     println!(
         "terminal: {}x{} cells, {}x{} px",
@@ -203,14 +221,23 @@ fn check() -> anyhow::Result<ExitCode> {
     match probe {
         Ok(t) => {
             println!("graphics: Kitty protocol, {t:?} transport");
-            if size.px_w == 0 {
+            if size.px_w == 0 || size.px_h == 0 {
                 println!("warning: the terminal reports no pixel size; video cannot be scaled");
                 return Ok(ExitCode::from(1));
             }
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {
-            println!("graphics: {e}");
+            if report {
+                let reason = match e {
+                    kitty::ProbeError::NoAnswer => "no response",
+                    kitty::ProbeError::Refused(_) => "unsupported",
+                    kitty::ProbeError::Io(_) => "I/O failure",
+                };
+                println!("graphics: {reason}");
+            } else {
+                println!("graphics: {e}");
+            }
             Ok(ExitCode::from(1))
         }
     }

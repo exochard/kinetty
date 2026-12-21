@@ -43,6 +43,10 @@ impl std::error::Error for ProbeError {}
 const PROBE_DIRECT: u32 = 2_000_001;
 const PROBE_SHM: u32 = 2_000_002;
 
+pub fn allow_shm() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("KINETTY_NO_SHM").is_none()
+}
+
 /// Ask the terminal which transport works. The TTY must already be in raw
 /// mode so the answer is not echoed. A DA1 query bounds the wait: terminals
 /// that ignore graphics still answer it.

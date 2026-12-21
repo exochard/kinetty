@@ -7,6 +7,7 @@ kinetty movie.mkv
 kinetty 'https://example.org/stream.m3u8'
 yt-dlp -o - URL | kinetty -
 kinetty --check          # terminal and libmpv, no media
+kinetty --report         # shareable checks with config errors and paths omitted
 ```
 
 ## Requirements

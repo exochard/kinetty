@@ -306,8 +306,7 @@ pub fn run(
     let tty = term::open_tty().context("this player needs a terminal (/dev/tty)")?;
     let mut session = term::Session::enter(&tty).context("cannot set up the terminal")?;
     let mut probe_tty = tty.try_clone()?;
-    let allow_shm = std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("KINETTY_NO_SHM").is_none();
-    let transport = match kitty::probe(&mut probe_tty, allow_shm) {
+    let transport = match kitty::probe(&mut probe_tty, kitty::allow_shm()) {
         Ok(t) => t,
         Err(e) => {
             drop(session);
