@@ -127,6 +127,19 @@ struct RawTrack {
     codec: Option<String>,
 }
 
+/// mpv names an untitled external track after its file, less what the name
+/// shares with the video. The extension says nothing the codec column does not.
+fn track_title(title: &str, file: &str) -> String {
+    let title = media_name(title, file);
+    let caption = |ext: &str| ["ass", "srt", "ssa", "sub", "vtt"].contains(&ext.to_ascii_lowercase().as_str());
+    match title.rsplit_once('.') {
+        _ if file.is_empty() => title,
+        Some((stem, ext)) if caption(ext) && !stem.is_empty() => stem.into(),
+        None if caption(&title) => "File".into(),
+        _ => title,
+    }
+}
+
 pub fn parse_tracks(json: &str) -> Vec<Track> {
     let raw: Vec<RawTrack> = serde_json::from_str(json).unwrap_or_default();
     raw.into_iter()
@@ -140,7 +153,7 @@ pub fn parse_tracks(json: &str) -> Vec<Track> {
             Some(Track {
                 id: t.id,
                 kind,
-                title: t.title.map(|title| media_name(&title, &t.file)).unwrap_or_default(),
+                title: t.title.map(|title| track_title(&title, &t.file)).unwrap_or_default(),
                 lang: t.lang.unwrap_or_default(),
                 selected: t.selected,
                 external: t.external,
@@ -486,6 +499,14 @@ mod tests {
         let signed = r#"[{"id":3,"type":"sub","external":true,"title":"en.vtt?key=secret",
             "external-filename":"https://cdn.x/en.vtt?key=secret"}]"#;
         assert_eq!(parse_tracks(signed)[0].label(), "cdn.x");
+        for (title, file, shown) in [
+            ("English (2).vtt", "/run/subs/English (2).vtt", "English (2)"),
+            ("srt", "/films/film.srt", "File"),
+            ("Vol. 2.ass notes", "/films/x.ass", "Vol. 2.ass notes"),
+            ("Signs.ass", "", "Signs.ass"),
+        ] {
+            assert_eq!(track_title(title, file), shown);
+        }
         assert_eq!(t[1].label(), "jpn · Japanese");
         assert!(t[2].external && t[2].kind == TrackKind::Sub);
     }

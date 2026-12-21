@@ -1701,17 +1701,14 @@ fn captions_a_caller_supplies_are_listed_once() {
     assert!(t.playing(wait));
     t.send(b" t");
     let screen = t.sees("Primary");
-    assert!(
-        !screen.iter().any(|r| r.contains("film.en") || r.contains("en.srt")),
-        "{screen:?}"
-    );
+    assert_eq!(screen.iter().filter(|r| r.contains("subrip")).count(), 1, "{screen:?}");
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
     // Without a caller's list, captions beside the file still load.
     let mut t = Term::spawn("alone-tty", true, &args(&[media.to_str().unwrap()]), Stdio::null(), &[]);
     assert!(t.playing(wait));
     t.send(b" t");
-    t.sees("en.srt");
+    t.sees("subrip");
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
