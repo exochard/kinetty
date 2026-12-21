@@ -1603,6 +1603,15 @@ impl App {
                 }
             }
             Command::Profile(name) => (format!("profile {name}"), None),
+            Command::Episode(ep) => {
+                let (_, title) = self
+                    .ctx
+                    .episodes
+                    .iter()
+                    .find(|(num, _)| num == &ep)
+                    .ok_or("no such episode")?;
+                (format!("episode {ep}  {title}"), None)
+            }
             Command::Next if !self.has_next() => return Err("this is the last item".into()),
             Command::Previous if !self.has_previous() => return Err("this is the first item".into()),
             Command::Mute => (if self.media.mute { "unmute" } else { "mute" }.into(), None),
@@ -1693,6 +1702,10 @@ impl App {
             }
             Command::Skip => {
                 self.skip();
+                Ok(())
+            }
+            Command::Episode(ep) => {
+                self.pick_episode(ep);
                 Ok(())
             }
             Command::Next => {
@@ -1901,6 +1914,13 @@ impl App {
         true
     }
 
+    fn pick_episode(&mut self, ep: String) {
+        if self.ctx.episode.as_ref() != Some(&ep) {
+            self.episode_pick = Some(ep);
+            self.end = Some((EndKind::Episode, None));
+        }
+    }
+
     /// Act on a menu row. `dir` is -1/+1 for adjustable values, 0 for Enter.
     pub fn menu_activate(&mut self, row: usize, dir: i32, io: &mut Io<'_>) {
         let Some(menu) = self.ui.menus.last().cloned() else {
@@ -1990,10 +2010,7 @@ impl App {
             }
             ui::RowAction::Episode(ep) => {
                 self.ui.menus.pop();
-                if self.ctx.episode.as_ref() != Some(&ep) {
-                    self.episode_pick = Some(ep);
-                    self.end = Some((EndKind::Episode, None));
-                }
+                self.pick_episode(ep);
             }
             ui::RowAction::Theme => self.open(MenuKind::Themes),
             ui::RowAction::PickTheme => match self.theme_choice(row) {

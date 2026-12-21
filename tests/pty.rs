@@ -240,7 +240,7 @@ fn theme_picker_previews_cancels_and_applies() {
     t.send(b" ?");
     assert!(t.wait_for("Keys and commands", wait));
     assert!(!t.output().contains("48;2;"), "help painted an opaque background");
-    t.send(b":theme\r");
+    t.send(b":colo\r");
     assert!(t.wait_for("tokyo-night", wait));
     t.send(b"j");
     assert!(t.wait_for("48;2;136;57;239", wait));
@@ -488,9 +488,11 @@ fn navigation_keeps_marks_and_requests_an_episode() {
     );
     t.send(b"Mb");
     assert!(t.wait_for("Mark b", wait));
-    t.send(b"vnvv'ae");
+    t.send(b"vnvv'a:b 99\r");
+    assert!(t.wait_for("no such episode", wait));
+    t.send(b":ls\r");
     assert!(t.wait_for("Second", wait));
-    t.send(b"j\r");
+    t.send(b":b 2\r");
     assert_eq!(t.wait_exit(wait), Some(0));
     let r: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
     assert_eq!(r["reason"], "episode");

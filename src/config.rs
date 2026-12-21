@@ -625,7 +625,7 @@ pub fn sample() -> String {
     ));
     out.push_str("[subtitles]\nscale = 1.0\nfont = \"\"\nkeep_ass_style = true\n# border = 2.4\n# position = 100\n\n");
     out.push_str("[engine]\n# sharpen = 0.45\n[engine.options]\n# hwdec = \"auto-copy\"\n\n");
-    out.push_str("[aliases]\n# intro = \"seek +90\"\n# normal = \"speed 1\"\n\n");
+    out.push_str("[aliases]\n# op = \"+90\"\n# subs_en = \"sub eng\"\n\n");
     out.push_str("[keys.playback]\n");
     for s in ACTIONS {
         for k in s.keys {

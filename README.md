@@ -60,24 +60,31 @@ Search reads local VTT, SRT and ASS files on demand. Embedded and burned-in subt
 
 `:` opens a command line with completion (Tab) and a live preview of what Enter will do. Enter closes the prompt and runs the command. If the command fails, the error appears on the same line. Esc cancels. Up and Down recall earlier commands and restore your draft.
 
+A sign moves relative to the playhead. A clock time or percentage picks a position. An `x` changes speed, so `:1x` always returns to the original rate.
+
 ```
-:seek +30   :seek -1:30   :seek 12:34   :seek 50%
-:speed 1.25   :volume 80   :sub-delay +0.2
-:chapter 3   :audio jpn   :sub off
-:episodes   :theme   :settings   :stats   :help   :reload   :profile cinema   :quit
+:+30       :-1:30       :12:34      :50%
+:1x        :1.25x       :+0.1x
+:vol 80    :sd +0.2     :au jpn     :sub off
 ```
+
+With an episode list, `:ls` opens it and `:b 3` plays episode 3. Use `:n` for the next episode and `:N` for the previous one. Within an episode, `:ch 3` goes to chapter 3.
+
+`:set` opens settings. To change one value during playback, use `:set vol=80` or `:set sub=eng`. Choose a theme with `:colo`, open help with `:h` and quit with `:q`. Long commands such as `:seek +30` and `:speed 1` still work.
 
 ## Settings
 
-Edit `~/.config/kinetty/config.toml` and run `:reload` during playback. For example, add these shortcuts for skipping ahead and returning to normal speed.
+Edit `~/.config/kinetty/config.toml` and run `:so` during playback. Give a repeated action a name that describes its purpose.
 
 ```toml
 [aliases]
-intro = "seek +90"
-normal = "speed 1"
+op = "+90"
+subs_en = "sub eng"
 ```
 
-Type `:intro` to jump ahead 90 seconds. Aliases appear in `?` and Tab completion. Each runs one complete built-in command. Names must be unique and cannot replace built-ins.
+`:op` jumps ahead 90 seconds even if the opening ends sooner. Use `:sk` to follow the episode’s opening or ending markers. `:subs_en` selects English subtitles.
+
+Aliases appear in `?` and Tab completion. Each runs one complete built-in command. An existing alias takes precedence over a new abbreviation.
 
 `kinetty --sample-config` prints the defaults. The selected profile overrides the file, and `--set section.key=value` takes precedence over both. Use `--print-config` to see which layer supplied each setting.
 

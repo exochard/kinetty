@@ -15,7 +15,7 @@ pub fn validate_aliases(aliases: &Aliases) -> Result<(), String> {
         {
             return Err(format!("invalid alias name {name:?}"));
         }
-        if COMMANDS.iter().any(|c| c.name == name)
+        if COMMANDS.iter().any(|c| c.name == name && name != "buffer")
             || matches!(name.as_str(), "vol" | "delay" | "subs" | "play" | "prev" | "full" | "q")
         {
             return Err(format!("aliases.{name} shadows a built-in command"));
@@ -42,15 +42,18 @@ pub fn resolve(line: &str, aliases: &Aliases) -> Result<Command, String> {
 }
 
 pub fn names<'a>(line: &str, aliases: &'a Aliases) -> Vec<&'a str> {
+    let word = line.trim_start();
     complete(line)
         .into_iter()
-        .map(|c| c.name)
-        .chain(
-            aliases
-                .keys()
-                .map(String::as_str)
-                .filter(|name| name.starts_with(line.trim_start())),
-        )
+        .map(|c| {
+            if !word.is_empty() && c.name.starts_with(word) {
+                c.name
+            } else {
+                c.short
+            }
+        })
+        .filter(|name| !aliases.contains_key(*name))
+        .chain(aliases.keys().map(String::as_str).filter(|name| name.starts_with(word)))
         .collect()
 }
 
@@ -116,6 +119,7 @@ pub enum Command {
     Skip,
     Next,
     Previous,
+    Episode(String),
     Open(Panel),
     FullTerminal,
     Reload,
@@ -125,119 +129,154 @@ pub enum Command {
 
 pub struct CommandSpec {
     pub name: &'static str,
+    pub short: &'static str,
     pub usage: &'static str,
     pub help: &'static str,
+}
+
+impl CommandSpec {
+    fn accepts(&self, word: &str) -> bool {
+        word == self.name || word == self.short || (word.starts_with(self.short) && self.name.starts_with(word))
+    }
 }
 
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "seek",
-        usage: "seek +30 | -10 | 12:34 | 50%",
+        short: "see",
+        usage: "+30 | -10 | 12:34 | 50%",
         help: "Jump in time",
     },
     CommandSpec {
         name: "speed",
-        usage: "speed 1.25 | +0.1",
+        short: "sp",
+        usage: "1x | 1.25x | +0.1x",
         help: "Playback speed",
     },
     CommandSpec {
         name: "volume",
-        usage: "volume 80 | -5",
+        short: "vol",
+        usage: "vol 80 | -5",
         help: "Volume in percent",
     },
     CommandSpec {
         name: "sub-delay",
-        usage: "sub-delay +0.2 | 0",
+        short: "sd",
+        usage: "sd +0.2 | 0",
         help: "Subtitle delay in seconds",
     },
     CommandSpec {
         name: "chapter",
-        usage: "chapter 3 | next | prev",
+        short: "ch",
+        usage: "ch 3 | next | prev",
         help: "Go to a chapter",
     },
     CommandSpec {
         name: "audio",
-        usage: "audio next | 2 | jpn",
+        short: "au",
+        usage: "au next | 2 | jpn",
         help: "Pick the audio track",
     },
     CommandSpec {
         name: "sub",
+        short: "sub",
         usage: "sub next | off | 2 | eng",
         help: "Pick subtitles",
     },
     CommandSpec {
         name: "mute",
-        usage: "mute",
+        short: "mu",
+        usage: "mu",
         help: "Mute or unmute",
     },
     CommandSpec {
         name: "pause",
-        usage: "pause",
+        short: "pa",
+        usage: "pa",
         help: "Play or pause",
     },
     CommandSpec {
         name: "skip",
-        usage: "skip",
+        short: "sk",
+        usage: "sk",
         help: "Skip the current opening or ending",
     },
     CommandSpec {
         name: "next",
-        usage: "next",
+        short: "n",
+        usage: "n",
         help: "Next item",
     },
     CommandSpec {
         name: "previous",
-        usage: "previous",
+        short: "N",
+        usage: "N",
         help: "Previous item",
     },
     CommandSpec {
         name: "episodes",
-        usage: "episodes",
+        short: "ls",
+        usage: "ls",
         help: "Browse episodes",
     },
     CommandSpec {
+        name: "buffer",
+        short: "b",
+        usage: "b 3",
+        help: "Go to an episode",
+    },
+    CommandSpec {
         name: "theme",
-        usage: "theme",
+        short: "colo",
+        usage: "colo",
         help: "Preview and choose a theme",
     },
     CommandSpec {
         name: "settings",
-        usage: "settings",
-        help: "Open settings",
+        short: "set",
+        usage: "set | set vol=80",
+        help: "Open or change settings",
     },
     CommandSpec {
         name: "tracks",
-        usage: "tracks",
+        short: "tr",
+        usage: "tr",
         help: "Open audio and subtitles",
     },
     CommandSpec {
         name: "stats",
-        usage: "stats",
+        short: "st",
+        usage: "st",
         help: "Show playback statistics",
     },
     CommandSpec {
         name: "help",
-        usage: "help",
+        short: "h",
+        usage: "h",
         help: "Keys and commands",
     },
     CommandSpec {
         name: "full-terminal",
-        usage: "full-terminal",
+        short: "f",
+        usage: "f",
         help: "Toggle fill and fit",
     },
     CommandSpec {
         name: "reload",
-        usage: "reload",
+        short: "so",
+        usage: "so",
         help: "Read the settings file again",
     },
     CommandSpec {
         name: "profile",
-        usage: "profile cinema",
+        short: "pro",
+        usage: "pro cinema",
         help: "Switch settings profile",
     },
     CommandSpec {
         name: "quit",
-        usage: "quit",
+        short: "q",
+        usage: "q",
         help: "Leave playback",
     },
 ];
@@ -269,6 +308,14 @@ fn track(arg: &str) -> Result<TrackPick, String> {
     }
 }
 
+fn canonical(name: &str) -> &str {
+    match name {
+        "source" => "reload",
+        "colorscheme" => "theme",
+        _ => COMMANDS.iter().find(|c| c.accepts(name)).map_or(name, |c| c.name),
+    }
+}
+
 /// Parse a command line without its leading colon.
 pub fn parse(line: &str) -> Result<Command, String> {
     let line = line.trim();
@@ -276,6 +323,21 @@ pub fn parse(line: &str) -> Result<Command, String> {
         .split_once(char::is_whitespace)
         .map(|(a, b)| (a, b.trim()))
         .unwrap_or((line, ""));
+    let name = canonical(name);
+    let (name, arg) = if arg.is_empty() && name.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-')) {
+        match name.strip_suffix('x') {
+            Some(rate) => ("speed", rate),
+            None => ("seek", name),
+        }
+    } else if name == "settings" && !arg.is_empty() {
+        let (key, value) = arg.split_once('=').ok_or("expected set option=value")?;
+        match canonical(key) {
+            opt @ ("volume" | "speed" | "sub-delay" | "delay" | "sub" | "audio") if !value.is_empty() => (opt, value),
+            _ => return Err("expected set option=value".into()),
+        }
+    } else {
+        (name, arg)
+    };
     let want_none = |c: Command| {
         if arg.is_empty() {
             Ok(c)
@@ -342,6 +404,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "skip" => want_none(Command::Skip),
         "next" => want_none(Command::Next),
         "previous" | "prev" => want_none(Command::Previous),
+        "buffer" => Ok(Command::Episode(need()?.to_string())),
         "episodes" => want_none(Command::Open(Panel::Episodes)),
         "theme" => want_none(Command::Open(Panel::Themes)),
         "settings" => want_none(Command::Open(Panel::Settings)),
@@ -361,9 +424,12 @@ pub fn complete(line: &str) -> Vec<&'static CommandSpec> {
     let word = line.trim_start();
     if word.contains(char::is_whitespace) {
         let name = word.split_whitespace().next().unwrap_or("");
-        return COMMANDS.iter().filter(|c| c.name == name).collect();
+        return COMMANDS.iter().filter(|c| c.accepts(name)).collect();
     }
-    COMMANDS.iter().filter(|c| c.name.starts_with(word)).collect()
+    COMMANDS
+        .iter()
+        .filter(|c| c.name.starts_with(word) || c.short.starts_with(word))
+        .collect()
 }
 
 /// A single-line editor. Every printable key, `q` included, edits text.
@@ -475,6 +541,45 @@ mod tests {
         assert!(parse("seek").is_err());
         assert!(parse("seek +3x").is_err());
         assert!(parse("seek 120%").is_err());
+    }
+
+    #[test]
+    fn shortcuts_resolve_to_their_own_command() {
+        for c in COMMANDS {
+            assert_eq!(canonical(c.short), c.name);
+            assert_eq!(canonical(c.name), c.name);
+        }
+    }
+
+    #[test]
+    fn ex_commands_share_playback_validation() {
+        for (short, long) in [
+            ("+30", "seek +30"),
+            ("-1:30", "seek -1:30"),
+            ("12:34", "seek 12:34"),
+            ("50%", "seek 50%"),
+            ("1x", "speed 1"),
+            ("+0.1x", "speed +0.1"),
+            ("set vol=80", "volume 80"),
+            ("sd +0.2", "sub-delay +0.2"),
+            ("n", "next"),
+            ("N", "previous"),
+            ("ls", "episodes"),
+            ("so", "reload"),
+            ("colo", "theme"),
+            ("set", "settings"),
+            ("h", "help"),
+        ] {
+            assert_eq!(parse(short).unwrap(), parse(long).unwrap());
+        }
+        assert_eq!(parse("b 3.5"), Ok(Command::Episode("3.5".into())));
+        for bad in ["b", "99x", "130%", "set quit=yes", "set sub=", "1x extra", "nonsense"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let aliases = Aliases::from([("n".into(), "1x".into())]);
+        validate_aliases(&aliases).unwrap();
+        assert_eq!(resolve("n", &aliases), parse("speed 1"));
+        assert_eq!(names("ls", &aliases), ["ls"]);
     }
 
     #[test]

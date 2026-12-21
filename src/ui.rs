@@ -808,7 +808,12 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             rows.push(heading(""));
             rows.push(heading("Commands"));
             for c in crate::command::COMMANDS {
-                rows.push(row(format!(":{}", c.usage), c.help, RowAction::None, false));
+                let usage = if app.settings.aliases.contains_key(c.short) {
+                    c.usage.replacen(c.short, c.name, 1)
+                } else {
+                    c.usage.to_owned()
+                };
+                rows.push(row(format!(":{usage}"), c.help, RowAction::None, false));
             }
             if !app.settings.aliases.is_empty() {
                 rows.push(heading(""));
