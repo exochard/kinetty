@@ -44,13 +44,19 @@ impl PendingSeek {
     }
 }
 
-pub fn resolve(target: SeekTarget, now: f64, duration: f64) -> f64 {
+/// Where a seek lands. A time asked for by the clock may be the last `frame`.
+/// Steps and percentages stop half a second earlier, so that a jump to the
+/// end still shows something, and a step forward never goes back to that point.
+pub fn resolve(target: SeekTarget, now: f64, duration: f64, frame: f64) -> f64 {
+    let last = (duration - frame).max(0.0);
+    let settled = (duration - 0.5).max(0.0);
     match target {
+        SeekTarget::Relative(d) if d > 0.0 => (now + d).min(settled.max(now)),
         SeekTarget::Relative(d) => now + d,
         SeekTarget::Absolute(a) => a,
-        SeekTarget::Percent(p) => duration * p / 100.0,
+        SeekTarget::Percent(p) => (duration * p / 100.0).min(settled),
     }
-    .clamp(0.0, (duration - 0.5).max(0.0))
+    .clamp(0.0, last)
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +79,18 @@ impl Precision {
 pub fn timestamp(t: f64) -> String {
     let ms = (t * 1000.).round() as u64;
     format!("{}.{:03}", crate::text::clock((ms / 1000) as f64), ms % 1000)
+}
+
+#[test]
+fn only_clock_times_reach_the_last_frame() {
+    let at = |target, now| resolve(target, now, 10.0, 0.04);
+    assert_eq!(at(SeekTarget::Absolute(9.9), 0.0), 9.9);
+    assert_eq!(at(SeekTarget::Absolute(99.0), 0.0), 9.96);
+    assert_eq!(at(SeekTarget::Percent(100.0), 0.0), 9.5);
+    assert_eq!(at(SeekTarget::Relative(5.0), 8.0), 9.5);
+    assert_eq!(at(SeekTarget::Relative(5.0), 9.8), 9.8);
+    assert_eq!(at(SeekTarget::Relative(-5.0), 2.0), 0.0);
+    assert_eq!(resolve(SeekTarget::Relative(5.0), 0.0, 0.3, 0.04), 0.0);
 }
 
 #[test]
@@ -181,7 +199,7 @@ mod tests {
     #[test]
     fn pointer_and_prompt_agree_at_the_midpoint() {
         let t = time_at(10, 21, 30.0);
-        assert_eq!(t, resolve(SeekTarget::Percent(50.0), 0.0, 30.0));
+        assert_eq!(t, resolve(SeekTarget::Percent(50.0), 0.0, 30.0, 0.04));
         assert_eq!(column_at(t, 21, 30.0), 10);
     }
 }

@@ -68,6 +68,8 @@ pub struct Layout {
     pub fade_y: Option<u32>,
     controls_top: Option<u32>,
     pub menu: Option<Rect>,
+    /// First visible row of the open panel.
+    pub menu_first: usize,
     pub video_cells: Option<Rect>,
 }
 
@@ -80,6 +82,11 @@ impl Layout {
             return 100;
         }
         top.saturating_sub(y).min(height) * 100 / height
+    }
+
+    /// Rows of the open panel that fit below its title.
+    pub fn menu_body(&self) -> usize {
+        self.menu.map_or(1, |rect| rect.height.saturating_sub(2).into())
     }
 
     /// Topmost item under a cell.
@@ -153,6 +160,30 @@ const ASCII: Glyph = Glyph {
     sep: "-",
     ell: true,
 };
+
+/// Interface text in the characters the viewer chose. Titles and dialogue
+/// keep their own.
+fn own(g: &Glyph, text: String) -> String {
+    if !g.ell || text.is_ascii() {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '·' | '–' => out.push('-'),
+            '×' => out.push('x'),
+            '…' => out.push_str("..."),
+            '←' => out.push_str("Left"),
+            '→' => out.push_str("Right"),
+            '↑' => out.push_str("Up"),
+            '↓' => out.push_str("Down"),
+            '‹' => out.push('<'),
+            '›' => out.push('>'),
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 fn glyphs(app: &App) -> &'static Glyph {
     match app.settings.ui.glyphs {
@@ -285,7 +316,12 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         let time = match (app.media.can_seek(), app.media.duration) {
             (true, Some(_)) => {
                 let (left, right) = time_label(app, t);
-                format!("{left} / {right}")
+                let both = format!("{left} / {right}");
+                if usize::from(x) + width(&both) < cols.into() {
+                    both
+                } else {
+                    left
+                }
             }
             _ if app.media.loaded && app.media.duration.is_none() => "LIVE".into(),
             _ => clock(t),
@@ -309,7 +345,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         if app.nav.loop_start.is_some() {
             right.push((
                 vec![(
-                    (if app.nav.loop_end.is_some() { "A–B" } else { "A…" }).into(),
+                    own(g, if app.nav.loop_end.is_some() { "A–B" } else { "A…" }.into()),
                     Role::Accent,
                 )],
                 Some(Hit::Button(ActionId::Loop)),
@@ -328,7 +364,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         }
         if (app.speed() - 1.0).abs() > 0.001 {
             right.push((
-                vec![(format!("{:.2}×", app.speed()), Role::Text)],
+                vec![(own(g, format!("{:.2}×", app.speed())), Role::Text)],
                 Some(Hit::Button(ActionId::SpeedReset)),
             ));
         }
@@ -355,10 +391,13 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         if !langs.is_empty() {
             right.push((langs, Some(Hit::Button(ActionId::Tracks))));
         }
-        let right_w: u16 = right
-            .iter()
-            .map(|(sp, _)| sp.iter().map(|(t, _)| width(t) as u16).sum::<u16>() + 2)
-            .sum();
+        let wide = |right: &[(Spans, Option<Hit>)]| -> u16 {
+            let item = |sp: &Spans| sp.iter().map(|(t, _)| width(t) as u16).sum::<u16>() + 2;
+            right.iter().map(|(sp, _)| item(sp)).sum()
+        };
+        // The time comes first; what does not fit beside it goes, languages before the rest.
+        while x + wide(&right) > cols && right.pop().is_some() {}
+        let right_w = wide(&right);
         let mut rx = cols.saturating_sub(right_w + 1);
         let title_room = rx.saturating_sub(x + 2) as usize;
         if title_room >= 6 {
@@ -430,7 +469,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         } else {
             match app.preview(&ed.text) {
                 Ok((text, _)) if !text.is_empty() => {
-                    hint.push((text, Role::Accent));
+                    hint.push((own(g, text), Role::Accent));
                 }
                 Ok(_) => {}
                 Err(_) if !ed.text.contains(' ') => {
@@ -463,7 +502,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
     } else if let Some(p) = app.ui.precision
         && app.ui.message.is_none()
     {
-        let label = format!("{}  {}×", crate::timeline::timestamp(p.cursor), p.zoom);
+        let label = own(g, format!("{}  {}×", crate::timeline::timestamp(p.cursor), p.zoom));
         let hint = if cols >= 80 {
             "  h/l move  j/k zoom  ,/. frame  Enter seek  Esc back"
         } else {
@@ -487,14 +526,14 @@ pub fn layout(app: &App, now: Instant) -> Layout {
                 Prefix::Beginning => "Beginning · press again".into(),
                 Prefix::Repeat => "Repeat · :".into(),
             };
-            left_end = push(&mut l.items, 1, row, vec![(text, Role::Text)], None, false) + 2;
+            left_end = push(&mut l.items, 1, row, vec![(own(g, text), Role::Text)], None, false) + 2;
         } else if let Some(m) = &app.ui.message {
             let role = if m.tone == Tone::Error {
                 Role::Danger
             } else {
                 Role::Text
             };
-            let text = fit(&m.text, (cols as usize).saturating_sub(2), g.ell);
+            let text = fit(&own(g, m.text.clone()), (cols as usize).saturating_sub(2), g.ell);
             left_end = push(&mut l.items, 1, row, vec![(text, role)], None, false) + 2;
         }
         let mut rx = cols.saturating_sub(1);
@@ -509,7 +548,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
             let action = if key.is_empty() {
                 sk.label.clone()
             } else {
-                format!("{}  {}", key_label(&key), sk.label)
+                format!("{}  {}", own(g, key_label(&key)), sk.label)
             };
             let text = fit(&action, rx.saturating_sub(left_end + 2) as usize, g.ell);
             if !text.is_empty() {
@@ -785,7 +824,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 ),
                 row(
                     "Delay",
-                    format!("{:+.1} s", app.subtitle_delay()),
+                    format!("{:+.3} s", app.subtitle_delay()),
                     RowAction::SubDelay,
                     true,
                 ),
@@ -973,9 +1012,28 @@ fn menu_title(kind: &MenuKind) -> &'static str {
 fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) {
     let s = app.ui.size;
     let g = glyphs(app);
-    let rows = menu_rows(app, &menu.kind);
-    let w = (s.cols.saturating_sub(4)).min(if menu.kind == MenuKind::Help { 56 } else { 46 });
+    let mut rows = menu_rows(app, &menu.kind);
+    for r in &mut rows {
+        r.label = own(g, std::mem::take(&mut r.label));
+        r.value = own(g, std::mem::take(&mut r.value));
+    }
+    let margin = if s.cols < 30 { 1 } else { 2 };
+    let w = (s.cols.saturating_sub(2 * margin)).min(if menu.kind == MenuKind::Help { 56 } else { 46 });
     if w < 16 || bottom < 4 {
+        // Keys still reach the open panel, so say why it cannot be seen.
+        let note = fit(
+            &own(g, "Too small · Esc".into()),
+            s.cols.saturating_sub(1).into(),
+            g.ell,
+        );
+        push(
+            &mut l.items,
+            0,
+            0,
+            vec![(note, Role::Accent)],
+            Some(Hit::MenuBack),
+            true,
+        );
         return;
     }
     let max_body = bottom.saturating_sub(4) as usize;
@@ -987,7 +1045,7 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
     };
     let body = total.min(max_body);
     let h = body as u16 + 2;
-    let x = s.cols - w - 2;
+    let x = s.cols - w - margin;
     let y = bottom.saturating_sub(h + 1).max(1);
     let rect = Rect::new(x, y, w, h);
     l.menu = Some(rect);
@@ -1003,7 +1061,7 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
     } else {
         menu_title(&menu.kind).into()
     };
-    let title = fit(&title, (w - 10) as usize, g.ell);
+    let title = fit(&own(g, title), (w - 8) as usize, g.ell);
     let fill = (w as usize).saturating_sub(width(&title) + 7);
     l.items.push(Item {
         rect: Rect::new(x, y, w, 1),
@@ -1024,6 +1082,7 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
             first = menu.cursor + 1 - body;
         }
     }
+    l.menu_first = first;
     if menu.kind == MenuKind::Dialogue {
         first = menu.cursor.saturating_sub(body / 2).min(total.saturating_sub(body));
         if app.nav.matches.is_empty() {
@@ -1079,7 +1138,9 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         };
         let marked = r.active && !matches!(menu.kind, MenuKind::Playlist(_));
         let mark = if focused || marked { g.focus } else { " " };
-        let value = if r.adjustable && focused {
+        // In a narrow panel the words come before the arrows around them.
+        let arrows = inner >= width(&r.label) + width(&r.value) + 7;
+        let value = if r.adjustable && focused && arrows {
             if g.ell {
                 format!("< {} >", r.value)
             } else {
@@ -1088,7 +1149,7 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         } else {
             r.value.clone()
         };
-        let value = fit(&value, inner.saturating_sub(6), g.ell);
+        let value = fit(&value, inner.saturating_sub(width(&r.label).min(inner / 2) + 3), g.ell);
         let vw = width(&value);
         let label = fit(&r.label, inner.saturating_sub(vw + 3), g.ell);
         let pad = inner.saturating_sub(width(&label) + vw + 2);

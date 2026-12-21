@@ -277,6 +277,92 @@ impl Term {
         false
     }
 
+    /// The text a person sees, row by row, replayed from the drawing commands.
+    fn screen(&self) -> Vec<String> {
+        let bytes = self.output();
+        let mut rows = vec![vec![' '; 240]; 80];
+        let (mut row, mut col) = (0usize, 0usize);
+        let mut chars = bytes.chars();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                if w > 0 && row < rows.len() && col + w <= rows[row].len() {
+                    rows[row][col] = c;
+                    rows[row][col + 1..col + w].fill('\0');
+                    col += w;
+                }
+                continue;
+            }
+            match chars.next() {
+                Some('[') => {
+                    let mut params = String::new();
+                    let last = chars.by_ref().find(|c| {
+                        let end = ('@'..='~').contains(c);
+                        if !end {
+                            params.push(*c);
+                        }
+                        end
+                    });
+                    let mut n = params.split(';').map(|p| p.parse::<usize>().unwrap_or(1).max(1) - 1);
+                    match last {
+                        Some('H') => (row, col) = (n.next().unwrap_or(0), n.next().unwrap_or(0)),
+                        Some('B') => row += n.next().unwrap_or(0) + 1,
+                        Some('J') => rows.iter_mut().for_each(|r| r.fill(' ')),
+                        Some('K') => rows[row].fill(' '),
+                        _ => {}
+                    }
+                }
+                // Graphics and clipboard strings run to their terminator.
+                Some('_' | ']') => while chars.next().is_some_and(|c| c != '\\' && c != '\x07') {},
+                _ => {}
+            }
+        }
+        // SAFETY: the slave is open and the call fills a winsize we own.
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) },
+            0
+        );
+        rows.iter()
+            .take(ws.ws_row.into())
+            .map(|r| {
+                let cells = r.iter().take(ws.ws_col.into()).filter(|c| **c != '\0');
+                cells.collect::<String>().trim_end().to_owned()
+            })
+            .collect()
+    }
+
+    fn see(&self, what: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+        let start = Instant::now();
+        loop {
+            let screen = self.screen();
+            if done(&screen) {
+                return screen;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{what} not on screen:\n{}",
+                screen.join("\n").trim_end()
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn sees(&self, text: &str) -> Vec<String> {
+        self.see(text, |rows| rows.iter().any(|r| r.contains(text)))
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: cols * 10,
+            ws_ypixel: rows * 20,
+        };
+        // SAFETY: the slave is open and ws is a complete winsize.
+        assert_eq!(unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::TIOCSWINSZ, &ws) }, 0);
+    }
+
     fn send(&mut self, bytes: &[u8]) {
         self.master.write_all(bytes).unwrap();
     }
@@ -1482,6 +1568,152 @@ fn the_review_example_runs_with_an_ordinary_umask() {
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
     assert_eq!(t.stdout(), "{\"a\": 15.0}\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn paused(name: &str, extra: &[&str], cols: u16, rows: u16) -> Term {
+    let mut t = Term::spawn(name, true, &args(extra), Stdio::null(), &[]);
+    assert!(t.playing(Duration::from_secs(5)));
+    t.send(b" ");
+    wait_for_trace(&t.trace, "cycle pause", 1);
+    t.resize(cols, rows);
+    t.see("the resized status row", |s| s[rows as usize - 2].contains("PAUSE"));
+    t
+}
+
+#[test]
+fn the_wheel_reaches_both_ends_of_a_panel() {
+    let mut t = paused("wheel", &[&clip(30)], 40, 12);
+    t.send(b"o");
+    let top = t.sees("SUBTITLES");
+    let row = top.iter().position(|r| r.contains("Size")).unwrap() + 1;
+    let wheel = |code: u8| format!("\x1b[<{code};20;{row}M").repeat(30);
+    t.send(wheel(65).as_bytes());
+    t.sees("Fill terminal");
+    // The focus came along, so the keyboard goes on from what is visible.
+    t.send(b"k");
+    std::thread::sleep(Duration::from_millis(100));
+    t.sees("Fill terminal");
+    t.send(wheel(64).as_bytes());
+    let back = t.see("the first heading", |s| s.iter().any(|r| r.contains("SUBTITLES")));
+    assert!(
+        back.iter().any(|r| r.contains("› Size") || r.contains("Size")),
+        "{back:?}"
+    );
+    t.send(b"\x1b[<0;20;1Mq");
+    let _ = t.wait_exit(Duration::from_secs(1));
+}
+
+#[test]
+fn narrow_terminals_keep_the_time_and_a_usable_panel() {
+    let mut t = paused("narrow", &["--set", "ui.controls=always", &clip(30)], 18, 7);
+    let status = |s: &[String]| s[5].clone();
+    let shown = t.see("the time", |s| status(s).contains(" 0:0"));
+    assert!(status(&shown).chars().count() <= 18);
+    t.send(b"o");
+    t.sees("Size");
+    t.send(b"jj");
+    t.sees("Delay");
+    t.resize(14, 5);
+    t.sees("Too small");
+    t.resize(120, 40);
+    t.sees("Authored style");
+    t.send(b"\x1b");
+    std::thread::sleep(Duration::from_millis(100));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+}
+
+#[test]
+fn times_reach_the_last_frame_and_forward_never_goes_back() {
+    let mut t = paused("last-frame", &[&clip(10)], 120, 40);
+    t.send(b":9.9\r");
+    wait_for_trace(&t.trace, "seek 9.900 absolute", 1);
+    t.send(b"l");
+    std::thread::sleep(Duration::from_millis(150));
+    t.send(b"Ma");
+    wait_for_trace(&t.trace, "say Mark a", 1);
+    let log = std::fs::read_to_string(&t.trace).unwrap();
+    assert!(!log.contains("seek 9.5"), "{log}");
+    t.send(b":99\r");
+    wait_for_trace(&t.trace, "seek 9.96", 1);
+    // Jumping to the end leaves room to see it.
+    t.send(b"G");
+    wait_for_trace(&t.trace, "seek 9.500 absolute", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+}
+
+#[test]
+fn a_drag_lands_where_the_button_is_released() {
+    let mut t = paused("release", &[&clip(30)], 42, 12);
+    t.see("the timeline", |s| s[9].contains('━') || s[9].contains('─'));
+    // Column 32 of the 40-cell bar, 1-based, is cell 30 of 39.
+    t.send(b"\x1b[<0;12;10M\x1b[<32;22;10M\x1b[<0;32;10m");
+    wait_for_trace(&t.trace, "seek 23.077 absolute", 1);
+    // A release beside the row keeps following the column.
+    t.send(b"\x1b[<0;12;10M\x1b[<32;22;10M\x1b[<0;12;4m");
+    wait_for_trace(&t.trace, "seek 7.692 absolute", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+}
+
+#[test]
+fn ascii_mode_draws_no_other_interface_characters() {
+    let mut t = paused("ascii", &["--set", "ui.glyphs=ascii", &clip(30)], 100, 40);
+    let mut plain = |keys: &[u8], text: &str| {
+        t.send(keys);
+        let screen = t.sees(text);
+        let odd: String = screen.concat().chars().filter(|c| !c.is_ascii()).collect();
+        assert!(odd.is_empty(), "{odd:?} after {text}\n{}", screen.join("\n").trim_end());
+    };
+    plain(b"?", "Keys and commands");
+    plain(b"lh", "0:0");
+    plain(b"o", "Speed");
+    plain(b"\x1b[<0;2;2M", "0:0");
+    plain(b"Ma", "Mark a");
+    plain(b"M", "Set mark");
+    plain(b"bv", "Loop start");
+    plain(b":speed 2\r", "2.00x");
+    plain(b"p", "Enter seek");
+    t.send(b"\x1b");
+    std::thread::sleep(Duration::from_millis(100));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+}
+
+#[test]
+fn captions_a_caller_supplies_are_listed_once() {
+    let dir = scratch("once");
+    let media = dir.join("film.mkv");
+    std::fs::copy(clip(6), &media).unwrap();
+    let cue = "1\n00:00:00,000 --> 00:00:05,000\nHello\n";
+    std::fs::write(dir.join("film.en.srt"), cue).unwrap();
+    std::fs::write(dir.join("Primary (EN).srt"), cue).unwrap();
+    let subs = format!(
+        r#","sub_files":[{{"path":"{}","lang":"eng","title":"Primary"}}]"#,
+        dir.join("Primary (EN).srt").display()
+    );
+    let (path, _) = manifest(&dir, media.to_str().unwrap(), &subs, None);
+    let session = ["--session", path.to_str().unwrap()];
+    let mut t = Term::spawn("once-tty", true, &session, Stdio::null(), &[]);
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    t.send(b" t");
+    let screen = t.sees("Primary");
+    assert!(
+        !screen.iter().any(|r| r.contains("film.en") || r.contains("en.srt")),
+        "{screen:?}"
+    );
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    // Without a caller's list, captions beside the file still load.
+    let mut t = Term::spawn("alone-tty", true, &args(&[media.to_str().unwrap()]), Stdio::null(), &[]);
+    assert!(t.playing(wait));
+    t.send(b" t");
+    t.sees("en.srt");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

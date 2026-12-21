@@ -61,6 +61,8 @@ pub struct Media {
     pub seeking: bool,
     pub buffering: bool,
     pub seekable: bool,
+    /// Nominal length of one frame, when the file declares a rate.
+    pub frame: Option<f64>,
     pub volume: f64,
     pub mute: bool,
     pub speed: f64,
@@ -357,6 +359,10 @@ pub fn run(
     }
     for (name, value) in player_options(&settings) {
         options.extend(value.map(|value| (name.into(), value)));
+    }
+    // The caller's list is complete; a copy found beside the file is the same track twice.
+    if !ctx.sub_files.is_empty() && !settings.engine.options.contains_key("sub-auto") {
+        options.push(("sub-auto".into(), "no".into()));
     }
     options.extend(ctx.options.iter().cloned());
     if let Some(t) = &ctx.title {
@@ -1163,6 +1169,12 @@ impl App {
                 self.media.loaded = true;
                 // Their change events are still on the way, and a key may not be.
                 self.media.seekable = self.engine.property("seekable").as_deref() == Some("yes");
+                self.media.frame = self
+                    .engine
+                    .property("container-fps")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.)
+                    .map(f64::recip);
                 if let Some(length) = self.engine.property("duration").and_then(|d| d.parse().ok()) {
                     self.media.duration = Some(length).filter(|d| *d > 0.0);
                 }
@@ -1282,6 +1294,12 @@ impl App {
         self.move_to(target, Motion::Jump, self.shown_time())
     }
 
+    fn landing(&self, target: SeekTarget) -> f64 {
+        let now = self.shown_time().unwrap_or(0.0);
+        let end = self.media.duration.unwrap_or(f64::MAX);
+        crate::timeline::resolve(target, now, end, self.media.frame.unwrap_or(0.05))
+    }
+
     fn cannot_seek(&self) -> &'static str {
         if self.media.loaded {
             "This stream cannot seek"
@@ -1295,14 +1313,10 @@ impl App {
             self.say(Tone::Info, self.cannot_seek());
             return None;
         }
-        let end = self.media.duration.unwrap_or(f64::MAX);
         let (t, mode) = if self.ui.precision.is_some() {
             (target, "absolute+exact")
         } else {
-            (
-                crate::timeline::resolve(SeekTarget::Absolute(target), 0.0, end),
-                "absolute",
-            )
+            (self.landing(SeekTarget::Absolute(target)), "absolute")
         };
         let id = self.send_cmd(&["seek", &format!("{t:.3}"), mode])?;
         if let Some(from) = origin {
@@ -1444,11 +1458,10 @@ impl App {
     }
 
     fn seek_by(&mut self, delta: f64) {
-        match self.shown_time() {
-            Some(now) => {
-                self.seek_to(now + delta);
-            }
-            None => self.say(Tone::Info, self.cannot_seek()),
+        if self.shown_time().is_some() {
+            self.seek_to(self.landing(SeekTarget::Relative(delta)));
+        } else {
+            self.say(Tone::Info, self.cannot_seek());
         }
     }
 
@@ -1682,11 +1695,11 @@ impl App {
             }
             ActionId::Beginning => self.nav.prefix = Some(Prefix::Beginning),
             ActionId::End => {
-                self.seek_to(self.media.duration.unwrap_or_default());
+                self.seek_to(self.landing(SeekTarget::Percent(100.0)));
             }
             ActionId::Percent => match count {
                 Some(n @ 0..=100) => {
-                    self.seek_to(self.media.duration.unwrap_or_default() * f64::from(n) / 100.0);
+                    self.seek_to(self.landing(SeekTarget::Percent(f64::from(n))));
                 }
                 _ => self.say(Tone::Error, "Enter a percentage from 0 to 100 before %"),
             },
@@ -1751,16 +1764,10 @@ impl App {
                     self.update_thumb(None, 0, io);
                     self.ui.hover = None;
                     self.ui.message = None;
-                    let step = self
-                        .engine
-                        .property("container-fps")
-                        .and_then(|v| v.parse::<f64>().ok())
-                        .filter(|v| v.is_finite() && *v > 0.)
-                        .map(f64::recip);
                     self.ui.precision = Some(crate::timeline::Precision {
                         cursor: self.shown_time().unwrap_or_default(),
                         zoom: 1.,
-                        step,
+                        step: self.media.frame,
                     });
                 } else {
                     self.say(Tone::Info, "Preview needs a seekable timeline");
@@ -1917,8 +1924,7 @@ impl App {
                 if !self.media.can_seek() {
                     return Err(self.cannot_seek().into());
                 }
-                let dur = self.media.duration.unwrap_or(0.0);
-                let target = crate::timeline::resolve(t, now, dur);
+                let target = self.landing(t);
                 let chap = self
                     .current_chapter_title(target)
                     .map(|c| format!(" · {c}"))
@@ -2387,6 +2393,39 @@ impl App {
         }
     }
 
+    /// The wheel moves the rows and brings the focus along, so the keyboard
+    /// goes on from what is visible.
+    fn scroll_menu(&mut self, up: bool) {
+        let Some(menu) = self.ui.menus.last().cloned() else {
+            return;
+        };
+        let rows = ui::menu_rows(self, &menu.kind);
+        let dialogue = menu.kind == MenuKind::Dialogue;
+        let count = if dialogue { self.nav.matches.len() } else { rows.len() };
+        let body = self.ui.layout.menu_body();
+        let to = |from: usize, last: usize| {
+            if up {
+                from.saturating_sub(1)
+            } else {
+                (from + 1).min(last)
+            }
+        };
+        let Some(m) = self.ui.menus.last_mut() else {
+            return;
+        };
+        if dialogue {
+            // The list is centred on the focused line.
+            m.cursor = to(m.cursor, count.saturating_sub(1));
+            return;
+        }
+        m.scroll = to(m.scroll, count.saturating_sub(body));
+        let seen = m.scroll..(m.scroll + body).min(count);
+        if !seen.contains(&m.cursor) {
+            let mut near = seen.filter(|i| !rows[*i].heading);
+            m.cursor = if up { near.next_back() } else { near.next() }.unwrap_or(m.cursor);
+        }
+    }
+
     /// Keys inside a menu. Returns false to let the key reach bindings.
     fn menu_key(&mut self, k: KeyEvent, io: &mut Io<'_>) -> bool {
         let Some(menu) = self.ui.menus.last().cloned() else {
@@ -2399,11 +2438,7 @@ impl App {
             rows.len()
         };
         let selectable = !matches!(menu.kind, MenuKind::Help | MenuKind::Stats);
-        let visible = self
-            .ui
-            .layout
-            .menu
-            .map_or(1, |rect| rect.height.saturating_sub(2) as usize);
+        let visible = self.ui.layout.menu_body();
         let last = count.saturating_sub(visible);
         // Move to the next row that is not a heading.
         let step = |m: &mut Menu, d: isize| {
@@ -2792,22 +2827,17 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some(s) = self.ui.scrub.take() {
-                    self.move_to(s.target, Motion::Jump, s.origin);
+                    // The button can come up in a column no drag reported.
+                    let at = self.ui.layout.time_at(col, self.media.duration).unwrap_or(s.target);
+                    let settled = self.media.duration.map_or(at, |d| at.min((d - 0.5).max(0.0)));
+                    self.move_to(settled, Motion::Jump, s.origin);
                 }
                 true
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let up = matches!(m.kind, MouseEventKind::ScrollUp);
                 match hit {
-                    Some(Hit::MenuRow(_)) | Some(Hit::Panel) | Some(Hit::MenuBack) => {
-                        if let Some(menu) = self.ui.menus.last_mut() {
-                            if up {
-                                menu.scroll = menu.scroll.saturating_sub(1)
-                            } else {
-                                menu.scroll += 1
-                            }
-                        }
-                    }
+                    Some(Hit::MenuRow(_)) | Some(Hit::Panel) | Some(Hit::MenuBack) => self.scroll_menu(up),
                     Some(Hit::Timeline) => self.seek_by(if up {
                         self.settings.playback.seek
                     } else {
@@ -2906,6 +2936,17 @@ impl App {
 
     // ---- drawing ---------------------------------------------------------
 
+    fn relayout(&mut self, now: Instant) {
+        self.ui.layout = ui::layout(self, now);
+        // The keyboard moves rows by keeping the focus in view; the wheel
+        // starts from where that left them.
+        if let Some(menu) = self.ui.menus.last_mut()
+            && self.ui.layout.menu.is_some()
+        {
+            menu.scroll = self.ui.layout.menu_first;
+        }
+    }
+
     fn refresh_layout(&mut self, io: &mut Io<'_>) {
         if let Ok(s) = term::size(io.tty) {
             if s != self.ui.size {
@@ -2914,7 +2955,7 @@ impl App {
             }
             self.ui.size = s;
         }
-        self.ui.layout = ui::layout(self, Instant::now());
+        self.relayout(Instant::now());
         self.update_target(io);
     }
 
@@ -2980,7 +3021,7 @@ impl App {
                 self.ui.size.rows.saturating_sub(3),
             ));
         }
-        self.ui.layout = ui::layout(self, now);
+        self.relayout(now);
         if self.ui.precision.is_some()
             && let Some((col, _)) = self.ui.hover
         {
