@@ -609,7 +609,7 @@ fn timeline_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Vec<(String, Role)>
         }
     }
     if app.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue) {
-        let delay = app.media.sub_delay;
+        let delay = app.subtitle_delay();
         let hits = &app.nav.matches;
         let first = hits.partition_point(|t| t + delay < start);
         for &time in hits[first..].iter().take_while(|&&t| t + delay <= start + d) {
@@ -785,7 +785,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 ),
                 row(
                     "Delay",
-                    format!("{:+.1} s", app.media.sub_delay),
+                    format!("{:+.1} s", app.subtitle_delay()),
                     RowAction::SubDelay,
                     true,
                 ),
@@ -945,7 +945,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
 
 fn menu_title(kind: &MenuKind) -> &'static str {
     match kind {
-        MenuKind::Dialogue => "Dialogue   / filter",
+        MenuKind::Dialogue => "Dialogue   / filter   = sync here",
         MenuKind::Tracks => "Audio and subtitles",
         MenuKind::Episodes => "Episodes",
         MenuKind::Playlist(_) => "Playlist   J K move   d remove",
@@ -1010,7 +1010,7 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         for (offset, &at) in app.nav.matches.iter().skip(first).take(body).enumerate() {
             let i = first + offset;
             let focused = i == menu.cursor;
-            let time = clock((at + app.media.sub_delay).max(0.0));
+            let time = clock((at + app.subtitle_delay()).max(0.0));
             let prefix = format!("{} {time}  ", if focused { g.focus } else { " " });
             let room = (w as usize).saturating_sub(width(&prefix) + 2);
             let text = fit(app.nav.transcript.line(at, &app.nav.query), room, g.ell);

@@ -1237,6 +1237,8 @@ fn preview_and_dialogue_only_seek_on_commit() {
     wait_for_trace(&trace, "raw Esc", 1);
     let log = std::fs::read_to_string(&trace).unwrap();
     assert_eq!(log.lines().filter(|l| l.starts_with("seek ")).count(), 1, "{log}");
+    t.send(b"Dk=");
+    wait_for_trace(&trace, "set sub-delay 5.000", 1);
     t.send(b"p.ll\r");
     wait_for_trace(&trace, "seek ", 2);
     assert!(
@@ -1247,5 +1249,25 @@ fn preview_and_dialogue_only_seek_on_commit() {
     );
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rapid_subtitle_corrections_survive_immediate_quit() {
+    let dir = scratch("delay");
+    let (path, result) = manifest(&dir, &clip(30), r#","sub_delay":-1.7"#, None);
+    let mut t = Term::spawn(
+        "delay-tty",
+        true,
+        &["--session", path.to_str().unwrap()],
+        Stdio::null(),
+        &[],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("0:30", wait));
+    t.send(b" xxxzq");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    let out: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
+    assert_eq!(out["sub_delay"], -1.5);
     std::fs::remove_dir_all(dir).unwrap();
 }

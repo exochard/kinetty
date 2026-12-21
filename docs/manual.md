@@ -45,6 +45,8 @@ Click the picture to pause or scroll to change the volume. Hover over the timeli
 
 Press `D` to see the lines around the playhead. Type `/` and a phrase to filter, move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Image subtitles and text burned into the picture have no searchable cues.
 
+If a matching track is out of sync, pause at the first voice after a silence. Press D, select the line that should start there and press =. This shifts the whole track without seeking. Use z for earlier or x for later. The command :delay 0 restores the original timing. If the lines describe another scene throughout the episode, switch tracks or sources.
+
 Press `p` to preview. Move one timeline cell with `h` or `l`. Zoom in with `k` and out with `j`. Comma and period move by the nominal frame duration when available, so variable frame rates can give uneven steps. Enter seeks to the preview. Esc leaves playback alone. Pause first to keep the picture still while you look around.
 
 Press `v` at each end of a selection to start looping. A third press clears it. Use `y` for the preview or playback time and `Y` for both loop endpoints separated by a space. The player sends an OSC 52 request. Your terminal decides whether to allow it.

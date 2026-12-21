@@ -251,6 +251,7 @@ pub struct Ui {
     pub reveal_until: Option<Instant>,
     pub hover: Option<(u16, u16)>,
     pub scrub: Option<Scrub>,
+    pending_delay: Option<(u64, f64)>,
     pub pending_seek: Option<PendingSeek>,
     subtitle_position: u32,
     pub message: Option<Message>,
@@ -704,6 +705,7 @@ impl App {
                 reveal_until: Some(Instant::now() + Duration::from_secs(3)),
                 hover: None,
                 scrub: None,
+                pending_delay: None,
                 pending_seek: None,
                 subtitle_position: 100,
                 message: None,
@@ -852,7 +854,7 @@ impl App {
             reason,
             position: self.media.time,
             duration: self.media.duration,
-            sub_delay: self.media.sub_delay,
+            sub_delay: self.subtitle_delay(),
             quality: self.quality_pick.clone(),
             episode: self.episode_pick.clone(),
             marks: self.nav.changed.clone(),
@@ -1008,7 +1010,7 @@ impl App {
                 "position": pos,
                 "duration": self.media.duration,
                 "paused": self.media.paused,
-                "sub_delay": self.media.sub_delay,
+                "sub_delay": self.subtitle_delay(),
             });
             self.ctx.events.send(&ev);
         }
@@ -1214,6 +1216,11 @@ impl App {
                 true
             }
             EngineEvent::Reply { id, error } => {
+                if let Some((_, value)) = self.ui.pending_delay.take_if(|(request, _)| *request == id)
+                    && error.is_none()
+                {
+                    self.media.sub_delay = value;
+                }
                 PendingSeek::reply(&mut self.ui.pending_seek, id, error.is_none());
                 let skip = self
                     .auto_skip_seek
@@ -1326,7 +1333,7 @@ impl App {
             self.say(Tone::Info, e);
         } else if browse {
             self.open(MenuKind::Dialogue);
-            let now = self.shown_time().unwrap_or_default() - self.media.sub_delay;
+            let now = self.shown_time().unwrap_or_default() - self.subtitle_delay();
             if let Some(menu) = self.ui.menus.last_mut() {
                 menu.cursor = self
                     .nav
@@ -1340,7 +1347,7 @@ impl App {
     }
 
     fn jump_match(&mut self, backwards: bool) {
-        let delay = self.media.sub_delay;
+        let delay = self.subtitle_delay();
         if crate::dialogue::Source::selected(&self.engine) != self.nav.track || self.nav.matches.is_empty() {
             self.say(Tone::Info, "Search this subtitle track with /");
             return;
@@ -1659,8 +1666,8 @@ impl App {
             ActionId::Mute => self.async_cmd(&["cycle", "mute"]),
             ActionId::CycleAudio => self.cycle_track(TrackKind::Audio),
             ActionId::CycleSub => self.cycle_track(TrackKind::Sub),
-            ActionId::SubDelayDown => self.set_sub_delay(self.media.sub_delay - p.sub_delay_step * steps),
-            ActionId::SubDelayUp => self.set_sub_delay(self.media.sub_delay + p.sub_delay_step * steps),
+            ActionId::SubDelayDown => self.set_sub_delay(self.subtitle_delay() - p.sub_delay_step * steps),
+            ActionId::SubDelayUp => self.set_sub_delay(self.subtitle_delay() + p.sub_delay_step * steps),
             ActionId::ChapterPrev => self.chapter_step(false),
             ActionId::ChapterNext => self.chapter_step(true),
             ActionId::Previous => self.go(false),
@@ -1769,10 +1776,17 @@ impl App {
         self.reveal();
     }
 
+    // The next key or quit can arrive before mpv reports the previous change.
+    pub fn subtitle_delay(&self) -> f64 {
+        self.ui.pending_delay.map_or(self.media.sub_delay, |(_, v)| v)
+    }
+
     fn set_sub_delay(&mut self, v: f64) {
         let v = (v * 1000.0).round() / 1000.0;
-        self.set_prop("sub-delay", format!("{v:.3}"));
-        self.say(Tone::Info, format!("Subtitle delay {:+.1} s", v));
+        if let Some(id) = self.send_cmd(&["set", "sub-delay", &format!("{v:.3}")]) {
+            self.ui.pending_delay = Some((id, v));
+            self.say(Tone::Info, format!("Subtitle delay {v:+.3} s"));
+        }
     }
 
     fn set_speed(&mut self, v: f64) {
@@ -1808,7 +1822,7 @@ impl App {
                 format!("volume {:.0}%", a.apply(self.media.volume).clamp(0.0, 130.0)),
                 None,
             ),
-            Command::SubDelay(a) => (format!("subtitle delay {:+.2} s", a.apply(self.media.sub_delay)), None),
+            Command::SubDelay(a) => (format!("subtitle delay {:+.2} s", a.apply(self.subtitle_delay())), None),
             Command::Chapter(c) => {
                 let chapters = self.chapters();
                 let idx = match c {
@@ -1934,7 +1948,7 @@ impl App {
                 Ok(())
             }
             Command::SubDelay(a) => {
-                self.set_sub_delay(a.apply(self.media.sub_delay));
+                self.set_sub_delay(a.apply(self.subtitle_delay()));
                 Ok(())
             }
             Command::Chapter(_) => {
@@ -2214,6 +2228,14 @@ impl App {
             }
         };
         match k.code {
+            KeyCode::Char('=') if menu.kind == MenuKind::Dialogue => {
+                if crate::dialogue::Source::selected(&self.engine) != self.nav.track {
+                    self.say(Tone::Info, "Subtitle track changed");
+                } else if let (Some(now), Some(&cue)) = (self.shown_time(), self.nav.matches.get(menu.cursor)) {
+                    self.ui.menus.pop();
+                    self.set_sub_delay(now - cue);
+                }
+            }
             KeyCode::Char('/') if menu.kind == MenuKind::Dialogue => {
                 self.ui.searching = true;
                 self.ui.prompt = Some(Editor::default());
@@ -2322,7 +2344,7 @@ impl App {
             if crate::dialogue::Source::selected(&self.engine) != self.nav.track {
                 self.say(Tone::Info, "Subtitle track changed");
             } else if let Some(&t) = self.nav.matches.get(row) {
-                self.seek_to(t + self.media.sub_delay);
+                self.seek_to(t + self.subtitle_delay());
             }
             return;
         }
@@ -2348,7 +2370,7 @@ impl App {
             }
             ui::RowAction::SubDelay => {
                 let s = self.settings.playback.sub_delay_step;
-                self.set_sub_delay(self.media.sub_delay + if up { s } else { -s });
+                self.set_sub_delay(self.subtitle_delay() + if up { s } else { -s });
             }
             ui::RowAction::SubStyle => {
                 self.settings.subtitles.keep_ass_style = !self.settings.subtitles.keep_ass_style;
