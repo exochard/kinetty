@@ -26,6 +26,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `ui.rs`: `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
 - `actions.rs`: the action registry used by bindings, help and the config sample.
 - `command.rs`: `:` command parsing, completion and the line editor.
+- `playlist.rs`: standalone playlist snapshots, selection and edits through libmpv.
 - `config.rs`: settings layers (defaults, file, profile, command line), themes and key maps.
 - `session.rs`: the caller contract (manifest, events socket, result file).
 

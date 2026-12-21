@@ -347,6 +347,23 @@ fn plays_quits_and_leaves_the_terminal_as_found() {
     assert_eq!(t.stdout(), "", "stdout must stay clean for callers");
 }
 
+fn wait_for_trace(trace: &Path, event: &str, count: usize) {
+    let start = Instant::now();
+    while std::fs::read_to_string(trace)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with(event))
+        .count()
+        < count
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "missing {event} occurrence {count}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn separate_hovers_render_both_previews_with_one_decoder() {
     let dir = scratch("hover-trace");
@@ -362,25 +379,9 @@ fn separate_hovers_render_both_previews_with_one_decoder() {
     assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
     t.send(b" ");
     assert!(t.wait_for("AUSE", Duration::from_secs(5)));
-    let wait_for_trace = |event: &str, count: usize| {
-        let start = Instant::now();
-        while std::fs::read_to_string(&trace)
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| l.starts_with(event))
-            .count()
-            < count
-        {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "missing {event} on hover {count}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
     for (count, col) in [(1, 42), (2, 87)] {
         t.send(format!("\x1b[<35;{col};38M").as_bytes());
-        wait_for_trace("thumbnail ", count);
+        wait_for_trace(&trace, "thumbnail ", count);
         t.send(b"\x1b[<35;65;20M");
     }
     t.send(b"q");
@@ -903,5 +904,42 @@ fn report_checks_the_terminal_without_echoing_broken_config() {
     assert!(report.contains("1200x800 px") && report.contains("Direct"), "{report}");
     assert!(!report.contains("private-sentinel"));
     assert!(t.stderr().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn standalone_directory_playlist_can_be_edited_and_navigated() {
+    let dir = scratch("queue");
+    let trace = dir.join("trace.txt");
+    let media = dir.join("media");
+    std::fs::create_dir(&media).unwrap();
+    for (name, seconds) in [("alpha.mkv", 30), ("bravo.mkv", 10), ("charlie.mkv", 6)] {
+        std::os::unix::fs::symlink(clip(seconds), media.join(name)).unwrap();
+    }
+    let mut t = Term::spawn(
+        "playlist",
+        true,
+        &args(&[media.to_str().unwrap()]),
+        Stdio::null(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("\x1b_Ga=T", wait), "{}", t.output());
+    t.send(b" :ls\r");
+    assert!(t.wait_for("charlie.mkv", wait), "{}", t.output());
+    t.send(b"d");
+    assert!(t.wait_for("Keep the playing item", wait), "{}", t.output());
+    // Move bravo below charlie, remove it and play the new second entry.
+    t.send(b"jJdh:b 3\r");
+    wait_for_trace(&trace, "say no such playlist item", 1);
+    t.send(b":b 2\r");
+    wait_for_trace(&trace, "file loaded", 2);
+    t.send(b"50%");
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    let log = std::fs::read_to_string(trace).unwrap();
+    assert!(log.lines().any(|line| line == "seek 3.000 absolute"), "{log}");
+    assert_eq!(std::fs::read_dir(media).unwrap().count(), 3);
     std::fs::remove_dir_all(dir).unwrap();
 }

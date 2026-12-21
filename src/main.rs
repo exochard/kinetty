@@ -11,6 +11,7 @@ mod inspector;
 mod kitty;
 mod mpv;
 mod navigation;
+mod playlist;
 mod render;
 mod session;
 mod term;

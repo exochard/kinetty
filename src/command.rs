@@ -217,13 +217,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "episodes",
         short: "ls",
         usage: "ls",
-        help: "Browse episodes",
+        help: "Playlist or episodes",
     },
     CommandSpec {
         name: "buffer",
         short: "b",
         usage: "b 3",
-        help: "Go to an episode",
+        help: "Play item by number",
     },
     CommandSpec {
         name: "theme",

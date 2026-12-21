@@ -4,6 +4,8 @@ Watch video in a terminal that supports Kitty graphics. kinetty uses libmpv for 
 
 ```sh
 kinetty movie.mkv
+kinetty first.webm second.mp4
+kinetty ~/Videos/
 kinetty 'https://example.org/stream.m3u8'
 yt-dlp -o - URL | kinetty -
 kinetty --check          # terminal and libmpv, no media
@@ -43,7 +45,7 @@ Uninstalling is removing that file; settings live in `~/.config/kinetty/`.
 | ' then a–z | jump to a saved mark |
 | v | set loop start, set end, clear loop |
 | , . | step one frame backward or forward |
-| e | browse episodes supplied by the caller |
+| e | playlist or episode list |
 | a s | next audio track, next subtitles |
 | z x | subtitle delay |
 | [ ] | previous or next chapter |
@@ -87,6 +89,12 @@ A sign moves relative to the playhead. A clock time or percentage picks a positi
 :1x        :1.25x       :+0.1x
 :vol 80    :sd +0.2     :au jpn     :sub off
 ```
+
+Use `:ls` to browse files in playback order, including directories and playlists
+opened by mpv. Press `j` or `k` to select an item and Enter to play it. Move
+the selected item with `J` or `K`. Press `d` to remove a nonplaying item
+from the queue. Edits last for this run and leave files on disk untouched.
+Use `:b 3` to play the third item directly.
 
 With an episode list, `:ls` opens it and `:b 3` plays episode 3. Use `:n` for the next episode and `:N` for the previous one. Within an episode, `:ch 3` goes to chapter 3.
 

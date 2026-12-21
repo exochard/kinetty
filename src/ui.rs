@@ -597,6 +597,7 @@ pub enum RowAction {
     Theme,
     PickTheme,
     Episode(String),
+    PlayItem,
     Glyphs,
     Controls,
     Thumbnails,
@@ -657,6 +658,21 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             }
             rows
         }
+        MenuKind::Playlist(items) => items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let active = Some(i) == app.media.playlist_pos;
+                let mut r = row(
+                    format!("{}  {}", i + 1, item.label),
+                    if active { "playing" } else { "" },
+                    RowAction::PlayItem,
+                    false,
+                );
+                r.active = active;
+                r
+            })
+            .collect(),
         MenuKind::Episodes => app
             .ctx
             .episodes
@@ -862,6 +878,7 @@ fn menu_title(kind: &MenuKind) -> &'static str {
     match kind {
         MenuKind::Tracks => "Audio and subtitles",
         MenuKind::Episodes => "Episodes",
+        MenuKind::Playlist(_) => "Playlist   J K move   d remove",
         MenuKind::Themes => "Theme",
         MenuKind::Settings => "Settings",
         MenuKind::Quality => "Quality",
@@ -936,7 +953,8 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         } else {
             None
         };
-        let mark = if focused || r.active { g.focus } else { " " };
+        let marked = r.active && !matches!(menu.kind, MenuKind::Playlist(_));
+        let mark = if focused || marked { g.focus } else { " " };
         let value = if r.adjustable && focused {
             if g.ell {
                 format!("< {} >", r.value)

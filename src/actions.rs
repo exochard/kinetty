@@ -278,7 +278,7 @@ pub const ACTIONS: &[Spec] = &[
     Spec {
         id: ActionId::Episodes,
         name: "episodes",
-        help: "Browse episodes",
+        help: "Playlist or episodes",
         keys: &["e"],
     },
     Spec {

@@ -21,6 +21,7 @@ use crate::engine::{Chapter, Engine, EngineEvent, Prop, Track, TrackKind};
 use crate::kitty::{self, Frame, FramePixels, Transport};
 use crate::mpv::EndReason;
 use crate::navigation::Prefix;
+use crate::playlist::{self, Edit};
 use crate::render::{self, Renderer, Target};
 use crate::session::{EndKind, Events, Manifest, Outcome, Skip};
 use crate::term::{self, Out, TextSink};
@@ -192,6 +193,7 @@ impl Context {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuKind {
+    Playlist(Arc<[playlist::Item]>),
     Episodes,
     Themes,
     Tracks,
@@ -1082,6 +1084,7 @@ impl App {
                 true
             }
             EngineEvent::FileLoaded => {
+                crate::text::trace("file loaded");
                 self.nav = crate::navigation::Navigation {
                     marks: self.ctx.marks.clone(),
                     ..Default::default()
@@ -1423,6 +1426,23 @@ impl App {
     }
 
     fn open(&mut self, kind: MenuKind) {
+        let kind = if kind == MenuKind::Episodes && !self.ctx.is_session() {
+            if self
+                .ui
+                .menus
+                .last()
+                .is_some_and(|m| matches!(m.kind, MenuKind::Playlist(_)))
+            {
+                self.ui.menus.pop();
+                return;
+            }
+            match playlist::read(&self.engine) {
+                Ok(items) => MenuKind::Playlist(items.into()),
+                Err(e) => return self.say(Tone::Error, e),
+            }
+        } else {
+            kind
+        };
         if self.ui.menus.last().is_some_and(|m| m.kind == kind) {
             self.ui.menus.pop();
             return;
@@ -1431,7 +1451,7 @@ impl App {
         let cursor = ui::menu_rows(self, &kind)
             .iter()
             .position(|r| {
-                if matches!(kind, MenuKind::Themes | MenuKind::Episodes) {
+                if matches!(kind, MenuKind::Themes | MenuKind::Episodes | MenuKind::Playlist(_)) {
                     r.active
                 } else {
                     !r.heading
@@ -1506,7 +1526,7 @@ impl App {
             ActionId::Stats => self.open(MenuKind::Stats),
             ActionId::Help => self.open(MenuKind::Help),
             ActionId::Episodes => {
-                if self.ctx.episodes.is_empty() {
+                if self.ctx.is_session() && self.ctx.episodes.is_empty() {
                     self.say(Tone::Info, "No episodes supplied");
                 } else {
                     self.open(MenuKind::Episodes)
@@ -1635,6 +1655,10 @@ impl App {
                 }
             }
             Command::Profile(name) => (format!("profile {name}"), None),
+            Command::Episode(ep) if !self.ctx.is_session() => {
+                let index = playlist::index(&ep, self.media.playlist_count)?;
+                (format!("play item {}", index + 1), None)
+            }
             Command::Episode(ep) => {
                 let (_, title) = self
                     .ctx
@@ -1654,6 +1678,7 @@ impl App {
             },
             Command::Next => ("next item".into(), None),
             Command::Previous => ("previous item".into(), None),
+            Command::Open(Panel::Episodes) if !self.ctx.is_session() => ("open playlist".into(), None),
             Command::Open(Panel::Episodes) if self.ctx.episodes.is_empty() => return Err("No episodes supplied".into()),
             Command::Open(p) => (format!("open {p:?}").to_lowercase(), None),
             Command::FullTerminal => ("fill or fit".into(), None),
@@ -1741,6 +1766,9 @@ impl App {
                 self.skip();
                 Ok(())
             }
+            Command::Episode(ep) if !self.ctx.is_session() => playlist::index(&ep, self.media.playlist_count)
+                .and_then(|i| playlist::play(&self.engine, i))
+                .map_err(String::from),
             Command::Episode(ep) => {
                 self.pick_episode(ep);
                 Ok(())
@@ -1939,6 +1967,17 @@ impl App {
             }
         };
         match k.code {
+            KeyCode::Char(key @ ('J' | 'K' | 'd'))
+                if matches!(menu.kind, MenuKind::Playlist(_))
+                    && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let edit = match key {
+                    'J' => Edit::Down,
+                    'K' => Edit::Up,
+                    _ => Edit::Remove,
+                };
+                self.edit_playlist(menu.cursor, edit);
+            }
             KeyCode::Char('j') | KeyCode::Down => {
                 if let Some(m) = self.ui.menus.last_mut() {
                     if selectable {
@@ -1987,6 +2026,31 @@ impl App {
             }
         }
         true
+    }
+
+    fn edit_playlist(&mut self, index: usize, edit: Edit) {
+        let Some(menu) = self.ui.menus.last_mut() else { return };
+        let MenuKind::Playlist(items) = &menu.kind else { return };
+        let play = matches!(edit, Edit::Play);
+        match playlist::apply(&self.engine, items, index, edit) {
+            Ok(_) if play => {
+                self.ui.menus.pop();
+            }
+            Ok(cursor) => match playlist::read(&self.engine) {
+                Ok(updated) => {
+                    // Keys sent together can precede mpv's position and count events.
+                    self.media.playlist_count = updated.len();
+                    self.media.playlist_pos = playlist::position(&self.engine);
+                    menu.cursor = cursor.min(updated.len() - 1);
+                    menu.kind = MenuKind::Playlist(updated.into());
+                }
+                Err(e) => {
+                    self.ui.menus.pop();
+                    self.say(Tone::Error, e);
+                }
+            },
+            Err(e) => self.say(Tone::Error, e),
+        }
     }
 
     fn pick_episode(&mut self, ep: String) {
@@ -2083,6 +2147,7 @@ impl App {
                     self.settings.playback.auto_skip.push(kind);
                 }
             }
+            ui::RowAction::PlayItem => self.edit_playlist(row, Edit::Play),
             ui::RowAction::Episode(ep) => {
                 self.ui.menus.pop();
                 self.pick_episode(ep);
