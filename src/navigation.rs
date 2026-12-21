@@ -13,7 +13,7 @@ pub struct Navigation {
     pub track: Option<crate::dialogue::Source>,
     pub transcript: Transcript,
     pub loop_start: Option<f64>,
-    pub looping: bool,
+    pub loop_end: Option<f64>,
 }
 
 pub enum Prefix {

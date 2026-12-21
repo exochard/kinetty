@@ -36,7 +36,9 @@ kinetty --check
 | `3l` `35%` `gg` `G` | counts, percentages, beginning and end |
 | `Alt-h` `Alt-l` | jump back or forward through previous positions |
 | `j` `k` | volume |
+| `p` | preview a seek, zoom with `j` and `k`, press Enter to jump |
 | `D` | browse dialogue without leaving the picture |
+| `y` `Y` | copy a timestamp or loop endpoints through OSC 52 |
 | `/` `n` `N` | search the dialogue and step through matches |
 | `Ma` `'a` | set a mark, then jump back to it |
 | `v` | loop a section |

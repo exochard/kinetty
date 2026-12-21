@@ -254,7 +254,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
 
     if visible {
         // A fine rule for the timeline, split at chapters.
-        if !compact && app.settings.ui.timeline && app.media.can_seek() && cols >= 12 {
+        if !compact && (app.settings.ui.timeline || app.ui.precision.is_some()) && app.media.can_seek() && cols >= 12 {
             let bar = Rect::new(1, timeline_y, cols - 2, 1);
             l.bar = Some(bar);
             let spans = timeline_spans(app, bar.width as usize, t, g);
@@ -308,7 +308,10 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         let mut right: Vec<(Spans, Option<Hit>)> = Vec::new();
         if app.nav.loop_start.is_some() {
             right.push((
-                vec![((if app.nav.looping { "A–B" } else { "A…" }).into(), Role::Accent)],
+                vec![(
+                    (if app.nav.loop_end.is_some() { "A–B" } else { "A…" }).into(),
+                    Role::Accent,
+                )],
                 Some(Hit::Button(ActionId::Loop)),
             ));
         }
@@ -386,7 +389,12 @@ pub fn layout(app: &App, now: Instant) -> Layout {
             && let Some(ht) = l.time_at(hc, app.media.duration)
             && timeline_y > 0
         {
-            let ht = app.ui.scrub.map(|s| s.target).unwrap_or(ht);
+            let ht = app
+                .ui
+                .precision
+                .map(|p| p.cursor)
+                .or_else(|| app.ui.scrub.map(|s| s.target))
+                .unwrap_or(ht);
             let mut spans = vec![(format!(" {} ", clock(ht)), Role::Text)];
             if let Some(ch) = app.current_chapter_title(ht) {
                 spans.push((format!("{ch} "), Role::Muted));
@@ -452,6 +460,23 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         if hx > x + 2 {
             push(&mut l.items, hx, prompt_y, hint, None, false);
         }
+    } else if let Some(p) = app.ui.precision
+        && app.ui.message.is_none()
+    {
+        let label = format!("{}  {}×", crate::timeline::timestamp(p.cursor), p.zoom);
+        let hint = if cols >= 80 {
+            "  h/l move  j/k zoom  ,/. frame  Enter seek  Esc back"
+        } else {
+            "  h/l  j/k  ,/.  Enter  Esc"
+        };
+        push(
+            &mut l.items,
+            1,
+            prompt_y,
+            vec![(label, Role::Accent), (hint.into(), Role::Muted)],
+            None,
+            false,
+        );
     } else if visible || skip.is_some() || app.ui.message.is_some() {
         let row = if visible { prompt_y } else { rows - 1 };
         let mut left_end = 1;
@@ -541,13 +566,22 @@ pub fn key_label(k: &str) -> String {
 /// One cell per character: played, buffered, rest, with markers.
 fn timeline_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Vec<(String, Role)> {
     let d = app.media.duration.unwrap_or(1.0).max(0.001);
-    let col_of = |x: f64| crate::timeline::column_at(x, w, d);
+    let (start, d) = app.ui.precision.map_or((0., d), |p| p.window(d));
+    let inside = |x: f64| (start..=start + d).contains(&x);
+    let col_of = |x: f64| crate::timeline::column_at(x - start, w, d);
     let mut cells: Vec<(String, Role)> = Vec::with_capacity(w);
-    let head = col_of(t);
+    let head = col_of(app.ui.precision.map_or(t, |p| p.cursor));
     for i in 0..w {
-        let at = crate::timeline::time_at(i, w, d);
+        let at = start + crate::timeline::time_at(i, w, d);
         let buffered = app.media.cached.iter().any(|(a, b)| at >= *a && at <= *b);
-        let role = if i < head {
+        let role = if app
+            .nav
+            .loop_start
+            .zip(app.nav.loop_end)
+            .is_some_and(|(a, b)| at >= a && at <= b)
+        {
+            Role::Accent
+        } else if i < head {
             Role::Played
         } else if buffered {
             Role::Buffered
@@ -558,6 +592,9 @@ fn timeline_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Vec<(String, Role)>
         cells.push((glyph.to_string(), role));
     }
     for s in app.skip_ranges() {
+        if s.end < start || s.start > start + d {
+            continue;
+        }
         let (a, b) = (col_of(s.start), col_of(s.end));
         for c in cells.iter_mut().take(b + 1).skip(a) {
             if c.1 == Role::Rest || c.1 == Role::Buffered {
@@ -567,8 +604,26 @@ fn timeline_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Vec<(String, Role)>
     }
     for c in app.chapters().iter().skip(1) {
         let i = col_of(c.time);
-        if i != head {
+        if i != head && inside(c.time) {
             cells[i] = (g.marker.to_string(), Role::Marker);
+        }
+    }
+    if app.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue) {
+        let delay = app.media.sub_delay;
+        let hits = &app.nav.matches;
+        let first = hits.partition_point(|t| t + delay < start);
+        for &time in hits[first..].iter().take_while(|&&t| t + delay <= start + d) {
+            cells[col_of(time + delay)] = (g.marker.to_string(), Role::Accent);
+        }
+    }
+    for (&name, &time) in &app.nav.marks {
+        if inside(time) {
+            cells[col_of(time)] = (name.to_string(), Role::Marker);
+        }
+    }
+    for (name, time) in [("A", app.nav.loop_start), ("B", app.nav.loop_end)] {
+        if let Some(time) = time.filter(|t| inside(*t)) {
+            cells[col_of(time)] = (name.into(), Role::Accent);
         }
     }
     cells[head] = (g.handle.to_string(), Role::Handle);

@@ -21,7 +21,7 @@ pub struct Thumb {
 
 #[derive(Default)]
 struct Slot {
-    want: Mutex<Option<(f64, u32, u32)>>,
+    want: Mutex<Option<(f64, u32, u32, bool)>>,
     cond: Condvar,
 }
 
@@ -75,8 +75,8 @@ impl Thumbnailer {
     }
 
     /// Ask for a picture at `time`, replacing any earlier request.
-    pub fn request(&self, time: f64, width: u32, height: u32) {
-        *self.slot.want.lock().unwrap_or_else(|e| e.into_inner()) = Some((time, width, height));
+    pub fn request(&self, time: f64, width: u32, height: u32, exact: bool) {
+        *self.slot.want.lock().unwrap_or_else(|e| e.into_inner()) = Some((time, width, height, exact));
         self.slot.cond.notify_one();
     }
 
@@ -139,7 +139,7 @@ fn run<T: From<Thumb>>(
             }
             *guard
         };
-        let Some((time, w, h)) = want else { continue };
+        let Some((time, w, h, exact)) = want else { continue };
         let current = || *slot.want.lock().unwrap_or_else(|e| e.into_inner()) == want;
         let finish = || {
             let mut pending = slot.want.lock().unwrap_or_else(|e| e.into_inner());
@@ -150,7 +150,11 @@ fn run<T: From<Thumb>>(
             true
         };
         if mpv
-            .command(&["seek", &format!("{time:.3}"), "absolute+keyframes"])
+            .command(&[
+                "seek",
+                &format!("{time:.3}"),
+                if exact { "absolute+exact" } else { "absolute+keyframes" },
+            ])
             .is_err()
         {
             finish();

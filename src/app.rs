@@ -256,6 +256,7 @@ pub struct Ui {
     pub message: Option<Message>,
     pub full_terminal: bool,
     pub layout: Layout,
+    pub precision: Option<crate::timeline::Precision>,
     pub thumb_shown: Option<f64>,
     pub thumb_asked: Option<(f64, Instant)>,
     pub no_color: bool,
@@ -708,6 +709,7 @@ impl App {
                 message: None,
                 full_terminal: full,
                 layout: Layout::default(),
+                precision: None,
                 thumb_shown: None,
                 thumb_asked: None,
                 no_color,
@@ -751,7 +753,8 @@ impl App {
     }
 
     pub fn controls_visible(&self, now: Instant) -> bool {
-        let layered = self.nav.prefix.is_some()
+        let layered = self.ui.precision.is_some()
+            || self.nav.prefix.is_some()
             || self.ui.prompt.is_some()
             || !self.ui.menus.is_empty()
             || self.ui.scrub.is_some();
@@ -1128,6 +1131,7 @@ impl App {
                 crate::text::trace("file loaded");
                 self.dialogue = None;
                 self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
+                self.close_precision(io);
                 self.nav = crate::navigation::Navigation {
                     marks: self.ctx.marks.clone(),
                     ..Default::default()
@@ -1272,8 +1276,15 @@ impl App {
             return None;
         }
         let end = self.media.duration.unwrap_or(f64::MAX);
-        let t = crate::timeline::resolve(SeekTarget::Absolute(target), 0.0, end);
-        let id = self.send_cmd(&["seek", &format!("{t:.3}"), "absolute"])?;
+        let (t, mode) = if self.ui.precision.is_some() {
+            (target, "absolute+exact")
+        } else {
+            (
+                crate::timeline::resolve(SeekTarget::Absolute(target), 0.0, end),
+                "absolute",
+            )
+        };
+        let id = self.send_cmd(&["seek", &format!("{t:.3}"), mode])?;
         if let Some(from) = origin {
             self.nav.jumps.record(motion, from, t);
         }
@@ -1349,11 +1360,13 @@ impl App {
             self.say(Tone::Info, "This stream cannot loop");
             return;
         }
-        let Some(now) = self.shown_time() else { return };
-        if self.nav.looping {
+        let Some(now) = self.ui.precision.map(|p| p.cursor).or(self.shown_time()) else {
+            return;
+        };
+        if self.nav.loop_end.is_some() {
             self.set_prop("ab-loop-b", "no".into());
             self.set_prop("ab-loop-a", "no".into());
-            self.nav.looping = false;
+            self.nav.loop_end = None;
             self.nav.loop_start = None;
             self.say(Tone::Info, "Loop off");
         } else if let Some(a) = self.nav.loop_start {
@@ -1364,7 +1377,7 @@ impl App {
             }
             self.set_prop("ab-loop-a", a.to_string());
             self.set_prop("ab-loop-b", now.to_string());
-            self.nav.looping = true;
+            self.nav.loop_end = Some(now);
             self.seek_to(a);
             self.say(
                 Tone::Info,
@@ -1669,6 +1682,53 @@ impl App {
             }
             ActionId::Frame => self.async_cmd(&["frame-step"]),
             ActionId::BackFrame => self.async_cmd(&["frame-back-step"]),
+            ActionId::Precision => {
+                if self.ui.precision.is_some() {
+                    self.close_precision(io);
+                } else if self.media.can_seek() && self.media.duration.is_some_and(|d| d > 0.) {
+                    self.update_thumb(None, 0, io);
+                    self.ui.hover = None;
+                    self.ui.message = None;
+                    let step = self
+                        .engine
+                        .property("container-fps")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.)
+                        .map(f64::recip);
+                    self.ui.precision = Some(crate::timeline::Precision {
+                        cursor: self.shown_time().unwrap_or_default(),
+                        zoom: 1.,
+                        step,
+                    });
+                } else {
+                    self.say(Tone::Info, "Preview needs a seekable timeline");
+                }
+            }
+            ActionId::CopyTime | ActionId::CopyRange => {
+                use crate::timeline::timestamp;
+                use base64::Engine as _;
+                let value = if id == ActionId::CopyTime {
+                    self.ui.precision.map(|p| p.cursor).or(self.shown_time()).map(timestamp)
+                } else {
+                    self.nav
+                        .loop_start
+                        .zip(self.nav.loop_end)
+                        .map(|(a, b)| format!("{} {}", timestamp(a), timestamp(b)))
+                };
+                if let Some(value) = value {
+                    let data = base64::engine::general_purpose::STANDARD.encode(&value);
+                    if io
+                        .writer
+                        .sender()
+                        .send(Out::Text(format!("\x1b]52;c;{data}\x07").into_bytes()))
+                        .is_ok()
+                    {
+                        self.say(Tone::Info, format!("Copy requested · {value}"));
+                    }
+                } else {
+                    self.say(Tone::Info, "No timestamp or loop available");
+                }
+            }
             ActionId::Loop => self.loop_point(),
             ActionId::Dialogue => {
                 if self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue) {
@@ -1968,6 +2028,12 @@ impl App {
 
     // ---- keys ------------------------------------------------------------
 
+    fn close_precision(&mut self, io: &mut Io<'_>) {
+        self.ui.precision = None;
+        self.ui.hover = None;
+        self.update_thumb(None, 0, io);
+    }
+
     fn on_key(&mut self, k: KeyEvent, io: &mut Io<'_>) {
         crate::text::trace(&format!("raw {:?}", k.code));
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -1977,6 +2043,45 @@ impl App {
         }
         if ctrl && k.code == KeyCode::Char('z') {
             self.suspend(io);
+            return;
+        }
+        if let Some(mut p) = self.ui.precision {
+            let duration = self.media.duration.unwrap_or_default();
+            let cell = duration / p.zoom / f64::from(self.ui.size.cols.saturating_sub(3).max(1));
+            self.ui.message = None;
+            match k.code {
+                KeyCode::Esc => return self.close_precision(io),
+                KeyCode::Enter => {
+                    self.seek_to(p.cursor);
+                    return self.close_precision(io);
+                }
+                KeyCode::Char('h') | KeyCode::Left => p.shift(-cell, duration),
+                KeyCode::Char('l') | KeyCode::Right => p.shift(cell, duration),
+                KeyCode::Char('k') | KeyCode::Up => {
+                    p.zoom = (p.zoom * 2.).min((duration / p.step.unwrap_or(0.001)).max(1.))
+                }
+                KeyCode::Char('j') | KeyCode::Down => p.zoom = (p.zoom / 2.).max(1.),
+                KeyCode::Char(c @ (',' | '.')) => {
+                    if let Some(step) = p.step {
+                        p.shift(if c == ',' { -step } else { step }, duration)
+                    } else {
+                        self.say(Tone::Info, "Unknown frame rate");
+                    }
+                }
+                _ => {
+                    if let Some(id) = key_name(&k).and_then(|name| self.settings.keys.get(&name)) {
+                        if !matches!(
+                            id,
+                            ActionId::Precision | ActionId::CopyTime | ActionId::CopyRange | ActionId::Loop
+                        ) {
+                            self.close_precision(io);
+                        }
+                        self.run_action(id, io);
+                    }
+                    return;
+                }
+            }
+            self.ui.precision = Some(p);
             return;
         }
         if self.dialogue.is_some() {
@@ -2368,6 +2473,13 @@ impl App {
         if !self.settings.ui.mouse {
             return false;
         }
+        if self.ui.precision.is_some() {
+            if matches!(m.kind, MouseEventKind::Moved) {
+                return false;
+            }
+            self.close_precision(io);
+            return true;
+        }
         if !matches!(m.kind, MouseEventKind::Moved) {
             self.nav.prefix = None;
         }
@@ -2506,12 +2618,13 @@ impl App {
                 // Quantize so small moves reuse the picture in flight.
                 let dur = self.media.duration.unwrap_or(1.0);
                 let q = (dur / 400.0).max(1.0);
-                let t = (t / q).round() * q;
+                let exact = self.ui.precision.is_some();
+                let t = self.ui.precision.map_or_else(|| (t / q).round() * q, |p| p.cursor);
                 let asked = self.ui.thumb_asked.map(|a| a.0);
                 if asked != Some(t) {
                     let (w, h) = ui::thumb_size(self);
                     let Some(thumbs) = self.preview_worker() else { return };
-                    thumbs.request(t, w, h);
+                    thumbs.request(t, w, h, exact);
                     self.ui.thumb_asked = Some((t, Instant::now()));
                 }
             }
@@ -2638,7 +2751,20 @@ impl App {
             .as_ref()
             .filter(|_| !self.ui.searching)
             .and_then(|ed| Some((ed.text.clone(), self.preview(&ed.text).ok()?.1?)));
+        if let (Some(p), Some(d)) = (self.ui.precision, self.media.duration) {
+            let (start, span) = p.window(d);
+            self.ui.hover = Some((
+                1 + crate::timeline::column_at(p.cursor - start, self.ui.size.cols.saturating_sub(2).into(), span)
+                    as u16,
+                self.ui.size.rows.saturating_sub(3),
+            ));
+        }
         self.ui.layout = ui::layout(self, now);
+        if self.ui.precision.is_some()
+            && let Some((col, _)) = self.ui.hover
+        {
+            self.update_thumb(self.ui.layout.bar.map(|_| Hit::Timeline).as_ref(), col, io);
+        }
         // Respect explicit placement and authored ASS styling. Move only
         // default text captions, without changing the video viewport.
         if self.settings.subtitles.position.is_none()

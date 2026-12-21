@@ -53,6 +53,44 @@ pub fn resolve(target: SeekTarget, now: f64, duration: f64) -> f64 {
     .clamp(0.0, (duration - 0.5).max(0.0))
 }
 
+#[derive(Clone, Copy)]
+pub struct Precision {
+    pub cursor: f64,
+    pub zoom: f64,
+    pub step: Option<f64>,
+}
+
+impl Precision {
+    pub fn window(self, duration: f64) -> (f64, f64) {
+        let span = duration / self.zoom;
+        ((self.cursor - span / 2.).clamp(0., duration - span), span)
+    }
+    pub fn shift(&mut self, delta: f64, duration: f64) {
+        self.cursor = (self.cursor + delta).clamp(0., (duration - self.step.unwrap_or(0.001)).max(0.));
+    }
+}
+
+pub fn timestamp(t: f64) -> String {
+    let ms = (t * 1000.).round() as u64;
+    format!("{}.{:03}", crate::text::clock((ms / 1000) as f64), ms % 1000)
+}
+
+#[test]
+fn preview_window_and_clock_follow_media_edges() {
+    let mut p = Precision {
+        cursor: 0.,
+        zoom: 4.,
+        step: Some(0.04),
+    };
+    assert_eq!(p.window(60.), (0., 15.));
+    p.shift(30., 60.);
+    assert_eq!(p.window(60.), (22.5, 15.));
+    p.shift(60., 60.);
+    assert_eq!(p.window(60.), (45., 15.));
+    assert_eq!(timestamp(p.cursor), "0:59.960");
+    assert_eq!(timestamp(59.9999), "1:00.000");
+}
+
 pub fn time_at(column: usize, width: usize, duration: f64) -> f64 {
     duration * column as f64 / width.saturating_sub(1).max(1) as f64
 }

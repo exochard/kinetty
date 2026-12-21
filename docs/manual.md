@@ -16,6 +16,8 @@ Every key, command and setting. The [README](../README.md) covers installation.
 | m | mute |
 | D | browse dialogue in the selected track |
 | / | search dialogue |
+| p | preview a position without seeking |
+| y, Y | request a clipboard copy of the time or loop endpoints |
 | n N | next or previous dialogue match |
 | M then a–z | save the current time under a letter |
 | ' then a–z | jump to a saved mark |
@@ -42,6 +44,10 @@ in `[keys.playback]` keeps its assigned action.
 Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
 
 Press `D` to see the lines around the playhead. Type `/` and a phrase to filter, move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Image subtitles and text burned into the picture have no searchable cues.
+
+Press `p` to preview. Move one timeline cell with `h` or `l`. Zoom in with `k` and out with `j`. Comma and period move by the nominal frame duration when available, so variable frame rates can give uneven steps. Enter seeks to the preview. Esc leaves playback alone. Pause first to keep the picture still while you look around.
+
+Press `v` at each end of a selection to start looping. A third press clears it. Use `y` for the preview or playback time and `Y` for both loop endpoints separated by a space. The player sends an OSC 52 request. Your terminal decides whether to allow it.
 
 A program that launches the player through a session can receive changed marks in the result file when playback ends.
 

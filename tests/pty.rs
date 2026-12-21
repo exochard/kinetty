@@ -1173,7 +1173,7 @@ fn eof_forgets_the_clock_and_keeps_marks() {
 }
 
 #[test]
-fn embedded_dialogue_seeks_on_commit() {
+fn preview_and_dialogue_only_seek_on_commit() {
     let dir = scratch("embedded");
     let trace = dir.join("trace.txt");
     let sub = dir.join("talk.srt");
@@ -1218,6 +1218,22 @@ fn embedded_dialogue_seeks_on_commit() {
     assert!(t.wait_for("filter", wait));
     t.send(b"\r");
     wait_for_trace(&trace, "seek 9.000", 1);
+    t.send(b"pk.");
+    wait_for_trace(&trace, "thumbnail ", 1);
+    t.send(b"y");
+    assert!(t.wait_for("\x1b]52;c;", wait));
+    t.send(b"\x1b");
+    wait_for_trace(&trace, "raw Esc", 1);
+    let log = std::fs::read_to_string(&trace).unwrap();
+    assert_eq!(log.lines().filter(|l| l.starts_with("seek ")).count(), 1, "{log}");
+    t.send(b"p.ll\r");
+    wait_for_trace(&trace, "seek ", 2);
+    assert!(
+        std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .any(|l| l.starts_with("seek ") && l.ends_with(" absolute+exact"))
+    );
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
