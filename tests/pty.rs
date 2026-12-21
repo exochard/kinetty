@@ -76,6 +76,48 @@ fn termios(fd: &OwnedFd) -> (u32, u32, u32) {
     (t.c_iflag, t.c_oflag, t.c_lflag)
 }
 
+// Keep protocol headers and terminal text. Pixel payloads can contain
+// apparent key labels and dialogue counts, and dwarf the actual UI trace.
+#[derive(Default)]
+struct Capture {
+    graphics: bool,
+    pixels: bool,
+}
+
+impl Capture {
+    fn append(&mut self, out: &mut Vec<u8>, mut bytes: &[u8]) {
+        while let Some((&byte, rest)) = bytes.split_first() {
+            if self.pixels {
+                let Some(i) = bytes.iter().position(|&b| b == 0x1b) else {
+                    return;
+                };
+                self.pixels = false;
+                bytes = &bytes[i..];
+                continue;
+            }
+            out.push(byte);
+            if byte == 0x1b {
+                self.graphics = false;
+            } else if byte == b'G' && out.ends_with(b"\x1b_G") {
+                self.graphics = true;
+            } else if self.graphics && byte == b';' {
+                self.pixels = true;
+            }
+            bytes = rest;
+        }
+    }
+}
+
+#[test]
+fn split_pixels_never_satisfy_text_assertions() {
+    let mut trace = Vec::new();
+    let mut capture = Capture::default();
+    for byte in b"\x1b_Ga=T;ENG1/2\x1b\\\x1b_Gm=0;PAUSE\x1b\\real label" {
+        capture.append(&mut trace, &[*byte]);
+    }
+    assert_eq!(trace, b"\x1b_Ga=T;\x1b\\\x1b_Gm=0;\x1b\\real label");
+}
+
 impl Term {
     fn spawn(name: &str, kitty: bool, args: &[&str], stdin: Stdio, env: &[(&str, &str)]) -> Term {
         Self::spawn_with_output(name, kitty, args, stdin, Stdio::piped(), env)
@@ -133,13 +175,14 @@ impl Term {
             std::thread::spawn(move || {
                 let mut buf = [0u8; 65536];
                 let mut scanned = 0usize;
+                let mut capture = Capture::default();
                 loop {
                     let n = match reader.read(&mut buf) {
                         Ok(0) | Err(_) => return,
                         Ok(n) => n,
                     };
                     let mut o = out.lock().unwrap();
-                    o.extend_from_slice(&buf[..n]);
+                    capture.append(&mut o, &buf[..n]);
                     // Answer each new DA1 probe: graphics OK (no shm), then DA1.
                     let from = scanned.saturating_sub(2);
                     let probes = o[from..].windows(3).filter(|w| w == b"\x1b[c").count();

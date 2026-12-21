@@ -71,10 +71,7 @@ pub fn probe(tty: &mut File, allow_shm: bool) -> Result<Transport, ProbeError> {
     tty.flush().map_err(ProbeError::Io)?;
 
     let answer = read_until_da1(tty, Duration::from_millis(1500)).map_err(ProbeError::Io)?;
-    if let Some(frame) = shm {
-        // kitty unlinks objects it read; a refused query may leave it behind.
-        frame.unlink();
-    }
+    drop(shm);
     let text = String::from_utf8_lossy(&answer);
     if !text.contains("\x1b[?") {
         return Err(ProbeError::NoAnswer);
@@ -141,7 +138,8 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// A POSIX shared-memory object sized for one frame.
 pub struct SharedFrame {
-    pub name: String,
+    name: String,
+    sent: bool,
     fd: OwnedFd,
     len: usize,
 }
@@ -165,7 +163,12 @@ impl SharedFrame {
             unlink_name(&name);
             return Err(e);
         }
-        Ok(SharedFrame { name, fd, len })
+        Ok(SharedFrame {
+            name,
+            fd,
+            len,
+            sent: false,
+        })
     }
 
     pub fn map(&self) -> io::Result<Mapping> {
@@ -188,10 +191,13 @@ impl SharedFrame {
             len: self.len,
         })
     }
+}
 
-    /// Remove the name; used when a frame is dropped before kitty saw it.
-    pub fn unlink(self) {
-        unlink_name(&self.name);
+impl Drop for SharedFrame {
+    fn drop(&mut self) {
+        if !self.sent {
+            unlink_name(&self.name);
+        }
     }
 }
 
@@ -298,10 +304,11 @@ impl Frame {
         out.write_all(b"\x1b8")
     }
 
-    /// Release the shm name of a frame that was never sent.
-    pub fn discard(self) {
-        if let FramePixels::Shared(shm) = self.pixels {
-            shm.unlink();
+    /// After a successful flush the terminal needs the name until it maps
+    /// the frame. Kitty unlinks the object itself once it has read it.
+    pub fn sent(self) {
+        if let FramePixels::Shared(mut shm) = self.pixels {
+            shm.sent = true;
         }
     }
 }
@@ -328,6 +335,43 @@ pub fn make_opaque(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsent_shared_memory_is_unlinked_even_on_early_return() {
+        let frame = SharedFrame::create(4).unwrap();
+        let name = CString::new(frame.name.clone()).unwrap();
+        drop(frame);
+        // SAFETY: name is a NUL-terminated POSIX shared memory name.
+        let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
+        if fd >= 0 {
+            // SAFETY: the successful call returned a fresh descriptor.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+            unlink_name(name.to_str().unwrap());
+            panic!("unsent frame survived drop");
+        }
+        assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn flushed_frame_is_still_available_to_the_terminal() {
+        let shm = SharedFrame::create(4).unwrap();
+        let name = CString::new(shm.name.clone()).unwrap();
+        Frame {
+            width: 1,
+            height: 1,
+            pixels: FramePixels::Shared(shm),
+            place: Placement::default(),
+            z: -1,
+            image_id: 1,
+        }
+        .sent();
+        // SAFETY: name is NUL-terminated. Simulate Kitty opening and unlinking it.
+        let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
+        unlink_name(name.to_str().unwrap());
+        assert!(fd >= 0);
+        // SAFETY: the successful call returned a fresh descriptor.
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
 
     #[test]
     fn direct_frames_are_chunked_and_terminated() {

@@ -330,19 +330,10 @@ enum Fault {
 
 fn render_shared(ctx: &mut RenderContext, t: Target, stride: usize, len: usize) -> Result<FramePixels, Fault> {
     let shm = SharedFrame::create(len).map_err(|e| Fault::Memory(e.to_string()))?;
-    let mut map = match shm.map() {
-        Ok(m) => m,
-        Err(e) => {
-            shm.unlink();
-            return Err(Fault::Memory(e.to_string()));
-        }
-    };
+    let mut map = shm.map().map_err(|e| Fault::Memory(e.to_string()))?;
     let bytes = map.bytes();
-    if let Err(e) = ctx.render(t.width, t.height, stride, bytes) {
-        drop(map);
-        shm.unlink();
-        return Err(Fault::Render(e.to_string()));
-    }
+    ctx.render(t.width, t.height, stride, bytes)
+        .map_err(|e| Fault::Render(e.to_string()))?;
     finish_frame(bytes, t);
     drop(map);
     Ok(FramePixels::Shared(shm))

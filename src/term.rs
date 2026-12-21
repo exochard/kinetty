@@ -172,11 +172,9 @@ impl FrameSender {
         } else {
             &self.slots.thumb
         };
-        if let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(frame) {
-            if old.z < 0 {
-                self.slots.replaced.fetch_add(1, Ordering::Relaxed);
-            }
-            old.discard();
+        let old = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(frame);
+        if old.is_some_and(|f| f.z < 0) {
+            self.slots.replaced.fetch_add(1, Ordering::Relaxed);
         }
         if !self.slots.woken.swap(true, Ordering::SeqCst) {
             return self.tx.send(Out::Wake).is_ok();
@@ -286,25 +284,16 @@ fn write_loop(tty: File, rx: Receiver<Out>, slots: &Slots) {
             tty.flush()
         })();
         if written.is_err() {
-            for frame in frames {
-                frame.discard();
-            }
             return;
         }
-        if frames.iter().any(|frame| frame.z < 0) {
-            slots.written.fetch_add(1, Ordering::Relaxed);
+        for frame in frames {
+            if frame.z < 0 {
+                slots.written.fetch_add(1, Ordering::Relaxed);
+            }
+            frame.sent();
         }
         for s in syncs {
             let _ = s.send(());
-        }
-    }
-}
-
-impl Drop for Slots {
-    fn drop(&mut self) {
-        // Frames never written still own shared-memory names.
-        for f in self.take() {
-            f.discard();
         }
     }
 }
