@@ -57,7 +57,7 @@ impl Default for Ui {
             time: TimeFormat::ElapsedTotal,
             mouse: true,
             thumbnails: true,
-            full_terminal: true,
+            full_terminal: false,
             reduced_motion: false,
         }
     }
@@ -605,7 +605,7 @@ pub fn sample() -> String {
     out.push_str("# kinetty settings. Every key is optional.\n");
     out.push_str("# profile = \"cinema\"\n\n[ui]\n");
     out.push_str(&format!(
-        "controls = \"on-input\"   # on-input, always, hidden\nhide_after = {}\ntimeline = {}\nglyphs = \"unicode\"      # unicode, ascii\ntime = \"elapsed-total\"   # elapsed-total, elapsed-remaining\nmouse = {}\nthumbnails = {}\nfull_terminal = {}\nreduced_motion = {}\n\n",
+        "controls = \"on-input\"   # on-input, always, hidden\nhide_after = {}\ntimeline = {}\nglyphs = \"unicode\"      # unicode, ascii\ntime = \"elapsed-total\"   # elapsed-total, elapsed-remaining\nmouse = {}\nthumbnails = {}\nfull_terminal = {}      # true crops the picture to fill the terminal\nreduced_motion = {}\n\n",
         d.ui.hide_after, d.ui.timeline, d.ui.mouse, d.ui.thumbnails, d.ui.full_terminal, d.ui.reduced_motion
     ));
     out.push_str("[theme]\n# name = \"graphite\"       # a file in themes/\n");

@@ -120,7 +120,7 @@ On Linux, try `KINETTY_ANIME=1 kinetty episode.mkv` for slightly crisper lines. 
 
 Software decoding uses four threads below 4K. UHD and tracks with unknown dimensions use mpv’s automatic thread selection. Set `vd-lavc-threads` under `[engine.options]` to override this per-file choice.
 
-Playback fills the terminal by default. Controls appear over the video. Press `f` or double-click to show the entire frame without cropping. Set `full_terminal = false` under `[ui]` to start in fit mode.
+Playback fits the entire picture by default, keeping its aspect ratio as you resize. Controls overlay the terminal without reserving any video space. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
 
 Open `:theme` or choose Theme in settings. Preview palettes with `j` and `k`. Enter applies the highlighted theme for this session. Esc restores the previous one. To keep a theme across launches, put its name in `config.toml`.
 

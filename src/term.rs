@@ -266,15 +266,20 @@ fn write_loop(tty: File, rx: Receiver<Out>, slots: &Slots) {
         while let Ok(m) = rx.try_recv() {
             handle(m, &mut buf);
         }
-        let frames = slots.take();
+        let mut frames = slots.take();
         let written = (|| -> io::Result<()> {
-            for f in &frames {
+            for f in &mut frames {
+                // Pick the spare ID here, after the slot has coalesced frames.
+                // Alternating on the render thread could reuse the visible ID.
+                if f.z < 0 {
+                    let [a, b] = crate::render::VIDEO_IDS;
+                    f.image_id = if shown.video == Some(a) { b } else { a };
+                }
                 tty.write_all(&buf)?;
                 buf.clear();
                 f.encode(&mut tty)?;
                 if f.z < 0
                     && let Some(old) = shown.video.replace(f.image_id)
-                    && old != f.image_id
                 {
                     kitty::delete_image(&mut buf, old);
                 }
@@ -301,13 +306,18 @@ fn write_loop(tty: File, rx: Receiver<Out>, slots: &Slots) {
 /// A `Write` that hands ratatui's output to the writer thread in one piece
 /// per flush, so text never splits a graphics sequence.
 pub struct TextSink {
+    clear_text: bool,
     tx: Sender<Out>,
     buf: Vec<u8>,
 }
 
 impl TextSink {
     pub fn new(tx: Sender<Out>) -> Self {
-        TextSink { tx, buf: Vec::new() }
+        TextSink {
+            tx,
+            buf: Vec::new(),
+            clear_text: false,
+        }
     }
 }
 
@@ -317,8 +327,27 @@ impl Write for TextSink {
         Ok(data.len())
     }
     fn flush(&mut self) -> io::Result<()> {
+        // Ratatui flushes ED 2 separately on resize (twice on shrink).
+        // Kitty also removes images on ED 2. Erase only the text rows and
+        // present them together with the next overlay in one update.
+        if self.buf == b"\x1b[2J" {
+            self.buf.clear();
+            self.clear_text = true;
+            return Ok(());
+        }
         if !self.buf.is_empty() {
-            let chunk = std::mem::take(&mut self.buf);
+            let mut chunk = std::mem::take(&mut self.buf);
+            if std::mem::take(&mut self.clear_text) {
+                let (_, rows) = crossterm::terminal::size()?;
+                let mut overlay = b"\x1b[?2026h\x1b[H".to_vec();
+                for _ in 0..rows {
+                    overlay.extend_from_slice(b"\x1b[2K\x1b[B");
+                }
+                overlay.extend_from_slice(b"\x1b[H");
+                overlay.append(&mut chunk);
+                overlay.extend_from_slice(b"\x1b[?2026l");
+                chunk = overlay;
+            }
             self.tx
                 .send(Out::Text(chunk))
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer stopped"))?;

@@ -166,7 +166,6 @@ fn render_loop(
 ) {
     let mut signal = ctx.signal();
     let mut seen_gen = 0u64;
-    let mut flip = 0usize;
     let mut failures = 0u32;
     while !stop.load(Ordering::SeqCst) {
         signal.wait(Duration::from_millis(250));
@@ -254,14 +253,19 @@ fn render_loop(
             .render_us
             .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         stats.frames.fetch_add(1, Ordering::Relaxed);
-        flip ^= 1;
+        // A resize can finish while libmpv is still drawing the old size.
+        // Leave the displayed image in place until the new target is ready.
+        let latest = target.lock().unwrap_or_else(|e| e.into_inner()).0;
+        if (latest.width, latest.height, latest.place) != (t.width, t.height, t.place) {
+            continue;
+        }
         let frame = Frame {
             width: t.width,
             height: t.height,
             pixels,
             place: t.place,
             z: VIDEO_Z,
-            image_id: VIDEO_IDS[flip],
+            image_id: VIDEO_IDS[0],
         };
         if !out.put(frame) {
             break;

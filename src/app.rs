@@ -1469,6 +1469,14 @@ impl App {
     fn toggle_full(&mut self, io: &mut Io<'_>) {
         self.ui.full_terminal = !self.ui.full_terminal;
         self.set_prop("panscan", if self.ui.full_terminal { "1" } else { "0" }.into());
+        self.say(
+            Tone::Info,
+            if self.ui.full_terminal {
+                "Fill · crop to terminal"
+            } else {
+                "Fit · entire frame"
+            },
+        );
         self.refresh_layout(io);
     }
 
@@ -2414,6 +2422,10 @@ impl App {
 
     fn refresh_layout(&mut self, io: &mut Io<'_>) {
         if let Ok(s) = term::size(io.tty) {
+            if s != self.ui.size {
+                self.ui.hover = None;
+                self.update_thumb(None, 0, io);
+            }
             self.ui.size = s;
         }
         self.ui.layout = ui::layout(self, Instant::now());

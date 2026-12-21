@@ -322,9 +322,10 @@ fn paused_controls_show_only_contextual_actions() {
         "controls covered the picture with cell backgrounds"
     );
     // The test terminal is 1200x800. A 16:9 clip fits in 1200x675.
-    assert!(t.wait_for("s=1200,v=800,", Duration::from_secs(5)));
-    t.send(b"f");
     assert!(t.wait_for("s=1200,v=675,", Duration::from_secs(5)));
+    t.send(b"f");
+    assert!(t.wait_for("s=1200,v=800,", Duration::from_secs(5)));
+    assert!(t.wait_for("crop to terminal", Duration::from_secs(5)));
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
 }
@@ -942,4 +943,40 @@ fn standalone_directory_playlist_can_be_edited_and_navigated() {
     assert!(log.lines().any(|line| line == "seek 3.000 absolute"), "{log}");
     assert_eq!(std::fs::read_dir(media).unwrap().count(), 3);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn resizing_a_paused_picture_preserves_graphics_until_replacement() {
+    let source = clip(30);
+    let mut t = Term::spawn("resize", true, &args(&[&source]), Stdio::null(), &[]);
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("s=1200,v=675,", wait));
+    t.send(b" ");
+    assert!(t.wait_for("AUSE", wait));
+    let before = t.out.lock().unwrap().len();
+    for (cols, rows, width, height) in [(110, 66, 1100, 619), (204, 66, 2040, 1148), (80, 24, 800, 450)] {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: width,
+            ws_ypixel: rows * 20,
+        };
+        // SAFETY: the slave is open and ws points to a complete winsize.
+        assert_eq!(unsafe { libc::ioctl(t.slave.as_raw_fd(), libc::TIOCSWINSZ, &ws) }, 0);
+        assert!(
+            t.wait_for(&format!("s={width},v={height},"), wait),
+            "missing {width}x{height}"
+        );
+    }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    let trace = t.out.lock().unwrap();
+    let resized = String::from_utf8_lossy(&trace[before..]);
+    // Only the alternate screen teardown may erase all graphics.
+    assert_eq!(resized.matches("\x1b[2J").count(), 1);
+    assert!(resized.contains("\x1b[2K"));
+    assert_eq!(
+        resized.matches("\x1b[?2026h").count(),
+        resized.matches("\x1b[?2026l").count()
+    );
 }
