@@ -444,7 +444,15 @@ pub fn layout(app: &App, now: Instant) -> Layout {
     } else if visible || skip.is_some() || app.ui.message.is_some() {
         let row = if visible { prompt_y } else { rows - 1 };
         let mut left_end = 1;
-        if let Some(m) = &app.ui.message {
+        if let Some(prefix) = &app.nav.prefix {
+            use crate::navigation::Prefix;
+            let text = match prefix {
+                Prefix::Count(n) => n.to_string(),
+                Prefix::Beginning => "Beginning · press again".into(),
+                Prefix::Repeat => "Repeat · :".into(),
+            };
+            left_end = push(&mut l.items, 1, row, vec![(text, Role::Text)], None, false) + 2;
+        } else if let Some(m) = &app.ui.message {
             let role = if m.tone == Tone::Error {
                 Role::Danger
             } else {
@@ -806,6 +814,8 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 rows.push(row(spec.help, k.join(" "), RowAction::None, false));
             }
             rows.push(heading(""));
+            rows.push(row("Count before a step", "digits", RowAction::None, false));
+            rows.push(row("Search command history", "Ctrl-R", RowAction::None, false));
             rows.push(heading("Commands"));
             for c in crate::command::COMMANDS {
                 let usage = if app.settings.aliases.contains_key(c.short) {

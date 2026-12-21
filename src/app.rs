@@ -20,6 +20,7 @@ use crate::config::{self, Controls, Settings};
 use crate::engine::{Chapter, Engine, EngineEvent, Prop, Track, TrackKind};
 use crate::kitty::{self, Frame, FramePixels, Transport};
 use crate::mpv::EndReason;
+use crate::navigation::Prefix;
 use crate::render::{self, Renderer, Target};
 use crate::session::{EndKind, Events, Manifest, Outcome, Skip};
 use crate::term::{self, Out, TextSink};
@@ -238,6 +239,7 @@ pub struct Ui {
     pub size: term::Size,
     pub prompt: Option<Editor>,
     pub searching: bool,
+    last_command: Option<Command>,
     history: crate::navigation::History,
     /// Text and target the prompt's preview showed at the last draw.
     pub prompt_target: Option<(String, f64)>,
@@ -676,6 +678,7 @@ impl App {
                 size,
                 prompt: None,
                 searching: false,
+                last_command: None,
                 history: Default::default(),
                 prompt_target: None,
                 menus: Vec::new(),
@@ -728,7 +731,10 @@ impl App {
     }
 
     pub fn controls_visible(&self, now: Instant) -> bool {
-        let layered = self.ui.prompt.is_some() || !self.ui.menus.is_empty() || self.ui.scrub.is_some();
+        let layered = self.nav.prefix.is_some()
+            || self.ui.prompt.is_some()
+            || !self.ui.menus.is_empty()
+            || self.ui.scrub.is_some();
         match self.settings.ui.controls {
             Controls::Always => true,
             Controls::Hidden => layered,
@@ -1448,31 +1454,53 @@ impl App {
     }
 
     pub fn run_action(&mut self, id: ActionId, io: &mut Io<'_>) {
-        let p = self.settings.playback.clone();
+        let prefix = self.nav.prefix.take();
+        let count = match prefix {
+            Some(Prefix::Count(n)) => Some(n),
+            _ => None,
+        };
+        let p = &self.settings.playback;
+        let steps = f64::from(count.unwrap_or(1));
         match id {
+            ActionId::Beginning if matches!(prefix, Some(Prefix::Beginning)) => {
+                self.seek_to(0.0);
+            }
+            ActionId::Beginning => self.nav.prefix = Some(Prefix::Beginning),
+            ActionId::End => {
+                self.seek_to(self.media.duration.unwrap_or_default());
+            }
+            ActionId::Percent => match count {
+                Some(n @ 0..=100) => {
+                    self.seek_to(self.media.duration.unwrap_or_default() * f64::from(n) / 100.0);
+                }
+                _ => self.say(Tone::Error, "Enter a percentage from 0 to 100 before %"),
+            },
+            ActionId::Repeat => self.nav.prefix = Some(Prefix::Repeat),
             ActionId::TogglePause => self.async_cmd(&["cycle", "pause"]),
-            ActionId::SeekBack => self.seek_by(-p.seek),
-            ActionId::SeekForward => self.seek_by(p.seek),
-            ActionId::SeekBackLong => self.seek_by(-p.seek_long),
-            ActionId::SeekForwardLong => self.seek_by(p.seek_long),
-            ActionId::VolumeUp => {
-                self.set_prop("volume", format!("{}", (self.media.volume + p.volume_step).min(130.0)))
-            }
-            ActionId::VolumeDown => {
-                self.set_prop("volume", format!("{}", (self.media.volume - p.volume_step).max(0.0)))
-            }
+            ActionId::SeekBack => self.seek_by(-p.seek * steps),
+            ActionId::SeekForward => self.seek_by(p.seek * steps),
+            ActionId::SeekBackLong => self.seek_by(-p.seek_long * steps),
+            ActionId::SeekForwardLong => self.seek_by(p.seek_long * steps),
+            ActionId::VolumeUp => self.set_prop(
+                "volume",
+                format!("{}", (self.media.volume + p.volume_step * steps).min(130.0)),
+            ),
+            ActionId::VolumeDown => self.set_prop(
+                "volume",
+                format!("{}", (self.media.volume - p.volume_step * steps).max(0.0)),
+            ),
             ActionId::Mute => self.async_cmd(&["cycle", "mute"]),
             ActionId::CycleAudio => self.cycle_track(TrackKind::Audio),
             ActionId::CycleSub => self.cycle_track(TrackKind::Sub),
-            ActionId::SubDelayDown => self.set_sub_delay(self.media.sub_delay - p.sub_delay_step),
-            ActionId::SubDelayUp => self.set_sub_delay(self.media.sub_delay + p.sub_delay_step),
+            ActionId::SubDelayDown => self.set_sub_delay(self.media.sub_delay - p.sub_delay_step * steps),
+            ActionId::SubDelayUp => self.set_sub_delay(self.media.sub_delay + p.sub_delay_step * steps),
             ActionId::ChapterPrev => self.chapter_step(false),
             ActionId::ChapterNext => self.chapter_step(true),
             ActionId::Previous => self.go(false),
             ActionId::Next => self.go(true),
             ActionId::Skip => self.skip(),
-            ActionId::SpeedDown => self.set_speed(self.media.speed - p.speed_step),
-            ActionId::SpeedUp => self.set_speed(self.media.speed + p.speed_step),
+            ActionId::SpeedDown => self.set_speed(self.media.speed - p.speed_step * steps),
+            ActionId::SpeedUp => self.set_speed(self.media.speed + p.speed_step * steps),
             ActionId::SpeedReset => self.set_speed(1.0),
             ActionId::Tracks => self.open(MenuKind::Tracks),
             ActionId::Settings => self.open(MenuKind::Settings),
@@ -1540,7 +1568,7 @@ impl App {
 
     fn preview_command(&self, cmd: Command) -> Result<(String, Option<f64>), String> {
         let is_audio = matches!(cmd, Command::Audio(_));
-        let now = self.media.time.unwrap_or(0.0);
+        let now = self.shown_time().unwrap_or(0.0);
         Ok(match cmd {
             Command::Seek(t) => {
                 if !self.media.can_seek() {
@@ -1660,6 +1688,10 @@ impl App {
                 return;
             }
         };
+        self.execute(cmd, target.filter(|(text, _)| *text == ed.text).map(|(_, t)| t), io);
+    }
+
+    fn execute(&mut self, cmd: Command, target: Option<f64>, io: &mut Io<'_>) {
         let preview = match self.preview_command(cmd.clone()) {
             Ok((_, t)) => t,
             Err(e) => {
@@ -1668,7 +1700,8 @@ impl App {
             }
         };
         // Preserve the last displayed seek target when playback has moved on.
-        let shown = target.filter(|(text, _)| *text == ed.text).map(|(_, t)| t).or(preview);
+        let shown = target.or(preview);
+        let repeat = cmd.clone();
         let result = match cmd {
             Command::Seek(_) => {
                 // Commit the target the preview showed, not a recomputation.
@@ -1751,6 +1784,8 @@ impl App {
         };
         if let Err(e) = result {
             self.say(Tone::Error, e);
+        } else if !matches!(repeat, Command::Quit) {
+            self.ui.last_command = Some(repeat);
         }
     }
 
@@ -1814,8 +1849,33 @@ impl App {
         }
         let Some(name) = key_name(&k) else { return };
         crate::text::trace(&format!("key {name}"));
+        if !self.ui.menus.is_empty() {
+            self.nav.prefix = None;
+        } else if matches!(self.nav.prefix, Some(Prefix::Repeat)) && name == ":" {
+            self.nav.prefix = None;
+            if let Some(cmd) = self.ui.last_command.clone() {
+                self.execute(cmd, None, io);
+            } else {
+                self.say(Tone::Info, "No command to repeat");
+            }
+            return;
+        }
         if let Some(id) = self.settings.keys.get(&name) {
             self.run_action(id, io);
+        } else if self.ui.menus.is_empty()
+            && let Ok(digit) = name.parse::<u32>()
+        {
+            let n = match self.nav.prefix.take() {
+                Some(Prefix::Count(n)) => n,
+                _ => 0,
+            };
+            if let Some(value) = n.checked_mul(10).and_then(|n| n.checked_add(digit)) {
+                self.nav.prefix = Some(Prefix::Count(value));
+            } else {
+                self.say(Tone::Error, "Count too large");
+            }
+        } else {
+            self.nav.prefix = None;
         }
     }
 
@@ -1843,6 +1903,10 @@ impl App {
             KeyCode::Right => ed.right(),
             KeyCode::Home => ed.home(),
             KeyCode::End => ed.end(),
+            KeyCode::Char('r') if ctrl && !self.ui.searching => {
+                ed.text = self.ui.history.search_back(&ed.text);
+                ed.end();
+            }
             KeyCode::Char('w') if ctrl => ed.clear_word(),
             KeyCode::Char('u') if ctrl => *ed = Editor::default(),
             KeyCode::Char('a') if ctrl => ed.home(),
@@ -2083,6 +2147,9 @@ impl App {
     fn on_mouse(&mut self, m: MouseEvent, io: &mut Io<'_>) -> bool {
         if !self.settings.ui.mouse {
             return false;
+        }
+        if !matches!(m.kind, MouseEventKind::Moved) {
+            self.nav.prefix = None;
         }
         let (col, row) = (m.column, m.row);
         let was_visible = self.controls_visible(Instant::now());

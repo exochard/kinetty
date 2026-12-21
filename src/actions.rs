@@ -7,6 +7,10 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ActionId {
     TogglePause,
+    Beginning,
+    End,
+    Percent,
+    Repeat,
     SeekBack,
     SeekForward,
     SeekBackLong,
@@ -84,6 +88,30 @@ pub const ACTIONS: &[Spec] = &[
         name: "seek-forward-long",
         help: "Seek forward further",
         keys: &["L", "shift-right"],
+    },
+    Spec {
+        id: ActionId::Beginning,
+        name: "beginning",
+        help: "Beginning (press twice)",
+        keys: &["g"],
+    },
+    Spec {
+        id: ActionId::End,
+        name: "end",
+        help: "End",
+        keys: &["G"],
+    },
+    Spec {
+        id: ActionId::Percent,
+        name: "percent",
+        help: "Jump to percentage",
+        keys: &["%"],
+    },
+    Spec {
+        id: ActionId::Repeat,
+        name: "repeat",
+        help: "Repeat command (then :)",
+        keys: &["@"],
     },
     Spec {
         id: ActionId::VolumeUp,
@@ -190,7 +218,7 @@ pub const ACTIONS: &[Spec] = &[
     Spec {
         id: ActionId::Stats,
         name: "stats",
-        help: "Playback statistics",
+        help: "Playback inspector",
         keys: &["i"],
     },
     Spec {

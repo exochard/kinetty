@@ -4,6 +4,7 @@ use std::path::Path;
 
 #[derive(Default)]
 pub struct Navigation {
+    pub prefix: Option<Prefix>,
     pub marks: BTreeMap<char, f64>,
     pub changed: BTreeMap<char, f64>,
     pub mark_pending: Option<bool>,
@@ -12,6 +13,12 @@ pub struct Navigation {
     pub track: String,
     pub loop_start: Option<f64>,
     pub looping: bool,
+}
+
+pub enum Prefix {
+    Count(u32),
+    Beginning,
+    Repeat,
 }
 
 impl Navigation {
@@ -124,6 +131,24 @@ impl History {
             self.entries.push(line);
         }
     }
+    pub fn search_back(&mut self, line: &str) -> String {
+        if self
+            .cursor
+            .and_then(|i| self.entries.get(i))
+            .is_none_or(|entry| entry != line)
+        {
+            self.draft = line.into();
+            self.cursor = None;
+        }
+        let end = self.cursor.unwrap_or(self.entries.len());
+        if let Some(i) = self.entries[..end].iter().rposition(|s| s.contains(&self.draft)) {
+            self.cursor = Some(i);
+            self.entries[i].clone()
+        } else {
+            line.into()
+        }
+    }
+
     pub fn recall(&mut self, draft: &str, older: bool) -> String {
         if self.cursor.is_none() {
             self.draft = draft.into();
@@ -150,6 +175,17 @@ mod tests {
         };
         assert_eq!(nav.next(6.5, false), Some((1, 1.0)));
         assert_eq!(nav.next(1.0, true), Some((3, 6.5)));
+    }
+    #[test]
+    fn history_search_keeps_the_query_until_edited() {
+        let mut h = History::default();
+        for line in ["set vol=30", "pause", "vol 50"] {
+            h.record(line.into());
+        }
+        assert_eq!(h.search_back("vol"), "vol 50");
+        assert_eq!(h.search_back("vol 50"), "set vol=30");
+        assert_eq!(h.search_back("aus"), "pause");
+        assert_eq!(h.search_back("missing"), "missing");
     }
     #[test]
     fn history_preserves_draft() {

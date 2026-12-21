@@ -31,6 +31,9 @@ Uninstalling is removing that file; settings live in `~/.config/kinetty/`.
 | --- | --- |
 | Space | play or pause |
 | h l, ← → | seek 5 s; H L 60 s |
+| gg, G | beginning, end |
+| 35% | jump to 35 percent |
+| @: | repeat the last accepted command |
 | j k, ↓ ↑ | volume |
 | m | mute |
 | / | search the selected external subtitle file |
@@ -52,6 +55,11 @@ Uninstalling is removing that file; settings live in `~/.config/kinetty/`.
 | Esc | close the top layer |
 | q | quit |
 
+Prefix a step with a count. With the default bindings, `3l` seeks forward
+15 seconds and `2k` raises the volume by two steps. Counts also work with
+long seeks, speed and subtitle delay. Esc cancels a prefix. A digit bound
+in `[keys.playback]` keeps its assigned action.
+
 Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
 
 Search reads local VTT, SRT and ASS files on demand. Embedded and burned-in subtitles cannot be searched. A mark lasts for the current file. A program that launches the player can receive changed marks in the result file.
@@ -69,7 +77,7 @@ any wait inside libmpv. Player RSS excludes the terminal process.
 
 ## Commands
 
-`:` opens a command line with completion (Tab) and a live preview of what Enter will do. Enter closes the prompt and runs the command. If the command fails, the error appears on the same line. Esc cancels. Up and Down recall earlier commands and restore your draft.
+`:` opens a command line with completion (Tab) and a live preview of what Enter will do. Enter closes the prompt and runs the command. If the command fails, the error appears on the same line. Esc cancels. Up and Down recall earlier commands and restore your draft. Type part of a command and press Ctrl-R to search backward. Press it again for an older match. Repeating a relative seek with `@:` uses the current playback time.
 
 A sign moves relative to the playhead. A clock time or percentage picks a position. An `x` changes speed, so `:1x` always returns to the original rate.
 

@@ -794,3 +794,50 @@ fn plays_hls_from_a_local_server() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn counted_motions_repeat_history_and_custom_keys() {
+    let dir = scratch("motions-trace");
+    let trace = dir.join("trace.txt");
+    let media = clip(30);
+    let mut t = Term::spawn(
+        "motions",
+        true,
+        &args(&["--set", "keys.playback.7='mute'", &media]),
+        Stdio::null(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    t.send(b" ");
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b"gg2l50%3h7G101%");
+    assert!(t.wait_for("percentage from 0 to 100", Duration::from_secs(5)));
+    t.send(b":20%\r:bogus\r@:");
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b":+2\r");
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b"@:");
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b":20\x12\rq");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    let log = std::fs::read_to_string(&trace).unwrap();
+    let seeks: Vec<_> = log.lines().filter_map(|line| line.strip_prefix("seek ")).collect();
+    assert_eq!(
+        seeks,
+        [
+            "0.000 absolute",
+            "10.000 absolute",
+            "15.000 absolute",
+            "0.000 absolute",
+            "29.500 absolute",
+            "6.000 absolute",
+            "6.000 absolute",
+            "8.000 absolute",
+            "10.000 absolute",
+            "6.000 absolute"
+        ],
+        "{log}"
+    );
+    assert!(log.lines().any(|line| line == "cycle mute"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
