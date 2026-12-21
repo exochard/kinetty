@@ -1,9 +1,12 @@
 //! Extract a selected text track off the playback thread. The child can
 //! only read a local container and writes WebVTT into a private pipe.
-use crate::{mpv::Mpv, navigation::Transcript};
+use crate::cues::{Transcript, decode};
+use crate::mpv::Mpv;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -35,11 +38,18 @@ pub struct Load {
     pub query: String,
     pub browse: bool,
     child: Option<Child>,
-    reader: Option<JoinHandle<std::io::Result<Transcript>>>,
+    reader: Option<JoinHandle<std::io::Result<Option<Transcript>>>>,
+    done: Arc<AtomicBool>,
 }
 
 impl Load {
-    pub fn start(source: Source, query: String, browse: bool) -> Result<Self, &'static str> {
+    /// `wake` runs on the reader thread once the text is ready to collect.
+    pub fn start(
+        source: Source,
+        query: String,
+        browse: bool,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, &'static str> {
         let mut child = None;
         let mut input: Box<dyn Read + Send> = match &source {
             Source::Sidecar(path, _) => Box::new(std::fs::File::open(path).map_err(|_| "Cannot read subtitles")?),
@@ -77,14 +87,19 @@ impl Load {
             browse,
             child,
             reader: None,
+            done: Arc::default(),
         };
+        let done = load.done.clone();
         load.reader = Some(
             std::thread::Builder::new()
                 .name("dialogue".into())
                 .spawn(move || {
-                    let mut text = String::new();
-                    input.read_to_string(&mut text)?;
-                    Ok(Transcript::parse(&text))
+                    let mut bytes = Vec::new();
+                    let read = input.read_to_end(&mut bytes);
+                    let transcript = decode(bytes).map(|text| Transcript::parse(&text));
+                    done.store(true, Ordering::SeqCst);
+                    wake();
+                    read.map(|_| transcript)
                 })
                 .map_err(|_| "Cannot start subtitle reader")?,
         );
@@ -92,10 +107,10 @@ impl Load {
     }
 
     pub fn ready(&self) -> bool {
-        self.reader.as_ref().is_some_and(|r| r.is_finished())
+        self.done.load(Ordering::SeqCst)
     }
 
-    pub fn read(&mut self) -> Result<Transcript, &'static str> {
+    pub fn read(&mut self, mpv: &Mpv) -> Result<Transcript, &'static str> {
         let result = self
             .reader
             .take()
@@ -111,7 +126,14 @@ impl Load {
                 return Err("Cannot extract text from this track");
             }
         }
-        result.ok_or("Cannot read subtitles")
+        match result.ok_or("Cannot read subtitles")? {
+            Some(transcript) => Ok(transcript),
+            // mpv detected or was told the encoding when it opened the file.
+            None => mpv
+                .property("sub-lines")
+                .and_then(|lines| Transcript::from_mpv(&lines))
+                .ok_or("These subtitles are not UTF-8"),
+        }
     }
 }
 

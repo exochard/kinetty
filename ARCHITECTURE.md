@@ -22,7 +22,8 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `kitty.rs`: capability probe, shared-memory and direct frame transport.
 - `term.rs`: terminal modes (`Session`), size, the writer.
 - `dialogue.rs` reads local subtitles on a worker and owns the optional FFmpeg extraction process.
-- `navigation.rs` holds per-file marks and loop points. It reuses parsed subtitle cues until the track changes.
+- `cues.rs` parses SRT, WebVTT and ASS into rows with a start and an end. A row's index identifies it until the track changes.
+- `navigation.rs` holds per-file marks, loop points and the filtered cue list. It finds the line spoken at a given time.
 - `timeline.rs` maps media time to terminal columns and tracks jumps and pending seeks.
 - `schedule.rs` chooses the next redraw and wake-up deadlines.
 - `watch.rs` saves standalone local playback under the XDG state directory. Caller sessions bypass this store.

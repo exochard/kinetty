@@ -24,6 +24,7 @@ pub enum ActionId {
     CycleSub,
     SubDelayDown,
     SubDelayUp,
+    UndoDelay,
     ChapterPrev,
     ChapterNext,
     Previous,
@@ -172,6 +173,12 @@ pub const ACTIONS: &[Spec] = &[
         name: "sub-delay-up",
         help: "Subtitles later",
         keys: &["x"],
+    },
+    Spec {
+        id: ActionId::UndoDelay,
+        name: "undo-delay",
+        help: "Undo a subtitle delay change",
+        keys: &["u"],
     },
     Spec {
         id: ActionId::ChapterPrev,

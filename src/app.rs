@@ -34,6 +34,8 @@ pub enum AppEvent {
     InputClosed,
     Engine(EngineEvent),
     Thumb(Thumb),
+    /// The dialogue reader finished; the next tick collects its rows.
+    DialogueRead,
 }
 
 impl From<EngineEvent> for AppEvent {
@@ -217,6 +219,8 @@ pub struct Menu {
     pub preview: Option<config::Theme>,
     pub cursor: usize,
     pub scroll: usize,
+    /// The subtitle delay `=` offered for the focused line.
+    pub shift: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +256,9 @@ pub struct Ui {
     pub hover: Option<(u16, u16)>,
     pub scrub: Option<Scrub>,
     pending_delay: Option<(u64, f64)>,
+    earlier_delays: Vec<f64>,
+    /// The filter to return to when the one being typed is cancelled.
+    kept_filter: Option<String>,
     pub pending_seek: Option<PendingSeek>,
     subtitle_position: u32,
     pub message: Option<Message>,
@@ -706,6 +713,8 @@ impl App {
                 hover: None,
                 scrub: None,
                 pending_delay: None,
+                earlier_delays: Vec::new(),
+                kept_filter: None,
                 pending_seek: None,
                 subtitle_position: 100,
                 message: None,
@@ -931,7 +940,7 @@ impl App {
         {
             self.ui.message = None;
             if crate::dialogue::Source::selected(&self.engine).as_ref() == Some(&job.source) {
-                match job.read() {
+                match job.read(&self.engine) {
                     Ok(transcript) => {
                         self.nav.track = Some(job.source.clone());
                         self.nav.transcript = transcript;
@@ -1044,6 +1053,7 @@ impl App {
                 // Pasted text only ever edits; it never triggers bindings.
                 if let Some(ed) = self.ui.prompt.as_mut() {
                     ed.insert(&text);
+                    self.follow_filter();
                     true
                 } else {
                     false
@@ -1064,6 +1074,7 @@ impl App {
                 self.show_thumb(t, io);
                 false
             }
+            AppEvent::DialogueRead => false,
         }
     }
 
@@ -1317,7 +1328,9 @@ impl App {
         if self.nav.track.as_ref() == Some(&source) {
             self.filter_dialogue(&query, browse);
         } else {
-            match crate::dialogue::Load::start(source, query, browse) {
+            let tx = self.previews.tx.clone();
+            let wake = move || drop(tx.send(AppEvent::DialogueRead));
+            match crate::dialogue::Load::start(source, query, browse, wake) {
                 Ok(job) => {
                     self.dialogue = Some(job);
                     self.say(Tone::Info, "Reading dialogue…");
@@ -1329,36 +1342,68 @@ impl App {
 
     fn filter_dialogue(&mut self, query: &str, browse: bool) {
         self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
-        if let Err(e) = self.nav.filter(query) {
-            self.say(Tone::Info, e);
-        } else if browse {
+        self.nav.filter(query);
+        if browse {
             self.open(MenuKind::Dialogue);
-            let now = self.shown_time().unwrap_or_default() - self.subtitle_delay();
-            if let Some(menu) = self.ui.menus.last_mut() {
-                menu.cursor = self
-                    .nav
-                    .matches
-                    .partition_point(|&t| t < now)
-                    .min(self.nav.matches.len() - 1);
-            }
+            self.focus_spoken();
         } else {
             self.jump_match(false);
         }
     }
 
+    /// The playback time in the track's own clock.
+    fn cue_time(&self) -> f64 {
+        self.shown_time().unwrap_or_default() - self.subtitle_delay()
+    }
+
+    fn focus_spoken(&mut self) {
+        let cursor = self.nav.nearest(self.cue_time());
+        if let Some(menu) = self.ui.menus.last_mut() {
+            menu.cursor = cursor;
+            menu.shift = None;
+        }
+    }
+
+    /// Whether the list still belongs to the track on screen.
+    fn dialogue_is_current(&self) -> bool {
+        self.nav.track.is_some() && crate::dialogue::Source::selected(&self.engine) == self.nav.track
+    }
+
     fn jump_match(&mut self, backwards: bool) {
-        let delay = self.subtitle_delay();
-        if crate::dialogue::Source::selected(&self.engine) != self.nav.track || self.nav.matches.is_empty() {
+        if !self.dialogue_is_current() {
             self.say(Tone::Info, "Search this subtitle track with /");
             return;
         }
-        if let Some((i, t)) = self.nav.next(self.shown_time().unwrap_or_default() - delay, backwards)
-            && self.seek_to(t + delay).is_some()
-        {
+        let Some((i, t)) = self.nav.next(self.cue_time(), backwards) else {
+            self.say(Tone::Info, format!("No lines match {}", self.nav.query));
+            return;
+        };
+        if self.seek_to(t + self.subtitle_delay()).is_some() {
             self.say(
                 Tone::Info,
-                format!("/{}  {i}/{}", self.nav.query, self.nav.matches.len()),
+                format!("/{}  {}/{}", self.nav.query, i + 1, self.nav.matches.len()),
             );
+        }
+    }
+
+    /// `=` first shows the delay that would start the focused line at the
+    /// playhead; pressed again it applies exactly that.
+    fn sync_line(&mut self, entry: usize) {
+        if !self.dialogue_is_current() {
+            self.ui.menus.pop();
+            self.say(Tone::Info, "Subtitle track changed");
+            return;
+        }
+        let Some(delay) = self.shown_time().zip(self.nav.cue(entry)).map(|(now, c)| now - c.start) else {
+            return;
+        };
+        let Some(menu) = self.ui.menus.last_mut() else { return };
+        match menu.shift.take() {
+            None => menu.shift = Some(delay),
+            Some(offered) => {
+                self.ui.menus.pop();
+                self.set_sub_delay(offered);
+            }
         }
     }
 
@@ -1598,6 +1643,7 @@ impl App {
             kind,
             cursor,
             scroll: 0,
+            shift: None,
         });
     }
 
@@ -1668,6 +1714,14 @@ impl App {
             ActionId::CycleSub => self.cycle_track(TrackKind::Sub),
             ActionId::SubDelayDown => self.set_sub_delay(self.subtitle_delay() - p.sub_delay_step * steps),
             ActionId::SubDelayUp => self.set_sub_delay(self.subtitle_delay() + p.sub_delay_step * steps),
+            ActionId::UndoDelay => match self.ui.earlier_delays.pop() {
+                Some(v) => {
+                    let left = self.ui.earlier_delays.len();
+                    self.set_sub_delay(v);
+                    self.ui.earlier_delays.truncate(left);
+                }
+                None => self.say(Tone::Info, "No subtitle delay to undo"),
+            },
             ActionId::ChapterPrev => self.chapter_step(false),
             ActionId::ChapterNext => self.chapter_step(true),
             ActionId::Previous => self.go(false),
@@ -1783,8 +1837,10 @@ impl App {
 
     fn set_sub_delay(&mut self, v: f64) {
         let v = (v * 1000.0).round() / 1000.0;
+        let before = self.subtitle_delay();
         if let Some(id) = self.send_cmd(&["set", "sub-delay", &format!("{v:.3}")]) {
             self.ui.pending_delay = Some((id, v));
+            self.ui.earlier_delays.push(before);
             self.say(Tone::Info, format!("Subtitle delay {v:+.3} s"));
         }
     }
@@ -1898,12 +1954,24 @@ impl App {
         })
     }
 
+    /// The dialogue panel is open under whatever else is.
+    fn browsing(&self) -> bool {
+        self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue)
+    }
+
     fn submit(&mut self, io: &mut Io<'_>) {
         let Some(ed) = self.ui.prompt.take() else { return };
         let target = self.ui.prompt_target.take();
-        let browse = self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue);
-        if self.ui.searching && (browse || !ed.text.trim().is_empty()) {
-            self.dialogue(ed.text, browse);
+        if self.ui.searching && self.browsing() {
+            if self.nav.matches.is_empty() {
+                self.ui.prompt = Some(ed);
+            } else {
+                self.ui.kept_filter = None;
+            }
+            return;
+        }
+        if self.ui.searching && !ed.text.trim().is_empty() {
+            self.dialogue(ed.text, false);
             return;
         }
         if ed.text.trim().is_empty() {
@@ -2115,6 +2183,8 @@ impl App {
                         self.nav.marks.insert(c, t);
                         self.nav.changed.insert(c, t);
                         self.say(Tone::Info, format!("Mark {c} · {}", crate::text::clock(t)));
+                    } else {
+                        self.say(Tone::Info, "Waiting for media");
                     }
                 } else if let Some(&t) = self.nav.marks.get(&c) {
                     self.seek_to(t);
@@ -2198,6 +2268,26 @@ impl App {
             KeyCode::Char(c) if !ctrl => ed.insert(&c.to_string()),
             _ => {}
         }
+        self.follow_filter();
+    }
+
+    /// Narrow the open dialogue list to the phrase being typed.
+    fn follow_filter(&mut self) {
+        if !self.ui.searching || !self.browsing() {
+            return;
+        }
+        let query = match &self.ui.prompt {
+            Some(ed) => ed.text.trim().to_owned(),
+            None => match self.ui.kept_filter.take() {
+                Some(kept) => kept,
+                None => return,
+            },
+        };
+        if query != self.nav.query {
+            self.nav.filter(&query);
+            self.focus_spoken();
+            crate::text::trace(&format!("filter kept {}", self.nav.matches.len()));
+        }
     }
 
     /// Keys inside a menu. Returns false to let the key reach bindings.
@@ -2229,15 +2319,12 @@ impl App {
         };
         match k.code {
             KeyCode::Char('=') if menu.kind == MenuKind::Dialogue => {
-                if crate::dialogue::Source::selected(&self.engine) != self.nav.track {
-                    self.say(Tone::Info, "Subtitle track changed");
-                } else if let (Some(now), Some(&cue)) = (self.shown_time(), self.nav.matches.get(menu.cursor)) {
-                    self.ui.menus.pop();
-                    self.set_sub_delay(now - cue);
-                }
+                self.sync_line(menu.cursor);
+                return true;
             }
             KeyCode::Char('/') if menu.kind == MenuKind::Dialogue => {
                 self.ui.searching = true;
+                self.ui.kept_filter = Some(self.nav.query.clone());
                 self.ui.prompt = Some(Editor::default());
             }
             KeyCode::Char(key @ ('J' | 'K' | 'd'))
@@ -2287,6 +2374,9 @@ impl App {
                 self.ui.menus.pop();
             }
             _ => return false,
+        }
+        if let Some(m) = self.ui.menus.last_mut() {
+            m.shift = None;
         }
         if menu.kind == MenuKind::Themes
             && let Some(m) = self.ui.menus.last()
@@ -2340,10 +2430,11 @@ impl App {
         };
         let rows = ui::menu_rows(self, &menu.kind);
         if menu.kind == MenuKind::Dialogue {
-            self.ui.menus.pop();
-            if crate::dialogue::Source::selected(&self.engine) != self.nav.track {
+            if !self.dialogue_is_current() {
+                self.ui.menus.pop();
                 self.say(Tone::Info, "Subtitle track changed");
-            } else if let Some(&t) = self.nav.matches.get(row) {
+            } else if let Some(t) = self.nav.cue(row).map(|c| c.start) {
+                self.ui.menus.pop();
                 self.seek_to(t + self.subtitle_delay());
             }
             return;

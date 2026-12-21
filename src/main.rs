@@ -5,6 +5,7 @@ mod actions;
 mod app;
 mod command;
 mod config;
+mod cues;
 mod dialogue;
 mod engine;
 mod gl;

@@ -26,6 +26,7 @@ Every key, command and setting. The [README](../README.md) covers installation.
 | e | playlist or episode list |
 | a s | next audio track, next subtitles |
 | z x | subtitle delay |
+| u | undo a subtitle delay change |
 | [ ] | previous or next chapter |
 | < > | previous or next item |
 | Tab | skip the opening or ending under the play head |
@@ -43,9 +44,9 @@ in `[keys.playback]` keeps its assigned action.
 
 Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
 
-Press `D` to see the lines around the playhead. Type `/` and a phrase to filter, move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Image subtitles and text burned into the picture have no searchable cues.
+Press `D` to open the dialogue at the line being spoken, or at the next one during a silence. Type `/` and a phrase to narrow the list as you type. Enter keeps the filter and Esc brings back the previous one. Move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Files in an older encoding use the text mpv decoded, which needs a libmpv with the `sub-lines` property. Image subtitles and text burned into the picture have no searchable cues.
 
-If a matching track is out of sync, pause at the first voice after a silence. Press D, select the line that should start there and press =. This shifts the whole track without seeking. Use z for earlier or x for later. The command :delay 0 restores the original timing. If the lines describe another scene throughout the episode, switch tracks or sources.
+If a matching track is out of sync, pause at the first voice after a silence. Press D, select the line that should start there and press =. The heading shows the resulting delay. Press = again to apply it to the whole track, or move the cursor to withdraw it. Press u to go back. Use z for earlier or x for later. The command :delay 0 restores the original timing. If the lines describe another scene throughout the episode, switch tracks or sources.
 
 Press `p` to preview. Move one timeline cell with `h` or `l`. Zoom in with `k` and out with `j`. Comma and period move by the nominal frame duration when available, so variable frame rates can give uneven steps. Enter seeks to the preview. Esc leaves playback alone. Pause first to keep the picture still while you look around.
 

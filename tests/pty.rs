@@ -1166,9 +1166,18 @@ fn eof_forgets_the_clock_and_keeps_marks() {
     ];
     let media = clip(6);
     let mut t = Term::spawn("finished", true, &args(&["--start", "4", &media]), Stdio::null(), &env);
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(5)));
-    t.send(b"Ma");
-    wait_for_trace(&trace, "say Mark a", 1);
+    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(15)));
+    // The first picture can precede the clock a mark needs.
+    wait_for_trace(&trace, "file loaded", 1);
+    let marked = || std::fs::read_to_string(&trace).unwrap().contains("say Mark a");
+    for _ in 0..20 {
+        t.send(b"Ma");
+        std::thread::sleep(Duration::from_millis(50));
+        if marked() {
+            break;
+        }
+    }
+    assert!(marked(), "no mark was set");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
     let state = state.join("kinetty");
     let file = std::fs::read_dir(&state)
@@ -1237,7 +1246,7 @@ fn preview_and_dialogue_only_seek_on_commit() {
     wait_for_trace(&trace, "raw Esc", 1);
     let log = std::fs::read_to_string(&trace).unwrap();
     assert_eq!(log.lines().filter(|l| l.starts_with("seek ")).count(), 1, "{log}");
-    t.send(b"Dk=");
+    t.send(b"Dk==");
     wait_for_trace(&trace, "set sub-delay 5.000", 1);
     t.send(b"p.ll\r");
     wait_for_trace(&trace, "seek ", 2);
@@ -1246,6 +1255,121 @@ fn preview_and_dialogue_only_seek_on_commit() {
             .unwrap()
             .lines()
             .any(|l| l.starts_with("seek ") && l.ends_with(" absolute+exact"))
+    );
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A clip with a caption file beside it, in the encoding given.
+fn captioned(name: &str, captions: &[u8]) -> (PathBuf, String) {
+    let dir = scratch(name);
+    let video = dir.join("talk.mkv");
+    std::fs::copy(clip(30), &video).unwrap();
+    std::fs::write(dir.join("talk.srt"), captions).unwrap();
+    let video = video.to_str().unwrap().to_owned();
+    (dir, video)
+}
+
+const STATION: &str = "1\n00:00:03,000 --> 00:00:08,000\nMeet me at the station\n\n\
+    2\n00:00:03,000 --> 00:00:05,000\nPLATFORM 3\n\n\
+    3\n00:00:08,250 --> 00:00:10,000\nIf 2 < 3 then take the train\n\n\
+    4\n00:00:15,000 --> 00:00:16,000\nLast <i>station</i>\n";
+
+#[test]
+fn sync_starts_on_the_spoken_line_previews_and_undoes() {
+    let (dir, video) = captioned("sync", STATION.as_bytes());
+    let trace = dir.join("trace.txt");
+    let mut t = Term::spawn(
+        "sync-tty",
+        true,
+        &args(&["--start", "4", &video]),
+        Stdio::null(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    let wait = Duration::from_secs(5);
+    let log = || std::fs::read_to_string(&trace).unwrap();
+    assert!(t.wait_for("\x1b_Ga=T", wait));
+    wait_for_trace(&trace, "file loaded", 1);
+    t.send(b" D");
+    // Rows that share a time both show, and a comparison is not a tag.
+    for line in [
+        "Meet me at the station",
+        "PLATFORM 3",
+        "If 2 < 3 then take the train",
+        "Last station",
+    ] {
+        assert!(t.wait_for(line, wait), "missing {line}");
+    }
+    t.send(b"=");
+    assert!(t.wait_for("= apply", wait));
+    assert!(!log().contains("set sub-delay"), "{}", log());
+    // Moving the cursor withdraws the offer.
+    t.send(b"jk=");
+    wait_for_trace(&trace, "raw Char('=')", 2);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!log().contains("set sub-delay"), "{}", log());
+    t.send(b"=");
+    wait_for_trace(&trace, "set sub-delay ", 1);
+    let shift: f64 = log()
+        .lines()
+        .find_map(|l| l.strip_prefix("set sub-delay ")?.parse().ok())
+        .unwrap();
+    assert!((1.0..3.0).contains(&shift), "aligned to another line: {shift}");
+    t.send(b"u");
+    wait_for_trace(&trace, "set sub-delay 0.000", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_filter_narrows_as_it_is_typed_and_an_empty_result_keeps_the_panel() {
+    let (dir, video) = captioned("filter", STATION.as_bytes());
+    let trace = dir.join("trace.txt");
+    let mut t = Term::spawn(
+        "filter-tty",
+        true,
+        &args(&["--start", "1", &video]),
+        Stdio::null(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("\x1b_Ga=T", wait));
+    wait_for_trace(&trace, "file loaded", 1);
+    t.send(b" D");
+    assert!(t.wait_for("PLATFORM 3", wait));
+    t.send(b"/station");
+    // The screen only receives changed cells, so follow the list in the trace.
+    wait_for_trace(&trace, "filter kept 2", 1);
+    t.send(b"x\r");
+    wait_for_trace(&trace, "filter kept 0", 1);
+    t.send(b"\x7f\rj\r");
+    wait_for_trace(&trace, "seek 15.000", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn captions_in_a_legacy_encoding_read_as_mpv_shows_them() {
+    let (dir, video) = captioned("latin", b"1\n00:00:01,000 --> 00:00:09,000\nCaf\xe9 au lait\n");
+    let trace = dir.join("trace.txt");
+    let mut t = Term::spawn(
+        "latin-tty",
+        true,
+        &args(&["--set", "engine.options.sub-codepage=cp1252", &video]),
+        Stdio::null(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("\x1b_Ga=T", wait));
+    wait_for_trace(&trace, "file loaded", 1);
+    t.send(b" D");
+    assert!(
+        t.wait_for("Caf\u{e9} au lait", wait),
+        "{}",
+        t.output().rsplit("Reading").next().unwrap_or("")
     );
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));

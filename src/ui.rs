@@ -610,10 +610,10 @@ fn timeline_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Vec<(String, Role)>
     }
     if app.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue) {
         let delay = app.subtitle_delay();
-        let hits = &app.nav.matches;
-        let first = hits.partition_point(|t| t + delay < start);
-        for &time in hits[first..].iter().take_while(|&&t| t + delay <= start + d) {
-            cells[col_of(time + delay)] = (if g.ell { '|' } else { '│' }, Role::Accent);
+        for cue in (0..app.nav.matches.len()).filter_map(|i| app.nav.cue(i)) {
+            if inside(cue.start + delay) {
+                cells[col_of(cue.start + delay)] = (if g.ell { '|' } else { '│' }, Role::Accent);
+            }
         }
     }
     for (&name, &time) in &app.nav.marks {
@@ -943,9 +943,22 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
     }
 }
 
+fn dialogue_title(app: &App, menu: &crate::app::Menu) -> String {
+    if let Some(shift) = menu.shift {
+        return format!("Delay {shift:+.3} s   = apply");
+    }
+    if app.nav.query.is_empty() && app.ui.prompt.is_none() {
+        return "Dialogue   / filter   = sync here".into();
+    }
+    match app.nav.matches.len() {
+        0 => "Dialogue".into(),
+        n => format!("Dialogue   {} of {n}", menu.cursor + 1),
+    }
+}
+
 fn menu_title(kind: &MenuKind) -> &'static str {
     match kind {
-        MenuKind::Dialogue => "Dialogue   / filter   = sync here",
+        MenuKind::Dialogue => "Dialogue",
         MenuKind::Tracks => "Audio and subtitles",
         MenuKind::Episodes => "Episodes",
         MenuKind::Playlist(_) => "Playlist   J K move   d remove",
@@ -967,7 +980,8 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
     }
     let max_body = bottom.saturating_sub(4) as usize;
     let total = if menu.kind == MenuKind::Dialogue {
-        app.nav.matches.len()
+        // An empty result still takes a row to say so.
+        app.nav.matches.len().max(1)
     } else {
         rows.len()
     };
@@ -984,7 +998,12 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         hit: Some(Hit::Panel),
         panel: false,
     });
-    let title = fit(menu_title(&menu.kind), (w - 10) as usize, g.ell);
+    let title = if menu.kind == MenuKind::Dialogue {
+        dialogue_title(app, menu)
+    } else {
+        menu_title(&menu.kind).into()
+    };
+    let title = fit(&title, (w - 10) as usize, g.ell);
     let fill = (w as usize).saturating_sub(width(&title) + 7);
     l.items.push(Item {
         rect: Rect::new(x, y, w, 1),
@@ -1007,18 +1026,23 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
     }
     if menu.kind == MenuKind::Dialogue {
         first = menu.cursor.saturating_sub(body / 2).min(total.saturating_sub(body));
-        for (offset, &at) in app.nav.matches.iter().skip(first).take(body).enumerate() {
-            let i = first + offset;
+        if app.nav.matches.is_empty() {
+            let none = vec![("No lines match".into(), Role::Muted)];
+            push(&mut l.items, x + 3, y + 1, none, None, false);
+            return;
+        }
+        for i in first..first + body {
+            let Some(cue) = app.nav.cue(i) else { break };
             let focused = i == menu.cursor;
-            let time = clock((at + app.subtitle_delay()).max(0.0));
+            let time = clock((cue.start + app.subtitle_delay()).max(0.0));
             let prefix = format!("{} {time}  ", if focused { g.focus } else { " " });
             let room = (w as usize).saturating_sub(width(&prefix) + 2);
-            let text = fit(app.nav.transcript.line(at, &app.nav.query), room, g.ell);
+            let text = fit(&cue.text, room, g.ell);
             let role = if focused { Role::Selected } else { Role::Text };
             push(
                 &mut l.items,
                 x + 1,
-                y + 1 + offset as u16,
+                y + 1 + (i - first) as u16,
                 vec![
                     (prefix, if focused { role } else { Role::Accent }),
                     (text.clone(), role),

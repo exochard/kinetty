@@ -1,4 +1,5 @@
 //! Per-file navigation. Read the selected text track only when a search runs.
+use crate::cues::{Cue, Transcript};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -8,7 +9,8 @@ pub struct Navigation {
     pub marks: BTreeMap<char, f64>,
     pub changed: BTreeMap<char, f64>,
     pub mark_pending: Option<bool>,
-    pub matches: Vec<f64>,
+    /// Transcript rows the filter kept, in time order.
+    pub matches: Vec<usize>,
     pub query: String,
     pub track: Option<crate::dialogue::Source>,
     pub transcript: Transcript,
@@ -23,123 +25,50 @@ pub enum Prefix {
 }
 
 impl Navigation {
-    pub fn filter(&mut self, query: &str) -> Result<(), String> {
-        self.query = query.trim().to_lowercase();
+    pub fn filter(&mut self, query: &str) {
+        self.query = query.trim().to_owned();
         self.matches = self.transcript.find(&self.query);
-        if self.matches.is_empty() {
-            return Err("No matching dialogue".into());
-        }
-        Ok(())
     }
 
+    /// The cue behind an entry of the filtered list.
+    pub fn cue(&self, entry: usize) -> Option<&Cue> {
+        self.transcript.get(*self.matches.get(entry)?)
+    }
+
+    fn starts_before(&self, limit: impl Fn(f64) -> bool) -> usize {
+        self.matches
+            .partition_point(|&row| self.transcript.get(row).is_some_and(|c| limit(c.start)))
+    }
+
+    /// The entry spoken at `now`. In a silence, the next one.
+    pub fn nearest(&self, now: f64) -> usize {
+        let after = self.starts_before(|t| t <= now);
+        let spoken = |i: &usize| self.cue(*i).is_some_and(|c| c.end > now);
+        let Some(last) = (0..after).rev().find(spoken) else {
+            return after.min(self.matches.len().saturating_sub(1));
+        };
+        // Rows that begin together read from the first.
+        let start = self.cue(last).map(|c| c.start);
+        (0..=last)
+            .rev()
+            .take_while(|&i| self.cue(i).map(|c| c.start) == start)
+            .filter(spoken)
+            .last()
+            .unwrap_or(last)
+    }
+
+    /// The next entry that begins at another time, wrapping at the ends.
     pub fn next(&self, now: f64, backwards: bool) -> Option<(usize, f64)> {
         let n = self.matches.len();
         if n == 0 {
             return None;
         }
         let i = if backwards {
-            self.matches
-                .partition_point(|&t| t < now)
-                .checked_sub(1)
-                .unwrap_or(n - 1)
+            self.starts_before(|t| t < now).checked_sub(1).unwrap_or(n - 1)
         } else {
-            self.matches.partition_point(|&t| t <= now) % n
+            self.starts_before(|t| t <= now) % n
         };
-        Some((i + 1, self.matches[i]))
-    }
-}
-
-fn timestamp(s: &str) -> Option<f64> {
-    let mut time = 0.0;
-    for field in s.trim().replace(',', ".").split(':') {
-        time = time * 60.0 + field.parse::<f64>().ok()?;
-    }
-    (time.is_finite() && time >= 0.0).then_some(time)
-}
-
-fn plain(text: &str) -> String {
-    let mut end = None;
-    text.chars()
-        .filter(|&c| {
-            if let Some(close) = end {
-                if c == close {
-                    end = None;
-                }
-                return false;
-            }
-            end = match c {
-                '<' => Some('>'),
-                '{' => Some('}'),
-                _ => None,
-            };
-            end.is_none()
-        })
-        .collect::<String>()
-        .replace("\\N", " ")
-        .replace("\\n", " ")
-}
-
-struct Cue {
-    start: f64,
-    text: String,
-}
-
-#[derive(Default)]
-pub struct Transcript {
-    cues: Vec<Cue>,
-}
-
-impl Transcript {
-    pub fn parse(text: &str) -> Self {
-        let mut cues = Vec::new();
-        let mut lines = text.lines();
-        while let Some(line) = lines.next() {
-            if let Some(row) = line.strip_prefix("Dialogue:") {
-                let mut fields = row.splitn(10, ',');
-                if let Some(start) = fields.nth(1).and_then(timestamp)
-                    && let Some(body) = fields.nth(7)
-                {
-                    cues.push(Cue {
-                        start,
-                        text: crate::text::clean(&plain(body)),
-                    });
-                }
-            } else if let Some((start, _)) = line.split_once("-->")
-                && let Some(start) = timestamp(start)
-            {
-                let body = lines
-                    .by_ref()
-                    .take_while(|l| !l.trim().is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                cues.push(Cue {
-                    start,
-                    text: crate::text::clean(&plain(&body)),
-                });
-            }
-        }
-        cues.sort_by(|a, b| a.start.total_cmp(&b.start));
-        Self { cues }
-    }
-
-    pub fn line(&self, time: f64, query: &str) -> &str {
-        let start = self.cues.partition_point(|cue| cue.start < time);
-        self.cues[start..]
-            .iter()
-            .take_while(|c| c.start == time)
-            .find(|c| c.text.to_lowercase().contains(query))
-            .map_or("", |c| &c.text)
-    }
-
-    fn find(&self, query: &str) -> Vec<f64> {
-        let mut hits: Vec<_> = self
-            .cues
-            .iter()
-            .filter(|cue| cue.text.to_lowercase().contains(query))
-            .map(|cue| cue.start)
-            .collect();
-        hits.dedup();
-        hits
+        Some((i, self.cue(i)?.start))
     }
 }
 
@@ -193,18 +122,36 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn search_timed_text_and_wrap() {
-        let text = "WEBVTT\n\n00:03.200 --> 00:04.000\n<i>Who</i>\nare you?\n\n2\n00:00:06,500 --> 00:00:09,000\nWho are you?\n\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}WHO\\Nare you?";
-        let hits = Transcript::parse(text).find("who are you");
-        assert_eq!(hits, [1.0, 3.2, 6.5]);
-        let nav = Navigation {
-            matches: hits,
+    fn nav(query: &str) -> Navigation {
+        let mut nav = Navigation {
+            transcript: Transcript::parse(
+                "1\n00:00:03,000 --> 00:00:08,000\nMeet me\n\n2\n00:00:03,000 --> 00:00:05,000\nPLATFORM\n\n3\n00:00:08,250 --> 00:00:10,000\nTake the train\n\n4\n00:00:15,000 --> 00:00:16,000\nMeet again\n",
+            ),
             ..Default::default()
         };
-        assert_eq!(nav.next(6.5, false), Some((1, 1.0)));
-        assert_eq!(nav.next(1.0, true), Some((3, 6.5)));
+        nav.filter(query);
+        nav
     }
+
+    #[test]
+    fn focus_follows_the_spoken_line_then_the_next_one() {
+        let nav = nav("");
+        // 0 and 1 start together; 1 ends first. 2 begins at 8.25.
+        for (now, entry) in [(0.0, 0), (3.167, 0), (6.0, 0), (8.1, 2), (9.0, 2), (12.0, 3), (20.0, 3)] {
+            assert_eq!(nav.nearest(now), entry, "at {now}");
+        }
+        assert_eq!(super::Navigation::default().nearest(1.0), 0);
+    }
+
+    #[test]
+    fn matches_step_by_time_and_wrap() {
+        let nav = nav("MEET");
+        assert_eq!(nav.next(3.0, false), Some((1, 15.0)));
+        assert_eq!(nav.next(15.0, false), Some((0, 3.0)));
+        assert_eq!(nav.next(3.0, true), Some((1, 15.0)));
+        assert_eq!(self::nav("nobody").next(1.0, false), None);
+    }
+
     #[test]
     fn history_search_keeps_the_query_until_edited() {
         let mut h = History::default();
