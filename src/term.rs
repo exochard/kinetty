@@ -5,7 +5,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -118,6 +118,44 @@ impl Signals {
         }
         signal_hook::flag::register(SIGWINCH, signals.winch.clone())?;
         Ok(signals)
+    }
+}
+
+/// While this lives, what libraries print to the terminal goes nowhere: audio
+/// and graphics drivers write their own warnings to stderr, which would scroll
+/// the screen under the player. A stderr that leads elsewhere is left alone.
+pub struct QuietStderr(Option<OwnedFd>);
+
+impl QuietStderr {
+    pub fn new() -> Self {
+        // SAFETY: isatty and fcntl only inspect or copy the descriptor.
+        let kept = unsafe {
+            if libc::isatty(libc::STDERR_FILENO) != 1 {
+                return QuietStderr(None);
+            }
+            libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3)
+        };
+        let Ok(null) = OpenOptions::new().write(true).open("/dev/null") else {
+            return QuietStderr(None);
+        };
+        // SAFETY: both descriptors are open; the copy is ours alone.
+        unsafe {
+            if kept < 0 {
+                return QuietStderr(None);
+            }
+            let kept = OwnedFd::from_raw_fd(kept);
+            libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO);
+            QuietStderr(Some(kept))
+        }
+    }
+}
+
+impl Drop for QuietStderr {
+    fn drop(&mut self) {
+        if let Some(kept) = &self.0 {
+            // SAFETY: both descriptors are open.
+            unsafe { libc::dup2(kept.as_raw_fd(), libc::STDERR_FILENO) };
+        }
     }
 }
 
