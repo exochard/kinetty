@@ -54,7 +54,10 @@ impl From<Thumb> for AppEvent {
 /// The last values mpv reported.
 #[derive(Clone, Debug, Default)]
 pub struct Media {
+    /// Something has been open in this session.
     pub loaded: bool,
+    /// mpv is opening the next item.
+    pub opening: bool,
     pub paused: bool,
     pub time: Option<f64>,
     pub duration: Option<f64>,
@@ -92,9 +95,14 @@ impl Media {
         self.tracks.iter().find(|t| t.kind == kind && t.selected)
     }
 
+    /// The item on screen is open. Between items the old values linger.
+    pub fn ready(&self) -> bool {
+        self.loaded && !self.opening
+    }
+
     /// Seeking makes sense: a known duration and a seekable stream.
     pub fn can_seek(&self) -> bool {
-        self.seekable && self.duration.is_some()
+        self.ready() && self.seekable && self.duration.is_some()
     }
 }
 
@@ -280,6 +288,8 @@ pub struct Ui {
 }
 
 pub struct App {
+    /// As last read, before anything the viewer changed in the player.
+    file_settings: Settings,
     pub settings: Settings,
     pub config_file: Option<PathBuf>,
     pub profile_arg: Option<String>,
@@ -348,7 +358,7 @@ pub fn run(
     }
     let (tx, rx) = mpsc::channel::<AppEvent>();
     let writer = term::Writer::spawn()?;
-    let input = InputThread::spawn(tx.clone())?;
+    let input = InputThread::spawn(tx.clone(), tty.try_clone()?)?;
 
     let mut options = crate::engine::base_options();
     if settings.ui.full_terminal {
@@ -457,9 +467,12 @@ pub fn run(
         tty: &tty,
         session: &mut session,
     };
-    let result = app.event_loop(&mut io);
+    if app.event_loop(&mut io).is_err() {
+        // Drawing fails when the terminal is gone. What was watched still counts.
+        app.end.get_or_insert((EndKind::Cancelled, None));
+    }
     let saved = app.ctx.store.as_mut().map(|store| {
-        store.finish(app.media.time, &app.nav.marks)?;
+        store.finish(app.media.time, &app.nav.marks, &app.nav.changed)?;
         store.save_queue()
     });
 
@@ -474,12 +487,17 @@ pub fn run(
     drop(renderer);
     drop(engine);
     drop(mpv);
-    drop(terminal);
+    // Dropped with the cursor hidden, it reports a dead terminal by panicking.
+    if terminal.show_cursor().is_err() {
+        std::mem::forget(terminal);
+    } else {
+        drop(terminal);
+    }
     drop(writer);
     drop(session);
-    result?;
+    kitty::unlink_unread();
     if let Some(Err(e)) = saved {
-        eprintln!("kinetty: could not save local history: {e}");
+        crate::text::complain(&format!("could not save local history: {e}"));
     }
     Ok(outcome)
 }
@@ -524,6 +542,28 @@ fn player_options(s: &Settings) -> [(&'static str, Option<String>); 8] {
     ]
 }
 
+/// Values the file did not change since it was last read keep what the viewer
+/// chose in the player.
+fn keep_adjustments(new: &mut Settings, file: &Settings, now: &Settings) {
+    fn keep<T: PartialEq + Clone>(new: &mut T, file: &T, now: &T) {
+        if new == file {
+            *new = now.clone();
+        }
+    }
+    let (n, f, v) = (&mut new.subtitles, &file.subtitles, &now.subtitles);
+    keep(&mut n.scale, &f.scale, &v.scale);
+    keep(&mut n.position, &f.position, &v.position);
+    keep(&mut n.keep_ass_style, &f.keep_ass_style, &v.keep_ass_style);
+    let (n, f, v) = (&mut new.playback, &file.playback, &now.playback);
+    keep(&mut n.audio_lang, &f.audio_lang, &v.audio_lang);
+    keep(&mut n.sub_lang, &f.sub_lang, &v.sub_lang);
+    keep(&mut n.auto_skip, &f.auto_skip, &v.auto_skip);
+    let (n, f, v) = (&mut new.ui, &file.ui, &now.ui);
+    keep(&mut n.controls, &f.controls, &v.controls);
+    keep(&mut n.glyphs, &f.glyphs, &v.glyphs);
+    keep(&mut n.thumbnails, &f.thumbnails, &v.thumbnails);
+}
+
 /// Handles the event loop borrows while it runs.
 pub struct Io<'a> {
     rx: &'a Receiver<AppEvent>,
@@ -541,11 +581,12 @@ struct InputThread {
 }
 
 impl InputThread {
-    fn spawn(tx: Sender<AppEvent>) -> std::io::Result<Self> {
+    fn spawn(tx: Sender<AppEvent>, tty: std::fs::File) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = std::thread::Builder::new().name("input".into()).spawn(move || {
-            while !flag.load(Ordering::SeqCst) {
+            // crossterm reads the end of a closed terminal over and over.
+            while !flag.load(Ordering::SeqCst) && !term::hung_up(&tty) {
                 match crossterm::event::poll(Duration::from_millis(100)) {
                     Ok(false) => continue,
                     Ok(true) => match crossterm::event::read() {
@@ -680,6 +721,7 @@ impl App {
         let full = settings.ui.full_terminal;
         let skipped = vec![false; ctx.skips.len()];
         App {
+            file_settings: settings.clone(),
             settings,
             config_file: None,
             profile_arg: None,
@@ -764,7 +806,7 @@ impl App {
                 layered
                     || self.media.paused
                     || self.media.buffering
-                    || !self.media.loaded
+                    || !self.media.ready()
                     || self.ui.reveal_until.is_some_and(|t| now < t)
             }
         }
@@ -1028,7 +1070,10 @@ impl App {
 
     fn reveal(&mut self) {
         let secs = self.settings.ui.hide_after;
-        self.ui.reveal_until = Some(Instant::now() + Duration::from_secs_f64(secs));
+        let shown = Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX);
+        // Too long to add up means until something hides them.
+        let day = Duration::from_secs(24 * 3600);
+        self.ui.reveal_until = Some(Instant::now() + shown.min(day));
     }
 
     fn handle(&mut self, ev: AppEvent, io: &mut Io<'_>) -> bool {
@@ -1146,8 +1191,13 @@ impl App {
                 self.engine.continue_hook(hook);
                 false
             }
+            EngineEvent::Starting => {
+                self.media.opening = true;
+                true
+            }
             EngineEvent::FileLoaded => {
                 crate::text::trace("file loaded");
+                self.media.opening = false;
                 self.dialogue = None;
                 self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
                 self.close_precision(io);
@@ -1174,7 +1224,9 @@ impl App {
                     .property("container-fps")
                     .and_then(|v| v.parse::<f64>().ok())
                     .filter(|v| v.is_finite() && *v > 0.)
-                    .map(f64::recip);
+                    .map(f64::recip)
+                    // Cover art plays at one frame a second or less.
+                    .filter(|frame| *frame <= 0.25);
                 if let Some(length) = self.engine.property("duration").and_then(|d| d.parse().ok()) {
                     self.media.duration = Some(length).filter(|d| *d > 0.0);
                 }
@@ -1215,7 +1267,7 @@ impl App {
                     } else {
                         self.media.time
                     };
-                    if store.finish(pos, &self.nav.marks).is_err() {
+                    if store.finish(pos, &self.nav.marks, &self.nav.changed).is_err() {
                         self.say(Tone::Error, "Cannot save local history");
                     }
                     self.media.time = None;
@@ -1301,7 +1353,7 @@ impl App {
     }
 
     fn cannot_seek(&self) -> &'static str {
-        if self.media.loaded {
+        if self.media.ready() {
             "This stream cannot seek"
         } else {
             "Waiting for media"
@@ -1333,7 +1385,7 @@ impl App {
 
     fn dialogue(&mut self, query: String, browse: bool) {
         self.dialogue = None;
-        if !self.media.loaded {
+        if !self.media.ready() {
             self.say(Tone::Info, "Waiting for media");
             return;
         }
@@ -1689,6 +1741,21 @@ impl App {
         };
         let p = &self.settings.playback;
         let steps = f64::from(count.unwrap_or(1));
+        let needs_media = matches!(
+            id,
+            ActionId::Loop
+                | ActionId::Precision
+                | ActionId::CycleAudio
+                | ActionId::CycleSub
+                | ActionId::Frame
+                | ActionId::BackFrame
+                | ActionId::ChapterPrev
+                | ActionId::ChapterNext
+                | ActionId::Skip
+        );
+        if needs_media && !self.media.ready() {
+            return self.say(Tone::Info, "Waiting for media");
+        }
         match id {
             ActionId::Beginning if matches!(prefix, Some(Prefix::Beginning)) => {
                 self.seek_to(0.0);
@@ -2145,8 +2212,7 @@ impl App {
     }
 
     /// Re-read settings. A broken file leaves the working settings in place.
-    /// Bring what is playing in line with settings read again. Values the
-    /// file did not change keep the viewer's own adjustments.
+    /// Bring what is playing in line with settings read again.
     fn apply_settings(&mut self, before: &Settings, io: &mut Io<'_>) {
         let old = player_options(before);
         for ((name, value), (_, was)) in player_options(&self.settings).into_iter().zip(old) {
@@ -2195,10 +2261,13 @@ impl App {
     fn reload(&mut self, profile: Option<String>, io: &mut Io<'_>) {
         let profile = profile.or_else(|| self.profile_arg.clone());
         match config::load(profile.as_deref(), &self.overrides, self.config_file.as_deref()) {
-            Ok(s) => {
+            Ok(mut s) => {
                 let engine_changed = s.engine != self.settings.engine;
+                let file = std::mem::replace(&mut self.file_settings, s.clone());
+                keep_adjustments(&mut s, &file, &self.settings);
                 let before = std::mem::replace(&mut self.settings, s);
                 self.apply_settings(&before, io);
+                self.profile_arg = profile;
                 self.ui.themes = list_themes();
                 let note = if engine_changed {
                     " (engine options apply when the player starts again)"
@@ -2228,6 +2297,15 @@ impl App {
         }
         if ctrl && k.code == KeyCode::Char('z') {
             self.suspend(io);
+            return;
+        }
+        if k.code == KeyCode::Esc
+            && let Some(scrub) = self.ui.scrub.take()
+        {
+            // Back to where the drag began; its release then does nothing.
+            if let Some(origin) = scrub.origin {
+                self.move_to(origin, Motion::Automatic, None);
+            }
             return;
         }
         if let Some(mut p) = self.ui.precision {
@@ -2282,7 +2360,7 @@ impl App {
                 && c.is_ascii_lowercase()
             {
                 if set {
-                    if let Some(t) = self.shown_time() {
+                    if let Some(t) = self.shown_time().filter(|_| self.media.ready()) {
                         self.nav.marks.insert(c, t);
                         self.nav.changed.insert(c, t);
                         self.say(Tone::Info, format!("Mark {c} · {}", crate::text::clock(t)));
@@ -2416,14 +2494,27 @@ impl App {
         if dialogue {
             // The list is centred on the focused line.
             m.cursor = to(m.cursor, count.saturating_sub(1));
+            m.shift = None;
             return;
         }
-        m.scroll = to(m.scroll, count.saturating_sub(body));
-        let seen = m.scroll..(m.scroll + body).min(count);
-        if !seen.contains(&m.cursor) {
+        let last = count.saturating_sub(body);
+        loop {
+            m.scroll = to(m.scroll, last);
+            let seen = m.scroll..(m.scroll + body).min(count);
+            if seen.contains(&m.cursor) {
+                break;
+            }
             let mut near = seen.filter(|i| !rows[*i].heading);
-            m.cursor = if up { near.next_back() } else { near.next() }.unwrap_or(m.cursor);
+            if let Some(row) = if up { near.next_back() } else { near.next() } {
+                m.cursor = row;
+                break;
+            }
+            // Only headings in view: go on to a row that can take the focus.
+            if m.scroll == 0 || m.scroll == last {
+                break;
+            }
         }
+        self.preview_theme(&menu);
     }
 
     /// Keys inside a menu. Returns false to let the key reach bindings.
@@ -2510,17 +2601,22 @@ impl App {
         if let Some(m) = self.ui.menus.last_mut() {
             m.shift = None;
         }
-        if menu.kind == MenuKind::Themes
+        self.preview_theme(&menu);
+        true
+    }
+
+    /// Show the theme under the focus when it has moved.
+    fn preview_theme(&mut self, before: &Menu) {
+        if before.kind == MenuKind::Themes
             && let Some(m) = self.ui.menus.last()
             && m.kind == MenuKind::Themes
-            && m.cursor != menu.cursor
+            && m.cursor != before.cursor
         {
             let preview = self.theme_choice(m.cursor).ok().map(|(theme, _)| theme);
             if let Some(m) = self.ui.menus.last_mut() {
                 m.preview = preview;
             }
         }
-        true
     }
 
     fn edit_playlist(&mut self, index: usize, edit: Edit) {
@@ -2576,8 +2672,7 @@ impl App {
         match r.action.clone() {
             ui::RowAction::None => {}
             ui::RowAction::Track(kind, id) => {
-                let prop = if kind == TrackKind::Audio { "aid" } else { "sid" };
-                self.set_prop(prop, id.map(|i| i.to_string()).unwrap_or_else(|| "no".into()));
+                self.set_track(kind, id);
             }
             ui::RowAction::SubScale => {
                 let v = self.settings.subtitles.scale + if up { 0.1 } else { -0.1 };
@@ -2699,14 +2794,24 @@ impl App {
     fn suspend(&mut self, io: &mut Io<'_>) {
         let was_paused = self.media.paused;
         let _ = self.engine.command(&["set", "pause", "yes"]);
-        io.writer.hold(true);
-        if io.session.suspend().is_ok() {
+        let left = io.writer.hold(true) && io.session.suspend().is_ok();
+        if left {
             let asked = Instant::now();
             term::stop_job();
-            let _ = io.session.resume();
-            if asked.elapsed() < Duration::from_millis(100) {
+            // A signal sent meanwhile arrives together with the wake-up.
+            std::thread::sleep(Duration::from_millis(20));
+            if io.signals.end.load(Ordering::SeqCst) || io.session.resume().is_err() {
+                // Ended while stopped, or the shell is gone: the screen is
+                // someone else's now. The writer stays on hold.
+                term::ignore_background_stops();
+                self.end.get_or_insert((EndKind::Cancelled, None));
+                return;
+            }
+            if asked.elapsed() < Duration::from_millis(120) {
                 self.say(Tone::Info, "No shell to return to");
             }
+        } else {
+            self.say(Tone::Error, "The terminal is not taking output");
         }
         io.writer.hold(false);
         io.renderer.redraw();

@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use serde::Deserialize;
 
 use crate::mpv::{self, EndReason, Event, Mpv, PropKind, PropValue};
-use crate::text::media_name;
+use crate::text::{media_name, redact};
 
 /// A property the player watches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +133,7 @@ fn track_title(title: &str, file: &str) -> String {
     let title = media_name(title, file);
     let caption = |ext: &str| ["ass", "srt", "ssa", "sub", "vtt"].contains(&ext.to_ascii_lowercase().as_str());
     match title.rsplit_once('.') {
-        _ if file.is_empty() => title,
+        _ if file.is_empty() => redact(&title),
         Some((stem, ext)) if caption(ext) && !stem.is_empty() => stem.into(),
         None if caption(&title) => "File".into(),
         _ => title,
@@ -209,6 +209,8 @@ pub enum Prop {
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     Prop(Prop),
+    /// mpv moved on to an item and has yet to open it.
+    Starting,
     /// A file is open and waits for `continue_hook` before it plays.
     Opening(u64),
     FileLoaded,
@@ -246,7 +248,11 @@ fn translate(which: Watched, value: PropValue) -> Option<Prop> {
         Watched::SubDelay => Prop::SubDelay(double(&value).unwrap_or(0.0)),
         Watched::AudioDelay => Prop::AudioDelay(double(&value).unwrap_or(0.0)),
         Watched::Chapter => Prop::Chapter(double(&value).filter(|c| *c >= 0.0).map(|c| c as usize)),
-        Watched::Chapters => Prop::Chapters(serde_json::from_str(&text(value)).unwrap_or_default()),
+        Watched::Chapters => {
+            let mut chapters: Vec<Chapter> = serde_json::from_str(&text(value)).unwrap_or_default();
+            chapters.iter_mut().for_each(|c| c.title = redact(&c.title));
+            Prop::Chapters(chapters)
+        }
         Watched::Tracks => Prop::Tracks(parse_tracks(&text(value))),
         // Read together with the address it may come from, see `title`.
         Watched::Title => return None,
@@ -345,7 +351,7 @@ impl Engine {
         if let Some(t) = self.thread.take()
             && t.join().is_err()
         {
-            eprintln!("kinetty: the mpv event thread panicked");
+            crate::text::complain("the mpv event thread panicked");
         }
     }
 }
@@ -397,7 +403,8 @@ fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, stop: &AtomicBool,
                 }
                 EngineEvent::Opening(id)
             }
-            Event::Other | Event::StartFile | Event::Seek | Event::VideoReconfig => continue,
+            Event::StartFile => EngineEvent::Starting,
+            Event::Other | Event::Seek | Event::VideoReconfig => continue,
             Event::Shutdown => EngineEvent::Shutdown,
             Event::FileLoaded => EngineEvent::FileLoaded,
             Event::PlaybackRestart => EngineEvent::Restarted,

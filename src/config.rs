@@ -44,9 +44,6 @@ pub struct Ui {
     pub mouse: bool,
     pub thumbnails: bool,
     pub full_terminal: bool,
-    /// Accepted from earlier sample files; nothing in the player moves.
-    #[serde(rename = "reduced_motion")]
-    _reduced_motion: bool,
 }
 
 impl Default for Ui {
@@ -60,7 +57,6 @@ impl Default for Ui {
             mouse: true,
             thumbnails: true,
             full_terminal: false,
-            _reduced_motion: false,
         }
     }
 }
@@ -434,6 +430,10 @@ pub fn resolve(layers: &[Layer], profile: Option<&str>, themes: &Path) -> Result
         let _: File = Value::Table(t.clone())
             .try_into()
             .map_err(|e: toml::de::Error| format!("{}: {}", layer.origin, e.message()))?;
+        // Earlier sample files set it; nothing in the player moves.
+        if let Some(Value::Table(ui)) = t.get_mut("ui") {
+            ui.remove("reduced_motion");
+        }
         if let Some(Value::Table(p)) = t.remove("profiles") {
             merge(&mut profiles, p);
         }

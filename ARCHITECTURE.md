@@ -15,7 +15,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 
 ## Codemap
 
-- `mpv.rs`: the libmpv FFI. All `unsafe` lives here and in `kitty.rs` (shared memory) and `term.rs` (termios).
+- `mpv.rs`: the libmpv FFI. Other `unsafe` calls stand beside what they need: `gl.rs`, `kitty.rs` (shared memory), `term.rs` (modes and signals) and a few descriptors in `app.rs` and `session.rs`.
 - `engine.rs`: options, observed properties, track and cache parsing.
 - `inspector.rs` samples mpv and process memory while the statistics menu is open. The writer counts flushed and replaced video images.
 - `render.rs`: render loop and target geometry. The terminal writer alternates image IDs after coalescing frames.

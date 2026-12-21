@@ -115,15 +115,11 @@ impl Store {
         }
         let m = fs::metadata(path)?;
         // A replaced file at the same path should not inherit the previous cut's clock.
-        let key = self.dir.join(format!(
-            "{}-{}-{}-{}-{}.json",
-            m.dev(),
-            m.ino(),
-            m.len(),
-            m.mtime(),
-            m.mtime_nsec()
-        ));
-        let mut saved = match fs::read(&key) {
+        // The device number stays out: btrfs hands out another at each mount.
+        let name = format!("{}-{}-{}-{}.json", m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        let key = self.dir.join(&name);
+        let found = if key.exists() { None } else { self.with_device(&name) };
+        let mut saved = match fs::read(found.as_ref().unwrap_or(&key)) {
             Ok(raw) => serde_json::from_slice::<Bookmark>(&raw)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Bookmark::default(),
             Err(e) => return Err(e),
@@ -133,31 +129,50 @@ impl Store {
         Ok(Some((key, saved)))
     }
 
-    pub fn finish(&mut self, position: Option<f64>, marks: &BTreeMap<char, f64>) -> io::Result<()> {
+    /// A record from before, whose name began with the device number.
+    fn with_device(&self, name: &str) -> Option<PathBuf> {
+        let tail = format!("-{name}");
+        let old = |path: &PathBuf| {
+            let file = path.file_name().and_then(|f| f.to_str());
+            file.and_then(|f| f.strip_suffix(&tail))
+                .is_some_and(|dev| dev.bytes().all(|b| b.is_ascii_digit()))
+        };
+        fs::read_dir(&self.dir).ok()?.flatten().map(|e| e.path()).find(old)
+    }
+
+    /// Save where the file was left. `opened` holds the marks read at the
+    /// start and `changed` those set since; another window may have saved
+    /// marks of its own in between.
+    pub fn finish(
+        &mut self,
+        position: Option<f64>,
+        opened: &BTreeMap<char, f64>,
+        changed: &BTreeMap<char, f64>,
+    ) -> io::Result<()> {
         let Some(key) = self.active.take() else { return Ok(()) };
         self.prepare()?;
-        write_json(
-            &key,
-            &Bookmark {
-                position,
-                marks: marks.clone(),
-            },
-        )
+        let saved = fs::read(&key).ok();
+        let saved = saved.and_then(|raw| serde_json::from_slice::<Bookmark>(&raw).ok());
+        let mut marks = saved.map_or_else(|| opened.clone(), |b| b.marks);
+        marks.extend(changed);
+        write_json(&key, &Bookmark { position, marks })
     }
 
     pub fn snapshot(&mut self, engine: &Mpv) {
         self.queue = (|| {
             let index = playlist::position(engine).unwrap_or_default();
-            let files = playlist::filenames(engine)?
-                .into_iter()
-                .map(|s| {
-                    if !local(&s) {
-                        return None;
-                    }
-                    std::path::absolute(s).ok()?.into_os_string().into_string().ok()
-                })
-                .collect::<Option<Vec<_>>>()?;
-            (index < files.len()).then_some(Queue { files, index })
+            let keep = |s: &String| {
+                let path = std::path::absolute(s).ok().filter(|_| local(s))?;
+                path.into_os_string().into_string().ok()
+            };
+            let kept: Vec<Option<String>> = playlist::filenames(engine)?.iter().map(keep).collect();
+            // A stream or a deleted file leaves the list; the rest stays.
+            kept.get(index)?.as_ref()?;
+            let index = kept[..index].iter().flatten().count();
+            Some(Queue {
+                files: kept.into_iter().flatten().collect(),
+                index,
+            })
         })();
     }
 
@@ -182,4 +197,32 @@ fn missing_entries_preserve_the_selected_item_or_advance() {
         assert_eq!(filtered.files.len(), 2);
         assert_eq!(filtered.index, 1);
     }
+}
+
+#[test]
+fn records_survive_a_new_device_number_and_another_window() {
+    let dir = std::env::temp_dir().join(format!("kinetty-watch-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let film = dir.join("film.mkv");
+    fs::write(&film, "x").unwrap();
+    let path = film.to_str().unwrap();
+    let store = || Store {
+        dir: dir.clone(),
+        active: None,
+        queue: None,
+    };
+    let marks = |c, t| BTreeMap::from([(c, t)]);
+    let m = fs::metadata(&film).unwrap();
+    let old = format!("999-{}-{}-{}-{}.json", m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    fs::write(dir.join(old), r#"{"position":12.0,"marks":{"a":3.0}}"#).unwrap();
+    assert_eq!(store().position(path), Some(12.0));
+    let (mut one, mut two) = (store(), store());
+    let opened = one.open(path).unwrap().marks;
+    two.open(path).unwrap();
+    one.finish(Some(20.0), &opened, &marks('b', 5.0)).unwrap();
+    two.finish(Some(30.0), &opened, &marks('c', 7.0)).unwrap();
+    let last = store().open(path).unwrap();
+    assert_eq!(last.position, Some(30.0));
+    assert_eq!(last.marks, BTreeMap::from([('a', 3.0), ('b', 5.0), ('c', 7.0)]));
+    fs::remove_dir_all(dir).unwrap();
 }

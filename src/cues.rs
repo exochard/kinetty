@@ -136,7 +136,9 @@ fn tagged_text(mut s: &str) -> String {
         let (before, rest) = s.split_at(at);
         out.push_str(before);
         let close = if rest.starts_with('<') { '>' } else { '}' };
-        let known = rest.find(close).filter(|&end| {
+        // No tag is this long, and a search to the end for each bracket adds up.
+        let near = rest.char_indices().take(256).find(|(_, c)| *c == close);
+        let known = near.map(|(end, _)| end).filter(|&end| {
             let body = &rest[1..end];
             if close == '}' {
                 return body.starts_with('\\');
@@ -154,6 +156,10 @@ fn tagged_text(mut s: &str) -> String {
     }
     out.push_str(s);
     for (entity, plain) in [
+        // Converted from ASS, as mpv reads them too.
+        ("\\N", " "),
+        ("\\n", " "),
+        ("\\h", " "),
         ("&lt;", "<"),
         ("&gt;", ">"),
         ("&nbsp;", " "),
@@ -172,6 +178,12 @@ mod tests {
 
     fn rows(t: &Transcript) -> Vec<(f64, f64, &str)> {
         t.cues.iter().map(|c| (c.start, c.end, c.text.as_str())).collect()
+    }
+
+    #[test]
+    fn ass_breaks_in_srt_and_loose_brackets_read_as_text() {
+        assert_eq!(tagged_text("Meet me\\Nat the\\hstation"), "Meet me at the station");
+        assert_eq!(tagged_text(&"<".repeat(200_000)).len(), 200_000);
     }
 
     #[test]

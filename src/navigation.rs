@@ -43,7 +43,11 @@ impl Navigation {
     /// The entry spoken at `now`. In a silence, the next one.
     pub fn nearest(&self, now: f64) -> usize {
         let after = self.starts_before(|t| t <= now);
-        let spoken = |i: &usize| self.cue(*i).is_some_and(|c| c.end > now);
+        // A sign or a watermark stays up while other lines come and go. It is
+        // not what someone is saying.
+        let passed = |i: usize| (i + 1..after).any(|j| self.cue(j).is_some_and(|c| c.end <= now));
+        let sign = |i: usize, c: &Cue| c.end - c.start > 10.0 && passed(i);
+        let spoken = |i: &usize| self.cue(*i).is_some_and(|c| c.end > now && !sign(*i, c));
         let Some(last) = (0..after).rev().find(spoken) else {
             return after.min(self.matches.len().saturating_sub(1));
         };

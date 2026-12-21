@@ -75,6 +75,27 @@ pub fn stop_job() {
     }
 }
 
+/// Whether the terminal has been closed.
+pub fn hung_up(tty: &File) -> bool {
+    let mut fd = libc::pollfd {
+        fd: tty.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, no wait.
+    unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 }
+}
+
+/// Let a player that ends in the background touch the terminal modes and its
+/// input without being stopped again.
+pub fn ignore_background_stops() {
+    // SAFETY: plain signal dispositions.
+    unsafe {
+        libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        libc::signal(libc::SIGTTIN, libc::SIG_IGN);
+    }
+}
+
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[2J";
 const LEAVE: &[u8] = b"\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[0m\x1b[2J\x1b[?25h\x1b[?1049l";
 
@@ -87,12 +108,12 @@ pub struct Signals {
 
 impl Signals {
     pub fn install() -> io::Result<Self> {
-        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
         let signals = Signals {
             end: Arc::default(),
             winch: Arc::default(),
         };
-        for sig in [SIGTERM, SIGINT, SIGHUP] {
+        for sig in [SIGTERM, SIGINT, SIGHUP, SIGQUIT] {
             signal_hook::flag::register(sig, signals.end.clone())?;
         }
         signal_hook::flag::register(SIGWINCH, signals.winch.clone())?;
@@ -146,34 +167,64 @@ impl Session {
     }
 
     /// Give the terminal back, as on exit, but keep the session for resume.
+    /// When the terminal takes no output the session stays as it is.
     pub fn suspend(&mut self) -> io::Result<()> {
         if !self.active {
             return Ok(());
         }
-        self.active = false;
         let mut out = Vec::new();
         kitty::delete_all(&mut out, &crate::render::IMAGE_IDS);
         out.extend_from_slice(LEAVE);
-        let written = (&self.tty).write_all(&out).and_then(|_| (&self.tty).flush());
-        // SAFETY: restore the exact modes saved at entry.
-        let restored = unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.saved) };
-        if restored != 0 {
+        write_within(&self.tty, &out, Duration::from_millis(500))?;
+        self.active = false;
+        self.restore()
+    }
+
+    /// The exact modes saved at entry.
+    fn restore(&self) -> io::Result<()> {
+        // SAFETY: valid fd and termios.
+        if unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.saved) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        written
+        Ok(())
     }
+}
+
+/// Write everything to a non-blocking terminal, or give up after `limit`.
+fn write_within(mut tty: &File, mut data: &[u8], limit: Duration) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + limit;
+    while !data.is_empty() {
+        match tty.write(data) {
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let mut fd = libc::pollfd {
+                    fd: tty.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd for the duration of the call.
+                if left.is_zero() || unsafe { libc::poll(&mut fd, 1, left.as_millis() as i32 + 1) } == 0 {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Err(e) = self.suspend() {
-            // stderr may be the same stalled tty. Never block again trying
-            // to report a screen reset that could not be written.
-            if e.kind() == io::ErrorKind::WouldBlock {
-                crate::text::trace("terminal output blocked during screen reset");
-            } else {
-                eprintln!("kinetty: could not restore the terminal: {e}");
-            }
+        let Err(e) = self.suspend() else { return };
+        // The screen could not be reset; the modes still can.
+        let modes = if self.active { self.restore() } else { Ok(()) };
+        // stderr may be the same stalled tty, so do not write to it.
+        if e.kind() == io::ErrorKind::WouldBlock {
+            crate::text::trace("terminal output blocked during screen reset");
+        } else {
+            crate::text::complain(&format!("could not restore the terminal: {}", modes.err().unwrap_or(e)));
         }
     }
 }
@@ -340,19 +391,17 @@ impl Writer {
         }
     }
 
-    /// Drop pictures instead of writing them while the shell has the screen.
-    /// Once this returns, none is on its way.
-    pub fn hold(&self, on: bool) {
+    /// Drop output instead of writing it while the shell has the screen. True
+    /// once nothing is on its way; a terminal that takes none says false.
+    pub fn hold(&self, on: bool) -> bool {
         self.slots.held.store(on, Ordering::SeqCst);
-        self.sync();
+        self.sync()
     }
 
-    /// Block until queued output has been written.
-    pub fn sync(&self) {
+    /// Block until queued output has been written, or for two seconds.
+    pub fn sync(&self) -> bool {
         let (tx, rx) = mpsc::channel();
-        if self.tx.send(Out::Sync(tx)).is_ok() {
-            let _ = rx.recv_timeout(Duration::from_secs(2));
-        }
+        self.tx.send(Out::Sync(tx)).is_ok() && rx.recv_timeout(Duration::from_secs(2)).is_ok()
     }
 }
 
@@ -393,6 +442,7 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots) {
         let mut frames = slots.take();
         if slots.held.load(Ordering::SeqCst) {
             frames.clear();
+            buf.clear();
         }
         let start = std::time::Instant::now();
         let written = (|| -> io::Result<()> {

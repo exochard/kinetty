@@ -170,11 +170,11 @@ fn own(g: &Glyph, text: String) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
-            '·' | '–' => out.push('-'),
+            '·' | '–' | '—' => out.push('-'),
             '×' => out.push('x'),
             '…' => out.push_str("..."),
-            '←' => out.push_str("Left"),
-            '→' => out.push_str("Right"),
+            '←' => out.push_str("<-"),
+            '→' => out.push_str("->"),
             '↑' => out.push_str("Up"),
             '↓' => out.push_str("Down"),
             '‹' => out.push('<'),
@@ -298,7 +298,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         }
 
         // Status: state, time, title on the left; languages on the right.
-        let state = if app.media.buffering || !app.media.loaded {
+        let state = if app.media.buffering || !app.media.ready() {
             ("WAIT", Role::Muted)
         } else if app.media.paused {
             ("PAUSE", Role::Accent)
@@ -323,7 +323,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
                     left
                 }
             }
-            _ if app.media.loaded && app.media.duration.is_none() => "LIVE".into(),
+            _ if app.media.ready() && app.media.duration.is_none() => "LIVE".into(),
             _ => clock(t),
         };
         let time_role = if app.ui.scrub.is_some() || app.ui.pending_seek.is_some() {

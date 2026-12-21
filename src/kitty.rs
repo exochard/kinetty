@@ -5,10 +5,12 @@
 //! the TTY. Two image ids alternate so the previous picture stays on screen
 //! until its replacement has been placed.
 
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -172,11 +174,13 @@ impl SharedFrame {
         }
         // SAFETY: fd is a fresh descriptor we own.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // Reserve the pages: a size alone lets the first write into a full
+        // /dev/shm kill the process.
         // SAFETY: fd is a valid shm descriptor.
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
-            let e = io::Error::last_os_error();
+        let full = unsafe { libc::posix_fallocate(fd.as_raw_fd(), 0, len as libc::off_t) };
+        if full != 0 {
             unlink_name(&name);
-            return Err(e);
+            return Err(io::Error::from_raw_os_error(full));
         }
         Ok(SharedFrame {
             name,
@@ -324,7 +328,34 @@ impl Frame {
     pub fn sent(self) {
         if let FramePixels::Shared(mut shm) = self.pixels {
             shm.sent = true;
+            keep_until_read(&mut SENT.lock().unwrap_or_else(|e| e.into_inner()), shm.name.clone());
         }
+    }
+}
+
+/// How many frames may wait for the terminal. One that stops reading would
+/// otherwise collect a picture in memory for every frame played.
+const UNREAD: usize = 8;
+
+/// Note a frame the terminal was given, and remove the oldest beyond the
+/// limit. A terminal that keeps up has already removed that one itself; one
+/// that catches up goes straight to the newest.
+fn keep_until_read(sent: &mut VecDeque<String>, name: String) {
+    sent.push_back(name);
+    if sent.len() > UNREAD
+        && let Some(oldest) = sent.pop_front()
+    {
+        unlink_name(&oldest);
+    }
+}
+
+static SENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// Remove the frames the terminal was given and never read, which would
+/// otherwise stay in memory after the player has gone.
+pub fn unlink_unread() {
+    for name in SENT.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        unlink_name(&name);
     }
 }
 
@@ -350,6 +381,25 @@ pub fn make_opaque(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_that_stops_reading_holds_a_few_frames() {
+        let present = |name: &str| std::path::Path::new("/dev/shm").join(&name[1..]).exists();
+        let mut sent = VecDeque::new();
+        let names: Vec<String> = (0..UNREAD + 3)
+            .map(|_| {
+                let mut frame = SharedFrame::create(4).unwrap();
+                frame.sent = true;
+                keep_until_read(&mut sent, frame.name.clone());
+                frame.name.clone()
+            })
+            .collect();
+        assert!(names[..3].iter().all(|n| !present(n)), "old frames stayed");
+        assert!(names[3..].iter().all(|n| present(n)), "a waiting frame went");
+        for name in &sent {
+            unlink_name(name);
+        }
+    }
 
     #[test]
     fn unsent_shared_memory_is_unlinked_even_on_early_return() {

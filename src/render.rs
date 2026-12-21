@@ -130,7 +130,7 @@ impl Renderer {
         if let Some(h) = self.handle.take()
             && h.join().is_err()
         {
-            eprintln!("kinetty: the render thread panicked");
+            crate::text::complain("the render thread panicked");
         }
     }
 }
