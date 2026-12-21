@@ -1,6 +1,6 @@
 # kinetty manual
 
-Every key, command and setting. The [README](../README.md) covers installation.
+Every key, command and setting. The [README](../README.md) covers building from source.
 
 ## Keys
 
@@ -90,6 +90,17 @@ Use `:b 3` to play the third item directly.
 With an episode list, `:ls` opens it and `:b 3` plays episode 3. Use `:n` for the next episode and `:N` for the previous one. Within an episode, `:ch 3` goes to chapter 3.
 
 `:set` opens settings. To change one value during playback, use `:set vol=80` or `:set sub=eng`. Choose a theme with `:colo`, open help with `:h` and quit with `:q`. Long commands such as `:seek +30` and `:speed 1` still work.
+
+## Install from an archive
+
+`make dist` writes a native archive and a SHA-256 file to `target/dist`, using Python 3 and the release build. The machine that receives it needs the same libmpv runtime and system libraries, and no Rust. From a directory holding one trusted archive and its checksum, run
+
+```sh
+sha256sum -c kinetty-*.tar.gz.sha256
+tar -xzf kinetty-*.tar.gz
+install -Dm755 kinetty-*/bin/kinetty "$HOME/.local/bin/kinetty"
+kinetty --check
+```
 
 ## Resume local playback
 

@@ -1,44 +1,35 @@
 # kinetty
 
-A video player that lives in your terminal. The picture is real pixels, the controls are text, and it never opens a window.
+kinetty is a video player that lives in your terminal. The picture is real pixels, drawn between your other splits, and the controls are text.
 
-<img src="docs/images/demo.webp" width="960" alt="A terminal running kinetty on the film Sintel. A search for the words dark past jumps to that line of dialogue, hovering over the timeline previews a frame at 5:36, a click seeks there, and the theme menu recolours the controls while the film keeps playing.">
+<img src="docs/images/demo.webp" width="960" alt="A terminal with the film Sintel playing in the upper split and Neovim open on notes.md in the lower one. Typing /dark past jumps the film to the line This blade has a dark past. The time of that line is copied, then pasted into the notes, while the film keeps playing.">
 
-libmpv does the decoding, so whatever mpv can open plays here: local files, folders, streams, or a pipe. Frames reach the screen through the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). On your own machine they travel through shared memory; over SSH they go down the same connection as your shell.
+Above, `/dark past` finds the line and `y` copies its time, ready to paste into the notes. The film keeps playing.
+
+mpv can draw in the terminal too, with `--vo=kitty`. kinetty uses mpv's library for the decoding and adds the player around the picture: Vim keys, a timeline with previews, and dialogue you can search.
 
 ```sh
 kinetty movie.mkv
 kinetty ~/Videos/
-kinetty --resume
-kinetty 'https://example.org/stream.m3u8'
-yt-dlp -o - URL | kinetty -
+kinetty https://example.org/a.m3u8
 ```
 
-Local files remember your position and marks. `kinetty --resume` reopens your last local queue. For a private run, use `kinetty --no-history movie.mkv`.
+With `yt-dlp` installed, the address of a video page works as well. `kinetty -` plays standard input.
 
 ## Install
 
-kinetty is developed on Linux and tested in kitty 0.51. Building it takes Rust 1.88 or later and libmpv from mpv 0.38 or later, which Arch ships in `mpv` and Debian in `libmpv-dev`.
+You need a terminal that speaks the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). kinetty is developed on Linux and tested in kitty 0.51. Other terminals, tmux and macOS are untested.
+
+To build it, install Rust 1.88 or later and libmpv from mpv 0.38 or later. On Arch, libmpv is in the `mpv` package. Debian 13 has it in `libmpv-dev`, but its Rust is too old, so get that from [rustup](https://rustup.rs).
 
 ```sh
 cargo install --locked --git https://github.com/exochard/kinetty
 kinetty --check
 ```
 
-`--check` tests your terminal and libmpv before you play anything. Other terminals that speak the protocol and report their size in pixels may work. If yours can't show the picture, kinetty says so and exits.
+`--check` tests your terminal and libmpv without playing anything. Install FFmpeg too if you want to search subtitles embedded in a video.
 
-### Install a local Linux build
-
-`make dist` creates a native archive and a SHA-256 file in `target/dist` using Python 3 and the release build. A compatible Linux machine needs the same libmpv runtime and system libraries. Rust is only needed on the build machine. To install from a directory containing one trusted archive and its checksum, run
-
-```sh
-sha256sum -c kinetty-*.tar.gz.sha256
-tar -xzf kinetty-*.tar.gz
-install -Dm755 kinetty-*/bin/kinetty "$HOME/.local/bin/kinetty"
-kinetty --check
-```
-
-For a guided clip with embedded subtitles, run `bash examples/demo.sh` from the source or extracted directory with FFmpeg and kinetty on your PATH. Press Space, then `D` to explore the lines.
+In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip with subtitles and plays it.
 
 ## Drive it like Vim
 
@@ -46,64 +37,76 @@ For a guided clip with embedded subtitles, run `bash examples/demo.sh` from the 
 | --- | --- |
 | `Space` | play or pause |
 | `h` `l` | seek 5 seconds, or 60 with `H` `L` |
-| `3l` `35%` `gg` `G` | counts, percentages, beginning and end |
-| `Alt-h` `Alt-l` | jump back or forward through previous positions |
+| `3l` `35%` | seek three steps, go to 35% |
+| `gg` `G` | beginning, end |
+| `Alt-h` `Alt-l` | back and forward through your jumps |
 | `j` `k` | volume |
-| `p` | preview a seek, zoom with `j` and `k`, press Enter to jump |
-| `D` | browse dialogue without leaving the picture |
-| `y` `Y` | copy a timestamp or loop endpoints through OSC 52 |
-| `/` `n` `N` | search the dialogue and step through matches |
-| `Ma` `'a` | set a mark, then jump back to it |
-| `v` | loop a section |
 | `,` `.` | step one frame |
+| `p` | preview another moment, then Enter to go there |
+| `/` `n` `N` | search the dialogue |
+| `D` | list the dialogue |
+| `y` | copy the playback time |
+| `Ma` `'a` | set mark `a` (capital M), return to it |
+| `v` | loop a section |
 | `e` | playlist |
-| `i` | playback inspector |
+| `Ctrl-Z` | back to the shell; `fg` returns |
 | `?` | everything else |
 
-`:` opens a command line that previews what Enter will do. Type a time to go there, a signed time to move, or a number with an `x` to change speed.
+`:` opens a command line that previews the result as you type. `:12:34` jumps to that time, `:+30` skips ahead and `:1.25x` sets the speed.
 
 ```
 :12:34     :+30      :50%      :1.25x
 :au jpn    :sub off  :vol 80   :theme
 ```
 
-The mouse works too. Hover over the timeline to preview a frame, click to seek, scroll to change the volume.
+The mouse works on the timeline: hover to preview a frame, click to seek. Scrolling changes the volume.
 
-Press `D`, type `/` and a phrase, then choose a line with `j` or `k`. Enter plays it. Search reads local SRT, VTT and ASS files directly. Install FFmpeg to search embedded text in local videos.
+## Read the dialogue
 
-## See what is playing
+<img src="docs/images/dialogue.webp" width="960" alt="The dialogue list open beside the film: each line with its time, and the line being spoken highlighted. The timeline below marks where the lines fall.">
 
-<img src="docs/images/inspector.webp" width="960" alt="The playback inspector over a playing film, listing its resolution, codec, colour space, frame rate and bitrate, then the hardware decoder, the renderer and the frames written to the terminal.">
+`D` lists every line with its time. Move with `j` and `k`, narrow the list with `/`, and press Enter to play from there.
 
-Press `i` for the source, the decoder and the frames that reached your terminal, all measured while the film runs.
+The same list fixes subtitles that are out of step. Pause just as someone starts to speak after a silence, move to the line they are saying and press `=`. kinetty shows the delay it worked out. Press `=` again to apply it to the whole track, or `u` to undo.
 
-## Make it yours
+This needs text subtitles: a local SRT, VTT or ASS file, or a track inside a local video. Subtitles stored as images can't be searched.
 
-Sixteen palettes come built in, and `:theme` previews each one over the film. Keys, aliases and mpv options go in `~/.config/kinetty/config.toml`; `kinetty --sample-config` prints a file to start from, and `:so` reloads it during playback.
+## Pick up where you stopped
 
-The [manual](docs/manual.md) lists every key, command and setting. It also describes the session contract, which lets another program launch kinetty and follow its progress.
+Local files keep their position and marks, even if you close the terminal while they play. `kinetty --resume` reopens your last playlist. `--no-history` plays without reading or saving any of it.
 
-## Script a review
+## Over SSH
 
-Save a mark with `Ma` and quit. Use the time in seconds to extract a still from the same file.
+On your own machine, frames travel through shared memory. Over SSH they are sent uncompressed: 1280×720 at 24 frames a second is about 90 MB/s, most of a gigabit link. On anything slower, use a smaller terminal.
+
+Press `i` to see how it is going. The panel shows the source, the decoder and live frame counts. If `Replaced` climbs, the terminal isn't keeping up.
+
+## Themes and settings
+
+There are sixteen built-in palettes, and `:theme` previews them over the film. Keys, aliases and mpv options go in `~/.config/kinetty/config.toml`. `kinetty --sample-config` prints a file to start from, and `:so` reloads it during playback.
+
+kinetty doesn't read `mpv.conf` or load mpv scripts. If you rely on those, or want a window or HDR output, use mpv.
+
+## Use it from a script
+
+Mark a frame with `Ma`, quit, and save it as a PNG with `jq` and FFmpeg:
 
 ```sh
 at=$(kinetty --list-marks movie.mkv | jq -er '.marks.a') &&
     ffmpeg -ss "$at" -i movie.mkv -frames:v 1 still.png
 ```
 
-For a separate review session, `python3 examples/review.py movie.mkv` prints the marks you set during that run. It leaves local playback history alone.
+Another program can start kinetty from a manifest file, follow it over a Unix socket and read the result when playback ends. [`examples/review.py`](examples/review.py) does it in about 30 lines, and the [manual](docs/manual.md) covers the rest, with every key, command and setting.
 
 ## Work on it
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --all-targets
-cargo build --locked --release
+make check
 ```
 
-The terminal tests run the real binary against a fake terminal and need `ffmpeg` for their fixtures. Start with [ARCHITECTURE.md](ARCHITECTURE.md) for the map and [CONVENTIONS.md](CONVENTIONS.md) before a change.
+This runs the formatter, Clippy and the tests. The terminal tests play generated clips in a simulated terminal, so they need FFmpeg. `make dist` packs a release build for another Linux machine; the manual has the [install steps](docs/manual.md#install-from-an-archive).
+
+Read [ARCHITECTURE.md](ARCHITECTURE.md) for the map and [CONVENTIONS.md](CONVENTIONS.md) before a change.
 
 ## License
 
