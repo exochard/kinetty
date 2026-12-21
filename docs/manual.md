@@ -39,7 +39,7 @@ in `[keys.playback]` keeps its assigned action.
 
 Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
 
-Search reads local VTT, SRT and ASS files on demand. Embedded and burned-in subtitles cannot be searched. A mark lasts for the current file. A program that launches the player can receive changed marks in the result file when playback ends.
+Search reads local VTT, SRT and ASS files on demand. Embedded and burned-in subtitles cannot be searched. A program that launches the player through a session can receive changed marks in the result file when playback ends.
 
 Press `i` or enter `:stats` to inspect playback. Use `j` and `k` to scroll,
 `l` to page forward and `h` to close. Measured video bitrate comes from

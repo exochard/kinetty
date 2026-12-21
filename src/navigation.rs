@@ -11,6 +11,7 @@ pub struct Navigation {
     pub matches: Vec<f64>,
     pub query: String,
     pub track: String,
+    pub transcript: Transcript,
     pub loop_start: Option<f64>,
     pub looping: bool,
 }
@@ -24,13 +25,18 @@ pub enum Prefix {
 impl Navigation {
     pub fn search(&mut self, path: &str, query: &str) -> Result<(), String> {
         self.matches.clear();
-        self.track = path.into();
         self.query = query.trim().to_lowercase();
         if self.query.is_empty() || !Path::new(path).is_file() {
             return Err("Select a local VTT, SRT or ASS subtitle track".into());
         }
-        let text = std::fs::read_to_string(path).map_err(|_| "Cannot read this subtitle track")?;
-        self.matches = matches(&text, &self.query);
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if self.track != path || modified.is_none() || self.transcript.modified != modified {
+            let text = std::fs::read_to_string(path).map_err(|_| "Cannot read this subtitle track")?;
+            self.transcript = Transcript::parse(&text);
+            self.transcript.modified = modified;
+            self.track = path.into();
+        }
+        self.matches = self.transcript.find(&self.query);
         if self.matches.is_empty() {
             return Err("No matching dialogue".into());
         }
@@ -84,34 +90,60 @@ fn plain(text: &str) -> String {
         .to_lowercase()
 }
 
-fn matches(text: &str, query: &str) -> Vec<f64> {
-    let mut hits = Vec::new();
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
-        if let Some(row) = line.strip_prefix("Dialogue:") {
-            let mut fields = row.splitn(10, ',');
-            if let Some(start) = fields.nth(1).and_then(timestamp)
-                && let Some(body) = fields.nth(7)
-                && plain(body).contains(query)
+struct Cue {
+    start: f64,
+    text: String,
+}
+
+#[derive(Default)]
+pub struct Transcript {
+    modified: Option<std::time::SystemTime>,
+    cues: Vec<Cue>,
+}
+
+impl Transcript {
+    fn parse(text: &str) -> Self {
+        let mut cues = Vec::new();
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            if let Some(row) = line.strip_prefix("Dialogue:") {
+                let mut fields = row.splitn(10, ',');
+                if let Some(start) = fields.nth(1).and_then(timestamp)
+                    && let Some(body) = fields.nth(7)
+                {
+                    cues.push(Cue {
+                        start,
+                        text: plain(body),
+                    });
+                }
+            } else if let Some((start, _)) = line.split_once("-->")
+                && let Some(start) = timestamp(start)
             {
-                hits.push(start);
-            }
-        } else if let Some((start, _)) = line.split_once("-->")
-            && let Some(start) = timestamp(start)
-        {
-            let body = lines
-                .by_ref()
-                .take_while(|l| !l.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if plain(&body).contains(query) {
-                hits.push(start);
+                let body = lines
+                    .by_ref()
+                    .take_while(|l| !l.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                cues.push(Cue {
+                    start,
+                    text: plain(&body),
+                });
             }
         }
+        cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+        Self { cues, modified: None }
     }
-    hits.sort_by(f64::total_cmp);
-    hits.dedup();
-    hits
+
+    fn find(&self, query: &str) -> Vec<f64> {
+        let mut hits: Vec<_> = self
+            .cues
+            .iter()
+            .filter(|cue| cue.text.contains(query))
+            .map(|cue| cue.start)
+            .collect();
+        hits.dedup();
+        hits
+    }
 }
 
 #[derive(Default)]
@@ -167,7 +199,7 @@ mod tests {
     #[test]
     fn search_timed_text_and_wrap() {
         let text = "WEBVTT\n\n00:03.200 --> 00:04.000\n<i>Who</i>\nare you?\n\n2\n00:00:06,500 --> 00:00:09,000\nWho are you?\n\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}WHO\\Nare you?";
-        let hits = matches(text, "who are you");
+        let hits = Transcript::parse(text).find("who are you");
         assert_eq!(hits, [1.0, 3.2, 6.5]);
         let nav = Navigation {
             matches: hits,
