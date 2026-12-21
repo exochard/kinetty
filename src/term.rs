@@ -75,6 +75,13 @@ pub fn stop_job() {
     }
 }
 
+/// Whether the shell has put another job in front of this one.
+pub fn in_background(tty: &File) -> bool {
+    // SAFETY: both calls only read process group ids.
+    let (front, own) = unsafe { (libc::tcgetpgrp(tty.as_raw_fd()), libc::getpgrp()) };
+    front > 0 && front != own
+}
+
 /// Whether the terminal has been closed.
 pub fn hung_up(tty: &File) -> bool {
     let mut fd = libc::pollfd {
@@ -200,8 +207,8 @@ impl Session {
     pub fn resume(&mut self) -> io::Result<()> {
         self.raw()?;
         self.active = true;
-        (&self.tty).write_all(ENTER)?;
-        (&self.tty).flush()
+        // Another job may be filling the terminal at this moment.
+        write_within(&self.tty, ENTER, Duration::from_secs(2))
     }
 
     /// Give the terminal back, as on exit, but keep the session for resume.
@@ -275,6 +282,8 @@ pub enum Out {
     Wake,
     /// Wait until everything before it is on the terminal.
     Sync(Sender<()>),
+    /// Nothing more follows, whoever still holds a sender.
+    End,
 }
 
 /// One slot per picture role. A new frame replaces the waiting one, so a
@@ -447,10 +456,8 @@ impl Drop for Writer {
     fn drop(&mut self) {
         self.sync();
         let _ = self.cancel.shutdown(std::net::Shutdown::Both);
-        // The thread ends when every sender is gone; senders held by other
-        // threads are dropped before the writer in shutdown order.
         if let Some(h) = self.handle.take() {
-            drop(std::mem::replace(&mut self.tx, mpsc::channel().0));
+            let _ = self.tx.send(Out::End);
             let _ = h.join();
         }
     }
@@ -468,7 +475,9 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots) {
     let mut buf = Vec::new();
     while let Ok(first) = rx.recv() {
         let mut syncs = Vec::new();
+        let mut last = false;
         let mut handle = |m: Out, buf: &mut Vec<u8>| match m {
+            Out::End => last = true,
             Out::Text(t) => buf.extend_from_slice(&t),
             Out::Wake => {}
             Out::Sync(s) => syncs.push(s),
@@ -522,6 +531,9 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots) {
         }
         for s in syncs {
             let _ = s.send(());
+        }
+        if last {
+            return;
         }
     }
 }

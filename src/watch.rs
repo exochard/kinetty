@@ -137,7 +137,10 @@ impl Store {
             file.and_then(|f| f.strip_suffix(&tail))
                 .is_some_and(|dev| dev.bytes().all(|b| b.is_ascii_digit()))
         };
-        fs::read_dir(&self.dir).ok()?.flatten().map(|e| e.path()).find(old)
+        // Each mount may have left one; the latest counts.
+        let saved = |path: &PathBuf| fs::metadata(path).and_then(|m| m.modified()).ok();
+        let records = fs::read_dir(&self.dir).ok()?.flatten().map(|e| e.path());
+        records.filter(old).max_by_key(saved)
     }
 
     /// Save where the file was left. `opened` holds the marks read at the
@@ -215,6 +218,11 @@ fn records_survive_a_new_device_number_and_another_window() {
     let m = fs::metadata(&film).unwrap();
     let old = format!("999-{}-{}-{}-{}.json", m.ino(), m.len(), m.mtime(), m.mtime_nsec());
     fs::write(dir.join(old), r#"{"position":12.0,"marks":{"a":3.0}}"#).unwrap();
+    let stale = format!("998-{}-{}-{}-{}.json", m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    fs::write(dir.join(&stale), r#"{"position":4.0,"marks":{}}"#).unwrap();
+    let day = std::time::Duration::from_secs(86400);
+    let earlier = fs::File::options().write(true).open(dir.join(&stale)).unwrap();
+    earlier.set_modified(m.modified().unwrap() - day).unwrap();
     assert_eq!(store().position(path), Some(12.0));
     let (mut one, mut two) = (store(), store());
     let opened = one.open(path).unwrap().marks;

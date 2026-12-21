@@ -45,8 +45,11 @@ impl Navigation {
         let after = self.starts_before(|t| t <= now);
         // A sign or a watermark stays up while other lines come and go. It is
         // not what someone is saying.
-        let passed = |i: usize| (i + 1..after).any(|j| self.cue(j).is_some_and(|c| c.end <= now));
-        let sign = |i: usize, c: &Cue| c.end - c.start > 10.0 && passed(i);
+        let long = |c: &Cue| c.end - c.start > 10.0;
+        let beside = |c: &Cue, other: &Cue| other.end > c.start + 1.0 && (other.end <= now || !long(other));
+        let sign = |i: usize, c: &Cue| {
+            long(c) && (0..after).any(|j| j != i && self.cue(j).is_some_and(|other| beside(c, other)))
+        };
         let spoken = |i: &usize| self.cue(*i).is_some_and(|c| c.end > now && !sign(*i, c));
         let Some(last) = (0..after).rev().find(spoken) else {
             return after.min(self.matches.len().saturating_sub(1));
@@ -145,6 +148,18 @@ mod tests {
             assert_eq!(nav.nearest(now), entry, "at {now}");
         }
         assert_eq!(super::Navigation::default().nearest(1.0), 0);
+    }
+
+    #[test]
+    fn a_sign_that_begins_inside_a_line_takes_no_focus() {
+        let mut nav = nav("");
+        nav.transcript = Transcript::parse(
+            "1\n00:00:10,000 --> 00:00:14,000\nWait here\n\n2\n00:00:11,000 --> 00:00:40,000\nCENTRAL STATION\n\n3\n00:00:16,000 --> 00:00:18,000\nComing\n",
+        );
+        nav.filter("");
+        for (now, entry) in [(10.5, 0), (12.0, 0), (15.0, 2), (17.0, 2)] {
+            assert_eq!(nav.nearest(now), entry, "at {now}");
+        }
     }
 
     #[test]
