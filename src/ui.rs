@@ -125,30 +125,30 @@ impl Layout {
 }
 
 struct Glyph {
-    played: &'static str,
-    rest: &'static str,
-    handle: &'static str,
-    marker: &'static str,
+    played: char,
+    rest: char,
+    handle: char,
+    marker: char,
     focus: &'static str,
     sep: &'static str,
     ell: bool,
 }
 
 const UNICODE: Glyph = Glyph {
-    played: "━",
-    rest: "─",
-    handle: "╋",
-    marker: " ",
+    played: '━',
+    rest: '─',
+    handle: '╋',
+    marker: ' ',
     focus: "›",
     sep: "·",
     ell: false,
 };
 
 const ASCII: Glyph = Glyph {
-    played: "=",
-    rest: "-",
-    handle: "+",
-    marker: " ",
+    played: '=',
+    rest: '-',
+    handle: '+',
+    marker: ' ',
     focus: ">",
     sep: "-",
     ell: true,
@@ -569,7 +569,7 @@ fn timeline_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Vec<(String, Role)>
     let (start, d) = app.ui.precision.map_or((0., d), |p| p.window(d));
     let inside = |x: f64| (start..=start + d).contains(&x);
     let col_of = |x: f64| crate::timeline::column_at(x - start, w, d);
-    let mut cells: Vec<(String, Role)> = Vec::with_capacity(w);
+    let mut cells: Vec<(char, Role)> = Vec::with_capacity(w);
     let head = col_of(app.ui.precision.map_or(t, |p| p.cursor));
     for i in 0..w {
         let at = start + crate::timeline::time_at(i, w, d);
@@ -589,7 +589,7 @@ fn timeline_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Vec<(String, Role)>
             Role::Rest
         };
         let glyph = if i < head || buffered { g.played } else { g.rest };
-        cells.push((glyph.to_string(), role));
+        cells.push((glyph, role));
     }
     for s in app.skip_ranges() {
         if s.end < start || s.start > start + d {
@@ -605,7 +605,7 @@ fn timeline_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Vec<(String, Role)>
     for c in app.chapters().iter().skip(1) {
         let i = col_of(c.time);
         if i != head && inside(c.time) {
-            cells[i] = (g.marker.to_string(), Role::Marker);
+            cells[i] = (g.marker, Role::Marker);
         }
     }
     if app.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue) {
@@ -613,26 +613,26 @@ fn timeline_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Vec<(String, Role)>
         let hits = &app.nav.matches;
         let first = hits.partition_point(|t| t + delay < start);
         for &time in hits[first..].iter().take_while(|&&t| t + delay <= start + d) {
-            cells[col_of(time + delay)] = (g.marker.to_string(), Role::Accent);
+            cells[col_of(time + delay)] = (if g.ell { '|' } else { '│' }, Role::Accent);
         }
     }
     for (&name, &time) in &app.nav.marks {
         if inside(time) {
-            cells[col_of(time)] = (name.to_string(), Role::Marker);
+            cells[col_of(time)] = (name, Role::Marker);
         }
     }
-    for (name, time) in [("A", app.nav.loop_start), ("B", app.nav.loop_end)] {
+    for (name, time) in [('A', app.nav.loop_start), ('B', app.nav.loop_end)] {
         if let Some(time) = time.filter(|t| inside(*t)) {
-            cells[col_of(time)] = (name.into(), Role::Accent);
+            cells[col_of(time)] = (name, Role::Accent);
         }
     }
-    cells[head] = (g.handle.to_string(), Role::Handle);
+    cells[head] = (g.handle, Role::Handle);
     // Merge equal neighbours into spans.
     let mut out: Vec<(String, Role)> = Vec::new();
     for (text, role) in cells {
         match out.last_mut() {
-            Some(last) if last.1 == role => last.0.push_str(&text),
-            _ => out.push((text, role)),
+            Some(last) if last.1 == role => last.0.push(text),
+            _ => out.push((text.to_string(), role)),
         }
     }
     out
