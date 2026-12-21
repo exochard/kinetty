@@ -32,6 +32,7 @@ pub enum Hit {
 /// Colour roles; the theme maps them to colours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
+    Swatch(Color),
     Text,
     Muted,
     Accent,
@@ -64,7 +65,7 @@ pub struct Layout {
     pub video_px: (u32, u32, u32, u32),
     pub bar: Option<Rect>,
     pub hover_tip: Option<Rect>,
-    pub controls_row: Option<u16>,
+    pub fade_y: Option<u32>,
     pub menu: Option<Rect>,
     pub video_cells: Option<Rect>,
 }
@@ -113,7 +114,6 @@ impl Layout {
 }
 
 struct Glyph {
-    playing: &'static str,
     played: &'static str,
     rest: &'static str,
     handle: &'static str,
@@ -124,7 +124,6 @@ struct Glyph {
 }
 
 const UNICODE: Glyph = Glyph {
-    playing: "▶",
     played: "━",
     rest: "─",
     handle: "╋",
@@ -135,7 +134,6 @@ const UNICODE: Glyph = Glyph {
 };
 
 const ASCII: Glyph = Glyph {
-    playing: ">",
     played: "=",
     rest: "-",
     handle: "+",
@@ -152,30 +150,12 @@ fn glyphs(app: &App) -> &'static Glyph {
     }
 }
 
-/// Rows kept for controls under the video.
-pub const CONTROL_ROWS: u16 = 3;
-
-fn reserved_rows(app: &App) -> u16 {
-    let s = app.ui.size;
-    if app.ui.full_terminal {
-        0
-    } else if s.rows < 8 {
-        1
-    } else {
-        CONTROL_ROWS
+// Use the exact pixel extent, including any remainder below the last cell.
+fn video_rect(s: Size, fill: bool, aspect: f64) -> (u32, u32, u32, u32) {
+    let (avail_w, avail_h) = (s.px_w, s.px_h);
+    if fill {
+        return (0, 0, avail_w, avail_h);
     }
-}
-
-/// Fit the video into the area above the reserved rows, keeping its aspect.
-fn video_rect(app: &App) -> (u32, u32, u32, u32) {
-    let s = app.ui.size;
-    if s.px_w == 0 || s.px_h == 0 {
-        return (0, 0, 0, 0);
-    }
-    let rows = s.rows.saturating_sub(reserved_rows(app));
-    let avail_w = s.px_w;
-    let avail_h = u32::from(rows) * s.cell_h();
-    let aspect = app.media.aspect().unwrap_or(16.0 / 9.0);
     let (mut w, mut h) = (avail_w, (f64::from(avail_w) / aspect).round() as u32);
     if h > avail_h {
         h = avail_h;
@@ -218,39 +198,50 @@ fn time_label(app: &App, t: f64) -> (String, String) {
     (left, right)
 }
 
+fn prompt_spans(ed: &crate::command::Editor, cols: usize, ascii: bool, searching: bool) -> Spans {
+    let split = ed.text.char_indices().nth(ed.cursor).map_or(ed.text.len(), |(i, _)| i);
+    let (before, after) = ed.text.split_at(split);
+    // Keep the insertion point visible, including after double-width text.
+    let mut room = cols.saturating_sub(2);
+    let mut start = before.len();
+    for (i, c) in before.char_indices().rev() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if w > room {
+            break;
+        }
+        room -= w;
+        start = i;
+    }
+    vec![
+        ((if searching { "/" } else { ":" }).into(), Role::Accent),
+        (before[start..].into(), Role::Text),
+        (if ascii { "|" } else { "█" }.into(), Role::Accent),
+        (fit(after, room, ascii), Role::Text),
+    ]
+}
+
 pub fn layout(app: &App, now: Instant) -> Layout {
     let s = app.ui.size;
     let g = glyphs(app);
     let mut l = Layout::default();
-    l.set_video(s, video_rect(app));
+    l.set_video(
+        s,
+        video_rect(s, app.ui.full_terminal, app.media.aspect().unwrap_or(16.0 / 9.0)),
+    );
     let (cols, rows) = (s.cols, s.rows);
     if cols < 10 || rows < 2 {
         return l;
     }
     let visible = app.controls_visible(now);
-    // Under the picture the rows are plain terminal; over it (whole
-    // terminal mode) they need a background so the video does not show through.
-    let over = app.ui.full_terminal;
     let compact = rows < 8;
     let (timeline_y, status_y, prompt_y) = if compact {
-        (rows - 1, rows - 1, rows - 1)
+        (rows - 2, rows - 2, rows - 1)
     } else {
         (rows - 3, rows - 2, rows - 1)
     };
-    if over && (visible || app.ui.prompt.is_some()) {
-        for y in timeline_y..rows {
-            l.items.push(Item {
-                rect: Rect::new(0, y, cols, 1),
-                spans: vec![],
-                hit: Some(Hit::Panel),
-                panel: true,
-            });
-        }
-    }
     let t = app.shown_time().unwrap_or(0.0);
 
     if visible {
-        l.controls_row = Some(status_y);
         // A fine rule for the timeline, split at chapters.
         if !compact && app.settings.ui.timeline && app.media.can_seek() && cols >= 12 {
             let bar = Rect::new(1, timeline_y, cols - 2, 1);
@@ -260,27 +251,26 @@ pub fn layout(app: &App, now: Instant) -> Layout {
                 rect: bar,
                 spans,
                 hit: Some(Hit::Timeline),
-                panel: over,
+                panel: false,
             });
         }
 
         // Status: state, time, title on the left; languages on the right.
         let state = if app.media.buffering || !app.media.loaded {
-            ("…", Role::Muted)
+            ("WAIT", Role::Muted)
         } else if app.media.paused {
-            ("Paused", Role::Accent)
+            ("PAUSE", Role::Accent)
         } else {
-            (g.playing, Role::Text)
+            ("PLAY", Role::Accent)
         };
         let mut x = push(
             &mut l.items,
             1,
             status_y,
-            vec![(state.0.to_string(), state.1)],
+            vec![(format!(" {} ", state.0), state.1)],
             Some(Hit::Button(ActionId::TogglePause)),
-            over,
+            false,
         );
-        x += 1;
         let time = match (app.media.can_seek(), app.media.duration) {
             (true, Some(_)) => {
                 let (left, right) = time_label(app, t);
@@ -298,13 +288,19 @@ pub fn layout(app: &App, now: Instant) -> Layout {
             &mut l.items,
             x,
             status_y,
-            vec![(time, time_role)],
+            vec![(format!("{time} "), time_role)],
             Some(Hit::Button(ActionId::Command)),
-            over,
+            false,
         );
         x += 2;
 
         let mut right: Vec<(Spans, Option<Hit>)> = Vec::new();
+        if app.nav.loop_start.is_some() {
+            right.push((
+                vec![((if app.nav.looping { "A–B" } else { "A…" }).into(), Role::Accent)],
+                Some(Hit::Button(ActionId::Loop)),
+            ));
+        }
         if app.media.mute {
             right.push((vec![("muted".into(), Role::Muted)], Some(Hit::Button(ActionId::Mute))));
         } else if (app.media.volume - 100.0).abs() > 0.5 || app.ui.hover.is_some() && cols >= 80 {
@@ -364,11 +360,11 @@ pub fn layout(app: &App, now: Instant) -> Layout {
                 status_y,
                 vec![(fit(&title, title_room, g.ell), Role::Text)],
                 None,
-                over,
+                false,
             );
         }
         for (spans, hit) in right {
-            rx = push(&mut l.items, rx + 2, status_y, spans, hit, over);
+            rx = push(&mut l.items, rx + 2, status_y, spans, hit, false);
         }
 
         // Hover tip over the timeline: time and chapter under the pointer.
@@ -398,56 +394,52 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         }
     }
 
-    // Bottom row: the command line, or a message and the key hints.
+    // Bottom row: the command line, or a message and the current skip action.
     let skip = if app.media.can_seek() { app.active_skip() } else { None };
     if let Some(ed) = &app.ui.prompt {
         let x = push(
             &mut l.items,
             1,
             prompt_y,
-            vec![
-                (":".to_string(), Role::Accent),
-                (ed.text.clone(), Role::Text),
-                ("█".into(), Role::Accent),
-            ],
+            prompt_spans(ed, (cols - 2) as usize, g.ell, app.ui.searching),
             None,
-            over,
+            false,
         );
         let mut hint: Vec<(String, Role)> = Vec::new();
-        match app.preview(&ed.text) {
-            Ok((text, _)) if !text.is_empty() => {
-                hint.push((text, Role::Accent));
-                hint.push(("   Enter ".into(), Role::Text));
-                hint.push(("run".into(), Role::Muted));
-            }
-            Ok(_) => {}
-            Err(_) if !ed.text.contains(' ') => {
-                let names: Vec<&str> = crate::command::complete(&ed.text).iter().map(|c| c.name).collect();
-                hint.push((fit(&names.join("  "), (cols / 2) as usize, g.ell), Role::Muted));
-                if names.len() == 1 || !names.is_empty() {
-                    hint.push(("   Tab ".into(), Role::Text));
-                    hint.push(("complete".into(), Role::Muted));
+        if app.ui.searching {
+            hint.push(("Find dialogue".into(), Role::Muted));
+        } else {
+            match app.preview(&ed.text) {
+                Ok((text, _)) if !text.is_empty() => {
+                    hint.push((text, Role::Accent));
+                }
+                Ok(_) => {}
+                Err(_) if !ed.text.contains(' ') => {
+                    let names: Vec<&str> = crate::command::names(&ed.text, &app.settings.aliases);
+                    hint.push((fit(&names.join("  "), (cols / 2) as usize, g.ell), Role::Muted));
+                    if !names.is_empty() {
+                        hint.push(("   Tab ".into(), Role::Text));
+                        hint.push(("complete".into(), Role::Muted));
+                    }
+                }
+                Err(e) => {
+                    let usage = crate::command::complete(&ed.text)
+                        .first()
+                        .map(|c| c.usage)
+                        .unwrap_or("");
+                    let msg = if ed.text.split_whitespace().count() < 2 {
+                        usage.to_string()
+                    } else {
+                        e
+                    };
+                    hint.push((fit(&msg, (cols / 2) as usize, g.ell), Role::Muted));
                 }
             }
-            Err(e) => {
-                let usage = crate::command::complete(&ed.text)
-                    .first()
-                    .map(|c| c.usage)
-                    .unwrap_or("");
-                let msg = if ed.text.split_whitespace().count() < 2 {
-                    usage.to_string()
-                } else {
-                    e
-                };
-                hint.push((fit(&msg, (cols / 2) as usize, g.ell), Role::Muted));
-            }
         }
-        hint.push(("   Esc ".into(), Role::Text));
-        hint.push(("cancel".into(), Role::Muted));
         let w: u16 = hint.iter().map(|(t, _)| width(t) as u16).sum();
         let hx = cols.saturating_sub(w + 1);
         if hx > x + 2 {
-            push(&mut l.items, hx, prompt_y, hint, None, over);
+            push(&mut l.items, hx, prompt_y, hint, None, false);
         }
     } else if visible || skip.is_some() || app.ui.message.is_some() {
         let row = if visible { prompt_y } else { rows - 1 };
@@ -458,8 +450,8 @@ pub fn layout(app: &App, now: Instant) -> Layout {
             } else {
                 Role::Text
             };
-            let text = fit(&m.text, (cols as usize).saturating_sub(30), g.ell);
-            left_end = push(&mut l.items, 1, row, vec![(text, role)], None, true) + 2;
+            let text = fit(&m.text, (cols as usize).saturating_sub(2), g.ell);
+            left_end = push(&mut l.items, 1, row, vec![(text, role)], None, false) + 2;
         }
         let mut rx = cols.saturating_sub(1);
         if let Some(sk) = &skip {
@@ -482,82 +474,18 @@ pub fn layout(app: &App, now: Instant) -> Layout {
                     &mut l.items,
                     rx,
                     row,
-                    vec![(format!(" {text} "), Role::Selected)],
+                    vec![(format!(" {text} "), Role::Accent)],
                     Some(Hit::Skip),
-                    true,
+                    false,
                 );
-            }
-            rx = rx.saturating_sub(2);
-        }
-        if visible && !compact {
-            // Key hints double as the mouse transport: click a hint to run it.
-            let mut hints: Vec<(ActionId, &str)> =
-                vec![(ActionId::TogglePause, if app.media.paused { "play" } else { "pause" })];
-            if app.has_previous() {
-                hints.push((ActionId::Previous, "previous"));
-            }
-            if app.has_next() {
-                hints.push((ActionId::Next, "next"));
-            }
-            hints.extend([
-                (ActionId::Tracks, "tracks"),
-                (ActionId::Settings, "settings"),
-                (ActionId::Command, "command"),
-                (ActionId::Help, "help"),
-                (ActionId::Quit, "quit"),
-            ]);
-            let keep_order = [
-                ActionId::TogglePause,
-                ActionId::Quit,
-                ActionId::Help,
-                ActionId::Next,
-                ActionId::Previous,
-                ActionId::Command,
-                ActionId::Tracks,
-                ActionId::Settings,
-            ];
-            let room = rx.saturating_sub(left_end) as usize;
-            let cost = |id: ActionId, label: &str| -> usize {
-                let key = app
-                    .settings
-                    .keys
-                    .keys_for(id)
-                    .first()
-                    .map(|k| key_label(k))
-                    .unwrap_or_default();
-                width(&key) + 1 + width(label) + 3
-            };
-            let mut chosen: Vec<(ActionId, &str)> = Vec::new();
-            let mut used = 0;
-            for id in keep_order {
-                if let Some(h) = hints.iter().find(|h| h.0 == id) {
-                    let c = cost(h.0, h.1);
-                    if used + c <= room {
-                        used += c;
-                        chosen.push(*h);
-                    }
-                }
-            }
-            hints.retain(|h| chosen.contains(h));
-            if !hints.is_empty() {
-                let mut x = rx.saturating_sub(used as u16 - 3);
-                for (id, label) in hints {
-                    let Some(key) = app.settings.keys.keys_for(id).first().map(|k| key_label(k)) else {
-                        continue;
-                    };
-                    x = push(
-                        &mut l.items,
-                        x,
-                        row,
-                        vec![(key, Role::Accent), (format!(" {label}"), Role::Muted)],
-                        Some(Hit::Button(id)),
-                        over,
-                    ) + 3;
-                }
             }
         }
     }
 
+    if visible || app.ui.prompt.is_some() || skip.is_some() || app.ui.message.is_some() {
+        let first = if visible { timeline_y } else { prompt_y };
+        l.fade_y = Some(u32::from(first.saturating_sub(2)) * s.cell_h());
+    }
     if let Some(menu) = app.ui.menus.last() {
         layout_menu(app, menu, &mut l, timeline_y);
     }
@@ -659,6 +587,8 @@ pub enum RowAction {
     PickQuality(String),
     AutoSkip(String),
     Theme,
+    PickTheme,
+    Episode(String),
     Glyphs,
     Controls,
     Thumbnails,
@@ -719,6 +649,36 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             }
             rows
         }
+        MenuKind::Episodes => app
+            .ctx
+            .episodes
+            .iter()
+            .map(|(ep, title)| {
+                let active = Some(ep) == app.ctx.episode.as_ref();
+                let mut r = row(
+                    format!("{ep}  {title}"),
+                    if active { "playing" } else { "" },
+                    RowAction::Episode(ep.clone()),
+                    false,
+                );
+                r.active = active;
+                r
+            })
+            .collect(),
+        MenuKind::Themes => std::iter::once(None)
+            .chain(app.ui.themes.iter().map(Some))
+            .map(|name| {
+                let active = name == app.settings.theme.name.as_ref();
+                let mut r = row(
+                    name.map_or("default", String::as_str),
+                    if active { "active" } else { "" },
+                    RowAction::PickTheme,
+                    false,
+                );
+                r.active = active;
+                r
+            })
+            .collect(),
         MenuKind::Settings => {
             let s = &app.settings;
             let mut rows = vec![
@@ -791,7 +751,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             rows.push(heading("Appearance"));
             rows.push(row(
                 "Theme",
-                s.theme.name.clone().unwrap_or_else(|| "graphite".into()),
+                s.theme.name.clone().unwrap_or_else(|| "default".into()),
                 RowAction::Theme,
                 false,
             ));
@@ -817,7 +777,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             ));
             rows.push(row("Previews", on(s.ui.thumbnails), RowAction::Thumbnails, false));
             rows.push(row(
-                "Whole terminal",
+                "Fill terminal",
                 on(app.ui.full_terminal),
                 RowAction::FullTerminal,
                 false,
@@ -836,7 +796,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             })
             .collect(),
         MenuKind::Help => {
-            let mut rows = vec![heading("Keys")];
+            let mut rows = vec![heading(""), heading("Keys")];
             for spec in ACTIONS {
                 let keys = app.settings.keys.keys_for(spec.id);
                 if keys.is_empty() {
@@ -845,13 +805,22 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 let k: Vec<String> = keys.iter().map(|k| key_label(k)).collect();
                 rows.push(row(spec.help, k.join(" "), RowAction::None, false));
             }
+            rows.push(heading(""));
             rows.push(heading("Commands"));
             for c in crate::command::COMMANDS {
                 rows.push(row(format!(":{}", c.usage), c.help, RowAction::None, false));
             }
+            if !app.settings.aliases.is_empty() {
+                rows.push(heading(""));
+                rows.push(heading("Aliases"));
+                for (name, target) in &app.settings.aliases {
+                    rows.push(row(format!(":{name}"), target, RowAction::None, false));
+                }
+            }
+            rows.push(heading(""));
             rows.push(heading("Mouse"));
             rows.push(row("Click the picture", "pause", RowAction::None, false));
-            rows.push(row("Double-click", "whole terminal", RowAction::None, false));
+            rows.push(row("Double-click", "fill or fit", RowAction::None, false));
             rows.push(row("Drag the timeline", "seek", RowAction::None, false));
             rows.push(row("Scroll", "volume", RowAction::None, false));
             rows
@@ -948,6 +917,8 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
 fn menu_title(kind: &MenuKind) -> &'static str {
     match kind {
         MenuKind::Tracks => "Audio and subtitles",
+        MenuKind::Episodes => "Episodes",
+        MenuKind::Themes => "Theme",
         MenuKind::Settings => "Settings",
         MenuKind::Quality => "Quality",
         MenuKind::Help => "Keys and commands",
@@ -970,43 +941,23 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
     let y = bottom.saturating_sub(h + 1).max(1);
     let rect = Rect::new(x, y, w, h);
     l.menu = Some(rect);
-    // A plain box-drawn frame, like any TUI list.
-    let (tl, tr, bl, br, hz, vt) = if g.ell {
-        ("+", "+", "+", "+", "-", "|")
-    } else {
-        ("┌", "┐", "└", "┘", "─", "│")
-    };
+    // A single hit region catches clicks between rows without painting cells.
+    l.items.push(Item {
+        rect,
+        spans: Vec::new(),
+        hit: Some(Hit::Panel),
+        panel: false,
+    });
     let title = fit(menu_title(&menu.kind), (w - 10) as usize, g.ell);
-    let fill = (w as usize).saturating_sub(width(&title) + 10);
+    let fill = (w as usize).saturating_sub(width(&title) + 7);
     l.items.push(Item {
         rect: Rect::new(x, y, w, 1),
         spans: vec![
-            (format!("{tl}{hz} "), Role::Muted),
-            (title, Role::Accent),
-            (format!(" {}", hz.repeat(fill)), Role::Muted),
-            (" Esc ".into(), Role::Muted),
-            (tr.into(), Role::Muted),
+            (format!("  {title}"), Role::Accent),
+            (format!("{}Esc  ", " ".repeat(fill)), Role::Text),
         ],
         hit: Some(Hit::MenuBack),
-        panel: true,
-    });
-    for yy in y + 1..y + h - 1 {
-        l.items.push(Item {
-            rect: Rect::new(x, yy, w, 1),
-            spans: vec![
-                (vt.into(), Role::Muted),
-                (" ".repeat(w as usize - 2), Role::Text),
-                (vt.into(), Role::Muted),
-            ],
-            hit: Some(Hit::Panel),
-            panel: true,
-        });
-    }
-    l.items.push(Item {
-        rect: Rect::new(x, y + h - 1, w, 1),
-        spans: vec![(format!("{bl}{}{br}", hz.repeat(w as usize - 2)), Role::Muted)],
-        hit: Some(Hit::Panel),
-        panel: true,
+        panel: false,
     });
     // Keep the cursor in view.
     let selectable = !matches!(menu.kind, MenuKind::Help | MenuKind::Stats);
@@ -1027,13 +978,21 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
                 &mut l.items,
                 x + 2,
                 yy,
-                vec![(fit(&r.label.to_lowercase(), inner, g.ell), Role::Muted)],
+                vec![(fit(&r.label.to_uppercase(), inner, g.ell), Role::Accent)],
                 None,
-                true,
+                false,
             );
             continue;
         }
-        let mark = if r.active { g.focus } else { " " };
+        let swatch = if menu.kind == MenuKind::Themes && !app.ui.no_color && !focused {
+            crate::config::THEMES
+                .get(&r.label)
+                .and_then(|t| t.get("accent")?.as_str())
+                .and_then(crate::config::parse_color)
+        } else {
+            None
+        };
+        let mark = if focused || r.active { g.focus } else { " " };
         let value = if r.adjustable && focused {
             if g.ell {
                 format!("< {} >", r.value)
@@ -1043,10 +1002,11 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         } else {
             r.value.clone()
         };
+        let value = fit(&value, inner.saturating_sub(6), g.ell);
         let vw = width(&value);
         let label = fit(&r.label, inner.saturating_sub(vw + 3), g.ell);
         let pad = inner.saturating_sub(width(&label) + vw + 2);
-        let text = format!("{mark} {label}{}{value}", " ".repeat(pad));
+        let left = format!(" {label}{}", " ".repeat(pad));
         let role = if focused {
             Role::Selected
         } else if r.active {
@@ -1057,9 +1017,23 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         let hit = selectable.then_some(Hit::MenuRow(i));
         l.items.push(Item {
             rect: Rect::new(x + 1, yy, w - 2, 1),
-            spans: vec![(format!("{text} "), role)],
+            spans: vec![
+                match swatch {
+                    Some(c) => ((if g.ell { "*" } else { "■" }).into(), Role::Swatch(c)),
+                    None => (mark.into(), role),
+                },
+                (left, role),
+                (
+                    format!("{value} "),
+                    if !selectable && !r.label.starts_with(':') {
+                        Role::Accent
+                    } else {
+                        role
+                    },
+                ),
+            ],
             hit,
-            panel: true,
+            panel: false,
         });
     }
 }
@@ -1092,12 +1066,13 @@ fn color(c: Color, no_color: bool) -> TColor {
 }
 
 fn style(app: &App, role: Role, panel: bool) -> Style {
-    let t = &app.settings.theme;
+    let t = app.display_theme();
     let nc = app.ui.no_color;
     let bg = if panel { color(t.panel, nc) } else { TColor::Reset };
     let fg = |c: Color| color(c, nc);
     let base = Style::default().bg(bg);
     match role {
+        Role::Swatch(c) => base.fg(fg(c)),
         Role::Text => base.fg(fg(t.text)),
         Role::Muted | Role::Rest => base.fg(fg(t.muted)),
         Role::Accent | Role::Played | Role::Handle => {
@@ -1155,10 +1130,21 @@ pub fn draw(f: &mut Frame, app: &App, l: &Layout) {
             }
             continue;
         }
+        let button = matches!(item.hit, Some(Hit::Button(_) | Hit::Skip));
         let spans: Vec<Span> = item
             .spans
             .iter()
-            .map(|(t, role)| Span::styled(t.clone(), style(app, *role, item.panel)))
+            .map(|(t, role)| {
+                let base = style(app, *role, item.panel);
+                Span::styled(
+                    t.clone(),
+                    if button {
+                        base.add_modifier(Modifier::BOLD)
+                    } else {
+                        base
+                    },
+                )
+            })
             .collect();
         f.render_widget(Paragraph::new(Line::from(spans)), r);
     }
@@ -1167,6 +1153,35 @@ pub fn draw(f: &mut Frame, app: &App, l: &Layout) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_follows_cursor_in_a_narrow_terminal() {
+        let mut ed = crate::command::Editor::default();
+        ed.insert("seek 日本2");
+        ed.left();
+        let text = |cols| {
+            prompt_spans(&ed, cols, false, false)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect::<String>()
+        };
+        assert_eq!(text(20), ":seek 日本█2");
+        assert_eq!(text(5), ":本█2");
+    }
+
+    #[test]
+    fn overlay_reserves_no_pixels_even_with_partial_cells() {
+        let mut s = Size {
+            cols: 205,
+            rows: 57,
+            px_w: 2460,
+            px_h: 1440,
+        };
+        assert_eq!(video_rect(s, true, 16.0 / 9.0), (0, 0, 2460, 1440));
+        assert_eq!(video_rect(s, false, 16.0 / 9.0), (0, 28, 2460, 1384));
+        s.px_w = 2560;
+        assert_eq!(video_rect(s, false, 16.0 / 9.0), (0, 0, 2560, 1440));
+    }
 
     #[test]
     fn time_at_maps_both_ends() {

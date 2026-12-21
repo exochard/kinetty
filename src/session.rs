@@ -22,7 +22,7 @@ pub fn capabilities() -> serde_json::Value {
         "version": env!("CARGO_PKG_VERSION"),
         "contract": CONTRACT,
         "features": ["manifest", "events-socket", "result-file", "skips", "chapters", "qualities",
-                     "external-audio", "external-subs", "headers", "previous-next", "sharpen"],
+                     "external-audio", "external-subs", "headers", "previous-next", "sharpen", "navigation"],
     })
 }
 
@@ -88,6 +88,12 @@ pub struct Manifest {
     pub auto_skip: Vec<String>,
     #[serde(default)]
     pub qualities: Vec<Quality>,
+    #[serde(default)]
+    pub episodes: Vec<(String, String)>,
+    #[serde(default)]
+    pub episode: Option<String>,
+    #[serde(default)]
+    pub marks: BTreeMap<char, f64>,
     #[serde(default)]
     pub previous: bool,
     #[serde(default)]
@@ -228,6 +234,7 @@ pub enum EndKind {
     Quit,
     Next,
     Previous,
+    Episode,
     /// A different quality was picked; the caller restarts at `position`.
     Quality,
     Error,
@@ -244,6 +251,10 @@ pub struct Outcome {
     pub sub_delay: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub marks: BTreeMap<char, f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -351,6 +362,8 @@ mod tests {
             duration: Some(1420.0),
             sub_delay: 0.1,
             quality: None,
+            episode: None,
+            marks: Default::default(),
             error: None,
         };
         write_result(&path, &o).unwrap();

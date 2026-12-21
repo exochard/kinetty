@@ -26,6 +26,20 @@ pub struct Target {
     pub place: Placement,
     /// Hidden while a full-screen overlay covers the picture.
     pub visible: bool,
+    /// Start row in the picture and length in terminal pixels.
+    pub fade: Option<(u32, u32)>,
+    pub menu: Option<MenuShade>,
+    pub light: bool,
+}
+
+/// Right-aligned menu bounds in video pixels. The shade extends to the right edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuShade {
+    pub left: u32,
+    pub top: u32,
+    pub bottom: u32,
+    pub feather: u32,
+    pub tint: [u8; 3],
 }
 
 #[derive(Default)]
@@ -191,7 +205,7 @@ fn render_loop(
                 let mut scratch = vec![0; len];
                 match ctx.render(t.width, t.height, stride, &mut scratch) {
                     Ok(()) => {
-                        kitty::make_opaque(&mut scratch);
+                        finish_frame(&mut scratch, t);
                         Ok(FramePixels::Bytes(scratch))
                     }
                     Err(e) => Err(e.to_string()),
@@ -255,6 +269,60 @@ fn render_loop(
     }
 }
 
+// Keep the picture continuous behind the controls. Fuse the fade with the
+// alpha pass so hiding the controls costs no extra pixel work.
+fn finish_frame(bytes: &mut [u8], target: Target) {
+    finish_controls(bytes, target);
+    let Some(m) = target.menu else { return };
+    let start = m.left.saturating_sub(m.feather);
+    let top = m.top.saturating_sub(m.feather);
+    let end = m.bottom.saturating_add(m.feather).min(target.height);
+    if start >= target.width || top >= end {
+        return;
+    }
+    let stride = target.width as usize * 4;
+    let falloff = |distance: u32| {
+        let t = (distance as f32 / m.feather.max(1) as f32).min(1.0);
+        1.0 - t * t * (3.0 - 2.0 * t)
+    };
+    for y in top..end {
+        let alpha = 224.0 * falloff(m.top.saturating_sub(y).max(y.saturating_sub(m.bottom)));
+        let row = &mut bytes[y as usize * stride + start as usize * 4..(y as usize + 1) * stride];
+        let (edge, body) = row.as_chunks_mut::<4>().0.split_at_mut((m.left - start) as usize);
+        let blend = |px: &mut [u8; 4], a: u16| {
+            for (c, tint) in px.iter_mut().zip(m.tint) {
+                *c = ((u16::from(*c) * (256 - a) + u16::from(tint) * a) >> 8) as u8;
+            }
+        };
+        for (i, px) in edge.iter_mut().rev().enumerate() {
+            blend(px, (alpha * falloff(i as u32 + 1)) as u16);
+        }
+        for px in body {
+            blend(px, alpha as u16);
+        }
+    }
+}
+
+fn finish_controls(bytes: &mut [u8], target: Target) {
+    let Some((start, length)) = target.fade.filter(|&(y, h)| y < target.height && h > 0) else {
+        return kitty::make_opaque(bytes);
+    };
+    let stride = target.width as usize * 4;
+    let (picture, bottom) = bytes.split_at_mut(start as usize * stride);
+    kitty::make_opaque(picture);
+    for (row, line) in bottom.chunks_exact_mut(stride).enumerate() {
+        let t = (row as f32 / length as f32).min(1.0);
+        let gain = (256.0 - 188.0 * t * t * (3.0 - 2.0 * t)) as u16;
+        for px in line.as_chunks_mut::<4>().0 {
+            for c in &mut px[..3] {
+                let lift = if target.light { 255 * (256 - gain) } else { 0 };
+                *c = ((u16::from(*c) * gain + lift) >> 8) as u8;
+            }
+            px[3] = 255;
+        }
+    }
+}
+
 enum Fault {
     Memory(String),
     Render(String),
@@ -275,7 +343,59 @@ fn render_shared(ctx: &mut RenderContext, t: Target, stride: usize, len: usize) 
         shm.unlink();
         return Err(Fault::Render(e.to_string()));
     }
-    kitty::make_opaque(bytes);
+    finish_frame(bytes, t);
     drop(map);
     Ok(FramePixels::Shared(shm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_softens_only_the_right_edge_and_preserves_video_detail() {
+        let mut pixels = [255; 8 * 8 * 4];
+        pixels[4 * (4 * 8 + 7)] = 0;
+        finish_frame(
+            &mut pixels,
+            Target {
+                width: 8,
+                height: 8,
+                menu: Some(MenuShade {
+                    left: 5,
+                    top: 3,
+                    bottom: 5,
+                    feather: 2,
+                    tint: [20, 20, 40],
+                }),
+                ..Target::default()
+            },
+        );
+        let at = |x: usize, y: usize| pixels.as_chunks::<4>().0[y * 8 + x];
+        assert_eq!(at(3, 4), [255; 4]);
+        assert_eq!(at(6, 1), [255; 4]);
+        assert!(at(4, 4)[0] > at(5, 4)[0]);
+        assert!(at(6, 4)[0] > at(7, 4)[0]);
+        assert_eq!(at(6, 4)[3], 255);
+    }
+
+    #[test]
+    fn controls_fade_only_the_lower_picture() {
+        let mut t = Target {
+            width: 1,
+            height: 8,
+            fade: Some((3, 5)),
+            ..Target::default()
+        };
+        let mut pixels = [200; 32];
+        finish_frame(&mut pixels, t);
+        let rows = pixels.as_chunks::<4>().0;
+        assert!(rows[..4].iter().all(|p| *p == [200, 200, 200, 255]));
+        assert!(rows[3..].windows(2).all(|p| p[0][0] > p[1][0]));
+        assert!(rows.iter().all(|p| p[0] > 0 && p[3] == 255));
+        t.fade = None;
+        pixels.fill(200);
+        finish_frame(&mut pixels, t);
+        assert!(pixels.as_chunks::<4>().0.iter().all(|p| *p == [200, 200, 200, 255]));
+    }
 }

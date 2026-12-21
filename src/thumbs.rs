@@ -38,7 +38,7 @@ impl Thumbnailer {
         headers: Vec<String>,
         tx: Sender<T>,
     ) -> std::io::Result<Self> {
-        options.retain(|(k, _)| !matches!(k.as_str(), "hwdec" | "start" | "vf"));
+        options.retain(|(k, _)| !matches!(k.as_str(), "hwdec" | "start" | "vf" | "panscan"));
         for (k, v) in [
             ("audio", "no"),
             ("sid", "no"),

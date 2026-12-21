@@ -1,0 +1,113 @@
+# Bundled palettes. Use the base colour for translucent video overlays.
+
+[catppuccin-latte]
+text = "#4c4f69"
+muted = "#6c6f85"
+accent = "#8839ef"
+panel = "#eff1f5"
+danger = "#d20f39"
+
+[catppuccin-mocha]
+text = "#cdd6f4"
+muted = "#a6adc8"
+accent = "#cba6f7"
+panel = "#1e1e2e"
+danger = "#f38ba8"
+
+[dracula]
+text = "#f8f8f2"
+muted = "#bfbfb9"
+accent = "#bd93f9"
+panel = "#282a36"
+danger = "#ff5555"
+
+[everforest-dark]
+text = "#d3c6aa"
+muted = "#9da9a0"
+accent = "#a7c080"
+panel = "#2d353b"
+danger = "#e67e80"
+
+[gruvbox-dark]
+text = "#ebdbb2"
+muted = "#bdae93"
+accent = "#fabd2f"
+panel = "#282828"
+danger = "#fb4934"
+
+[gruvbox-light]
+text = "#3c3836"
+muted = "#7c6f64"
+accent = "#b57614"
+panel = "#fbf1c7"
+danger = "#9d0006"
+
+[one-dark]
+text = "#abb2bf"
+muted = "#9da5b4"
+accent = "#61afef"
+panel = "#282c34"
+danger = "#e06c75"
+
+[daylight]
+text = "#121519"
+muted = "#393b3f"
+accent = "#2349c4"
+panel = "#f8f9fb"
+danger = "#c11435"
+
+[graphite]
+text = "#ececec"
+muted = "#cdcdce"
+accent = "#4fd3e3"
+panel = "#3a3b3f"
+danger = "#ffacab"
+
+[oxide]
+text = "#f0e9ec"
+muted = "#cac2c7"
+accent = "#f77548"
+panel = "#0d0b0c"
+danger = "#eb5aa6"
+
+[paper]
+text = "#221f1b"
+muted = "#44413c"
+accent = "#08605b"
+panel = "#e9e5dc"
+danger = "#a62047"
+
+[prodest]
+text = "#e8edf5"
+muted = "#c1c6cf"
+accent = "#c8dffb"
+panel = "#0b0d11"
+danger = "#f26188"
+
+[rose-pine-dawn]
+text = "#575279"
+muted = "#6e6a86"
+accent = "#d7827e"
+panel = "#faf4ed"
+danger = "#b4637a"
+
+[rose-pine]
+text = "#e0def4"
+muted = "#908caa"
+accent = "#ebbcba"
+panel = "#191724"
+danger = "#eb6f92"
+
+[solarized-light]
+text = "#586e75"
+muted = "#657b83"
+accent = "#268bd2"
+panel = "#fdf6e3"
+danger = "#dc322f"
+
+[tokyo-night]
+text = "#c0caf5"
+muted = "#a9b1d6"
+accent = "#7aa2f7"
+panel = "#1a1b26"
+danger = "#f7768e"

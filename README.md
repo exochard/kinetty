@@ -33,6 +33,13 @@ Uninstalling is removing that file; settings live in `~/.config/kinetty/`.
 | h l, ← → | seek 5 s; H L 60 s |
 | j k, ↓ ↑ | volume |
 | m | mute |
+| / | search the selected external subtitle file |
+| n N | next or previous dialogue match |
+| M then a–z | save the current time under a letter |
+| ' then a–z | jump to a saved mark |
+| v | set loop start, set end, clear loop |
+| , . | step one frame backward or forward |
+| e | browse episodes supplied by the caller |
 | a s | next audio track, next subtitles |
 | z x | subtitle delay |
 | [ ] | previous or next chapter |
@@ -41,30 +48,53 @@ Uninstalling is removing that file; settings live in `~/.config/kinetty/`.
 | t o i | tracks, settings, statistics |
 | ? | keys and commands |
 | : | command line |
-| f | use the whole terminal |
+| f | switch between filling the terminal and fitting the entire picture |
 | Esc | close the top layer |
 | q | quit |
 
-Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. You can also click any shortcut below the timeline.
+Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
+
+Search reads local VTT, SRT and ASS files on demand. Embedded and burned-in subtitles cannot be searched. A mark lasts for the current file. A program that launches the player can receive changed marks in the result file.
 
 ## Commands
 
-`:` opens a command line with completion (Tab) and a live preview of what Enter will do. Esc closes it without doing anything.
+`:` opens a command line with completion (Tab) and a live preview of what Enter will do. Enter closes the prompt and runs the command. If the command fails, the error appears on the same line. Esc cancels. Up and Down recall earlier commands and restore your draft.
 
 ```
 :seek +30   :seek -1:30   :seek 12:34   :seek 50%
 :speed 1.25   :volume 80   :sub-delay +0.2
 :chapter 3   :audio jpn   :sub off
-:settings   :stats   :help   :reload   :profile cinema   :quit
+:episodes   :theme   :settings   :stats   :help   :reload   :profile cinema   :quit
 ```
 
 ## Settings
 
-`kinetty --sample-config > ~/.config/kinetty/config.toml` writes every setting with its default. Layers apply in this order: built-in defaults, the file, the selected profile, then `--set section.key=value`. `--print-config` shows the result and where each value came from.
+Edit `~/.config/kinetty/config.toml` and run `:reload` during playback. For example, add these shortcuts for skipping ahead and returning to normal speed.
+
+```toml
+[aliases]
+intro = "seek +90"
+normal = "speed 1"
+```
+
+Type `:intro` to jump ahead 90 seconds. Aliases appear in `?` and Tab completion. Each runs one complete built-in command. Names must be unique and cannot replace built-ins.
+
+`kinetty --sample-config` prints the defaults. The selected profile overrides the file, and `--set section.key=value` takes precedence over both. Use `--print-config` to see which layer supplied each setting.
+
+On Linux, try `KINETTY_ANIME=1 kinetty episode.mkv` for slightly crisper lines. The experimental OpenGL filter adjusts brightness near strong edges only when upscaling. Leave the variable unset for normal playback.
 
 Software decoding uses four threads below 4K. UHD and tracks with unknown dimensions use mpv’s automatic thread selection. Set `vd-lavc-threads` under `[engine.options]` to override this per-file choice.
 
-Themes are TOML files with colours only, in `~/.config/kinetty/themes/NAME.toml`, chosen with `[theme] name = "NAME"`. `NO_COLOR` turns colour off; focus then shows as reverse video.
+Playback fills the terminal by default. Controls appear over the video. Press `f` or double-click to show the entire frame without cropping. Set `full_terminal = false` under `[ui]` to start in fit mode.
+
+Open `:theme` or choose Theme in settings. Preview palettes with `j` and `k`. Enter applies the highlighted theme for this session. Esc restores the previous one. To keep a theme across launches, put its name in `config.toml`.
+
+```toml
+[theme]
+name = "tokyo-night"
+```
+
+A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bundled palette of the same name. `NO_COLOR` uses reverse video for focus.
 
 `:reload` reads the file again. A broken file keeps the working settings and names the key and line.
 

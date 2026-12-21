@@ -232,13 +232,45 @@ fn refuses_a_terminal_without_graphics_and_restores_it() {
 }
 
 #[test]
-fn paused_controls_show_the_skip_action_and_quit() {
+fn theme_picker_previews_cancels_and_applies() {
+    let source = clip(30);
+    let mut t = Term::spawn("theme", true, &args(&[&source]), Stdio::null(), &[]);
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("Skip opening", wait));
+    t.send(b" ?");
+    assert!(t.wait_for("Keys and commands", wait));
+    assert!(!t.output().contains("48;2;"), "help painted an opaque background");
+    t.send(b":theme\r");
+    assert!(t.wait_for("tokyo-night", wait));
+    t.send(b"j");
+    assert!(t.wait_for("48;2;136;57;239", wait));
+    t.send(b"h");
+    t.send(b":theme\rk");
+    assert!(t.wait_for("48;2;122;162;247", wait));
+    t.send(b"\r?");
+    assert!(t.wait_for("38;2;192;202;245", wait));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+}
+
+#[test]
+fn paused_controls_show_only_contextual_actions() {
     let source = clip(30);
     let mut t = Term::spawn("controls", true, &args(&[&source]), Stdio::null(), &[]);
     assert!(t.wait_for("Skip opening", Duration::from_secs(10)));
     t.send(b" ");
-    assert!(t.wait_for("Paused", Duration::from_secs(5)));
-    assert!(t.output().contains("quit"));
+    assert!(t.wait_for("AUSE", Duration::from_secs(5)));
+    let output = t.output();
+    assert!(!output.contains("quit"));
+    assert!(output.contains("38;2;"), "expected coloured text");
+    assert!(
+        !output.contains("48;2;"),
+        "controls covered the picture with cell backgrounds"
+    );
+    // The test terminal is 1200x800. A 16:9 clip fits in 1200x675.
+    assert!(t.wait_for("s=1200,v=800,", Duration::from_secs(5)));
+    t.send(b"f");
+    assert!(t.wait_for("s=1200,v=675,", Duration::from_secs(5)));
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
 }
@@ -275,7 +307,7 @@ fn separate_hovers_render_both_previews_with_one_decoder() {
     );
     assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
     t.send(b" ");
-    assert!(t.wait_for("Paused", Duration::from_secs(5)));
+    assert!(t.wait_for("AUSE", Duration::from_secs(5)));
     let wait_for_trace = |event: &str, count: usize| {
         let start = Instant::now();
         while std::fs::read_to_string(&trace)
@@ -313,13 +345,17 @@ fn the_prompt_keeps_q_and_enter_sends_one_seek() {
     let mut t = Term::spawn(
         "prompt",
         true,
-        &args(&[&media]),
+        &args(&["--set", "aliases.jump='seek +5'", &media]),
         Stdio::null(),
         &[("KINETTY_TRACE", &trace_s)],
     );
     assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
     t.send(b" ");
     std::thread::sleep(Duration::from_millis(400));
+    t.send(b":bogus\r");
+    assert!(t.wait_for("command not found", Duration::from_secs(5)));
+    t.send(b":speed 99\r");
+    assert!(t.wait_for("speed must be", Duration::from_secs(5)));
     t.send(b":seek +5q");
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(
@@ -329,7 +365,7 @@ fn the_prompt_keeps_q_and_enter_sends_one_seek() {
     );
     t.send(b"\x1b");
     std::thread::sleep(Duration::from_millis(300));
-    t.send(b":seek +5\r");
+    t.send(b":jum\t\r");
     std::thread::sleep(Duration::from_millis(500));
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
@@ -415,6 +451,90 @@ fn collect_events(listener: std::os::unix::net::UnixListener) -> std::thread::Jo
             .filter_map(|l| serde_json::from_str(&l).ok())
             .collect()
     })
+}
+
+#[test]
+fn navigation_keeps_marks_and_requests_an_episode() {
+    let dir = scratch("nav");
+    let path = dir.join("session.json");
+    let result = dir.join("result.json");
+    let sub = dir.join("main.vtt");
+    std::fs::write(
+        &sub,
+        "WEBVTT\n\n00:04.000 --> 00:06.000\nHello\n\n00:09.000 --> 00:12.000\nHello\n",
+    )
+    .unwrap();
+    let body = serde_json::json!({
+        "contract":1,"source":clip(30),"result":result,
+        "options":{"ao":"null","hwdec":"no"},"sub_files":[{"path":sub,"lang":"eng"}],
+        "episodes":[["1","First"],["2","Second"]],"episode":"1","marks":{"a":2.0}
+    });
+    std::fs::write(&path, body.to_string()).unwrap();
+    let trace = dir.join("trace.txt");
+    let mut t = Term::spawn(
+        "nav-tty",
+        true,
+        &["--session", path.to_str().unwrap()],
+        Stdio::null(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("ENG", wait));
+    t.send(b" /hello\r");
+    assert!(
+        t.wait_for("1/2", wait),
+        "{}",
+        t.output().chars().rev().take(180).collect::<String>()
+    );
+    t.send(b"Mb");
+    assert!(t.wait_for("Mark b", wait));
+    t.send(b"vnvv'ae");
+    assert!(t.wait_for("Second", wait));
+    t.send(b"j\r");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    let r: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
+    assert_eq!(r["reason"], "episode");
+    assert_eq!(r["episode"], "2");
+    assert_eq!(r["marks"]["b"], 4.0);
+    let log = std::fs::read_to_string(trace).unwrap();
+    for event in [
+        "set ab-loop-a 4",
+        "set ab-loop-b 9",
+        "set ab-loop-b no",
+        "set ab-loop-a no",
+        "seek 2.000 absolute",
+    ] {
+        assert!(log.lines().any(|line| line == event), "{event} missing from {log}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn session_selects_primary_captions_without_input() {
+    let dir = scratch("captions");
+    let path = dir.join("session.json");
+    let primary = dir.join("main.vtt");
+    let alt = dir.join("alt.vtt");
+    for sub in [&primary, &alt] {
+        std::fs::write(sub, "WEBVTT\n\n00:00.000 --> 00:25.000\nCaption\n").unwrap();
+    }
+    let body = serde_json::json!({
+        "contract": 1, "source": clip(30), "result": dir.join("result.json"),
+        "options": {"ao":"null","hwdec":"no"},
+        "sub_files": [{"path":primary,"lang":"eng"}, {"path":alt,"lang":"ita"}]
+    });
+    std::fs::write(&path, body.to_string()).unwrap();
+    let mut t = Term::spawn(
+        "primary",
+        true,
+        &["--session", path.to_str().unwrap()],
+        Stdio::null(),
+        &[],
+    );
+    assert!(t.wait_for("ENG", Duration::from_secs(5)));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -20,6 +20,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `render.rs`: render loop and the two alternating video image ids.
 - `kitty.rs`: capability probe, shared-memory and direct frame transport.
 - `term.rs`: terminal modes (`Session`), size, the writer.
+- `navigation.rs` holds per-file marks, loop points, subtitle matches and the prompt history.
 - `app.rs`: the event loop, actions, the command line, mouse handling.
 - `ui.rs`: `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
 - `actions.rs`: the action registry used by bindings, help and the config sample.

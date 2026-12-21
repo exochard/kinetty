@@ -2,6 +2,57 @@
 //! editor itself keeps. Nothing here is evaluated by a shell.
 
 use crate::text::parse_clock;
+use std::collections::BTreeMap;
+
+pub type Aliases = BTreeMap<String, String>;
+
+pub fn validate_aliases(aliases: &Aliases) -> Result<(), String> {
+    for (name, target) in aliases {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(format!("invalid alias name {name:?}"));
+        }
+        if COMMANDS.iter().any(|c| c.name == name)
+            || matches!(name.as_str(), "vol" | "delay" | "subs" | "play" | "prev" | "full" | "q")
+        {
+            return Err(format!("aliases.{name} shadows a built-in command"));
+        }
+        if target.chars().any(char::is_control) {
+            return Err(format!("aliases.{name} must be a single line"));
+        }
+        parse(target).map_err(|e| format!("aliases.{name}: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn resolve(line: &str, aliases: &Aliases) -> Result<Command, String> {
+    let line = line.trim();
+    if let Some(name) = line.split_whitespace().next()
+        && let Some(target) = aliases.get(name)
+    {
+        if line != name {
+            return Err(format!("{name} takes no argument"));
+        }
+        return parse(target);
+    }
+    parse(line)
+}
+
+pub fn names<'a>(line: &str, aliases: &'a Aliases) -> Vec<&'a str> {
+    complete(line)
+        .into_iter()
+        .map(|c| c.name)
+        .chain(
+            aliases
+                .keys()
+                .map(String::as_str)
+                .filter(|name| name.starts_with(line.trim_start())),
+        )
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SeekTarget {
@@ -43,6 +94,8 @@ pub enum ChapterPick {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
+    Episodes,
+    Themes,
     Help,
     Settings,
     Tracks,
@@ -138,6 +191,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         help: "Previous item",
     },
     CommandSpec {
+        name: "episodes",
+        usage: "episodes",
+        help: "Browse episodes",
+    },
+    CommandSpec {
+        name: "theme",
+        usage: "theme",
+        help: "Preview and choose a theme",
+    },
+    CommandSpec {
         name: "settings",
         usage: "settings",
         help: "Open settings",
@@ -160,7 +223,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "full-terminal",
         usage: "full-terminal",
-        help: "Video over the whole terminal",
+        help: "Toggle fill and fit",
     },
     CommandSpec {
         name: "reload",
@@ -279,6 +342,8 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "skip" => want_none(Command::Skip),
         "next" => want_none(Command::Next),
         "previous" | "prev" => want_none(Command::Previous),
+        "episodes" => want_none(Command::Open(Panel::Episodes)),
+        "theme" => want_none(Command::Open(Panel::Themes)),
         "settings" => want_none(Command::Open(Panel::Settings)),
         "tracks" => want_none(Command::Open(Panel::Tracks)),
         "stats" => want_none(Command::Open(Panel::Stats)),
@@ -287,7 +352,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "reload" => want_none(Command::Reload),
         "profile" => Ok(Command::Profile(need()?.to_string())),
         "quit" | "q" => want_none(Command::Quit),
-        other => Err(format!("unknown command {other:?}")),
+        other => Err(format!("command not found: {other}")),
     }
 }
 
@@ -369,15 +434,15 @@ impl Editor {
     }
 
     /// Complete the command name when exactly one matches.
-    pub fn complete(&mut self) {
+    pub fn complete(&mut self, aliases: &Aliases) {
         if self.text.contains(' ') {
             return;
         }
-        let matches = complete(&self.text);
+        let matches = names(&self.text, aliases);
         if let [only] = matches.as_slice() {
-            self.text = format!("{} ", only.name);
+            self.text = format!("{} ", only);
             self.end();
-        } else if let Some(prefix) = common_prefix(matches.iter().map(|c| c.name))
+        } else if let Some(prefix) = common_prefix(matches.iter().copied())
             && prefix.len() > self.text.len()
         {
             self.text = prefix;
@@ -442,14 +507,14 @@ mod tests {
     fn completion_extends_unique_names() {
         let mut e = Editor::default();
         e.insert("se");
-        e.complete();
+        e.complete(&Aliases::new());
         assert_eq!(e.text, "se"); // seek, settings
         e.insert("e");
-        e.complete();
+        e.complete(&Aliases::new());
         assert_eq!(e.text, "seek ");
         let mut e = Editor::default();
         e.insert("su");
-        e.complete();
+        e.complete(&Aliases::new());
         assert_eq!(e.text, "sub");
     }
 }

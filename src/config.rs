@@ -57,7 +57,7 @@ impl Default for Ui {
             time: TimeFormat::ElapsedTotal,
             mouse: true,
             thumbnails: true,
-            full_terminal: false,
+            full_terminal: true,
             reduced_motion: false,
         }
     }
@@ -101,6 +101,9 @@ pub struct Theme {
     pub background: Color,
     pub danger: Color,
 }
+
+pub static THEMES: std::sync::LazyLock<BTreeMap<String, toml::Table>> =
+    std::sync::LazyLock::new(|| toml::from_str(include_str!("themes.toml")).expect("bundled theme data"));
 
 impl Default for Theme {
     fn default() -> Self {
@@ -191,6 +194,7 @@ struct File {
     subtitles: Option<Value>,
     engine: Option<Value>,
     keys: Option<Value>,
+    aliases: Option<Value>,
     profiles: Option<Value>,
 }
 
@@ -203,6 +207,7 @@ pub struct Settings {
     pub subtitles: Subtitles,
     pub engine: Engine,
     pub keys: Keymap,
+    pub aliases: crate::command::Aliases,
     pub profile: Option<String>,
     /// Dotted key -> layer that set it, for diagnostics.
     pub origins: BTreeMap<String, String>,
@@ -217,6 +222,7 @@ impl Default for Settings {
             subtitles: Subtitles::default(),
             engine: Engine::default(),
             keys: Keymap::defaults(),
+            aliases: Default::default(),
             profile: None,
             origins: BTreeMap::new(),
         }
@@ -462,11 +468,19 @@ pub fn resolve(layers: &[Layer], profile: Option<&str>, themes: &Path) -> Result
             return Err(format!("theme name {name:?} must be a plain file name"));
         }
         let path = themes.join(format!("{name}.toml"));
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("theme {}: {e}", path.display()))?;
-        let file = Layer::parse(&path.display().to_string(), &text)?;
-        let mut colours = match file.table.get("theme") {
-            Some(Value::Table(t)) => t.clone(),
-            _ => file.table.clone(),
+        let mut colours = match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let file = Layer::parse(&path.display().to_string(), &text)?;
+                match file.table.get("theme") {
+                    Some(Value::Table(t)) => t.clone(),
+                    _ => file.table,
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => THEMES
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("unknown theme {name:?}"))?,
+            Err(e) => return Err(format!("theme {}: {e}", path.display())),
         };
         let _: Theme = Value::Table(colours.clone())
             .try_into()
@@ -496,6 +510,7 @@ pub fn resolve(layers: &[Layer], profile: Option<&str>, themes: &Path) -> Result
         subtitles: section(&merged, "subtitles")?,
         engine: section(&merged, "engine")?,
         keys,
+        aliases: section(&merged, "aliases")?,
         profile: chosen,
         origins,
     };
@@ -504,6 +519,7 @@ pub fn resolve(layers: &[Layer], profile: Option<&str>, themes: &Path) -> Result
 }
 
 fn validate(s: &Settings) -> Result<(), String> {
+    crate::command::validate_aliases(&s.aliases)?;
     let positive = [
         ("playback.seek", s.playback.seek),
         ("playback.seek_long", s.playback.seek_long),
@@ -609,6 +625,7 @@ pub fn sample() -> String {
     ));
     out.push_str("[subtitles]\nscale = 1.0\nfont = \"\"\nkeep_ass_style = true\n# border = 2.4\n# position = 100\n\n");
     out.push_str("[engine]\n# sharpen = 0.45\n[engine.options]\n# hwdec = \"auto-copy\"\n\n");
+    out.push_str("[aliases]\n# intro = \"seek +90\"\n# normal = \"speed 1\"\n\n");
     out.push_str("[keys.playback]\n");
     for s in ACTIONS {
         for k in s.keys {
@@ -684,6 +701,17 @@ mod tests {
     }
 
     #[test]
+    fn bundled_themes_resolve_without_files() {
+        assert!(THEMES.contains_key("tokyo-night"));
+        for name in THEMES.keys() {
+            let layer = Layer::from_overrides(&[format!("theme.name={name}")]).unwrap();
+            let theme = resolve(&[layer], None, &no_themes()).unwrap().theme;
+            assert_eq!(theme.name.as_ref(), Some(name));
+            assert_ne!(theme.text, theme.panel);
+        }
+    }
+
+    #[test]
     fn themes_are_colours_only() {
         let dir = std::env::temp_dir().join(format!("tp-theme-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -714,6 +742,26 @@ mod tests {
         assert!(err.contains("owned by the player"), "{err}");
         let s = resolve(&[layer("c", "[engine.options]\nhwdec = \"no\"\n")], None, &no_themes()).unwrap();
         assert_eq!(s.engine.options["hwdec"], "no");
+    }
+
+    #[test]
+    fn aliases_are_complete_builtin_commands() {
+        let load = |entry: &str| resolve(&[layer("c", &format!("[aliases]\n{entry}"))], None, &no_themes());
+        let s = load(r#"intro = "seek +90""#).unwrap();
+        assert_eq!(
+            crate::command::resolve("intro", &s.aliases),
+            crate::command::parse("seek +90")
+        );
+        assert!(crate::command::resolve("intro 5", &s.aliases).is_err());
+        for entry in [
+            r#"q = "help""#,
+            r#"seek = "quit""#,
+            r#"a = "a""#,
+            r#"a = "speed 99""#,
+            r#"a = "seek""#,
+        ] {
+            assert!(load(entry).is_err(), "{entry}");
+        }
     }
 
     #[test]

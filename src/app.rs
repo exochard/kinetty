@@ -95,6 +95,9 @@ impl Media {
 
 /// What the caller handed over, or the standalone defaults.
 pub struct Context {
+    pub episodes: Vec<(String, String)>,
+    pub episode: Option<String>,
+    pub marks: std::collections::BTreeMap<char, f64>,
     pub sources: Vec<String>,
     pub title: Option<String>,
     pub headers: Vec<String>,
@@ -118,6 +121,9 @@ impl Context {
     pub fn standalone(sources: Vec<String>) -> Self {
         Context {
             sources,
+            episodes: vec![],
+            episode: None,
+            marks: Default::default(),
             title: None,
             headers: Vec::new(),
             skips: Vec::new(),
@@ -141,6 +147,13 @@ impl Context {
         let events = Events::connect(m.events.as_deref())?;
         Ok(Context {
             sources: vec![m.source],
+            episodes: m
+                .episodes
+                .into_iter()
+                .map(|(ep, title)| (crate::text::clean(&ep), crate::text::clean(&title)))
+                .collect(),
+            episode: m.episode,
+            marks: m.marks,
             title: (!m.title.is_empty()).then(|| crate::text::clean(&m.title)),
             headers: m.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect(),
             skips: m.skips,
@@ -178,6 +191,8 @@ impl Context {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuKind {
+    Episodes,
+    Themes,
     Tracks,
     Settings,
     Quality,
@@ -188,6 +203,7 @@ pub enum MenuKind {
 #[derive(Clone, Debug)]
 pub struct Menu {
     pub kind: MenuKind,
+    pub preview: Option<config::Theme>,
     pub cursor: usize,
     pub scroll: usize,
 }
@@ -221,6 +237,8 @@ pub struct ActiveSkip {
 pub struct Ui {
     pub size: term::Size,
     pub prompt: Option<Editor>,
+    pub searching: bool,
+    history: crate::navigation::History,
     /// Text and target the prompt's preview showed at the last draw.
     pub prompt_target: Option<(String, f64)>,
     pub menus: Vec<Menu>,
@@ -258,6 +276,8 @@ pub struct App {
     engine: Arc<crate::mpv::Mpv>,
     next_request: u64,
     quality_pick: Option<String>,
+    episode_pick: Option<String>,
+    pub nav: crate::navigation::Navigation,
     previews: Previews,
     reported_failure: Option<String>,
 }
@@ -301,6 +321,9 @@ pub fn run(
     let input = InputThread::spawn(tx.clone())?;
 
     let mut options = crate::engine::base_options();
+    if settings.ui.full_terminal {
+        options.push(("panscan".into(), "1".into()));
+    }
     for (k, v) in &settings.engine.options {
         options.push((k.clone(), v.clone()));
     }
@@ -333,6 +356,19 @@ pub fn run(
     }
     let mut renderer = Renderer::spawn(mpv.clone(), transport, writer.frames())
         .map_err(|e| anyhow::anyhow!("video output could not start: {e}"))?;
+    // Keep the shader available for mpv to reopen after a renderer reset.
+    #[cfg(target_os = "linux")]
+    let _lines = if renderer.stats.gpu.load(Ordering::SeqCst) && std::env::var("KINETTY_ANIME").as_deref() == Ok("1") {
+        match line_shader(&mpv) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                crate::text::trace(&format!("line shader unavailable: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     // Sharpening makes up for the software scaler; the GPU path scales with
     // mpv's own shaders and is left as mpv draws it.
     let sharpen = ctx.sharpen.or(settings.engine.sharpen).filter(|s| *s > 0.0);
@@ -407,6 +443,26 @@ pub fn run(
     drop(session);
     result?;
     Ok(outcome)
+}
+
+// libmpv loads custom shaders by path. An anonymous file keeps the
+// shader bundled with the binary and needs no writable config directory.
+#[cfg(target_os = "linux")]
+fn line_shader(mpv: &crate::mpv::Mpv) -> anyhow::Result<std::fs::File> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    // SAFETY: the name is NUL-terminated. A nonnegative return is a fresh fd.
+    let fd = unsafe { libc::memfd_create(c"kinetty-lines".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: ownership of the new fd passes to the file exactly once.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    file.write_all(include_bytes!("lines.glsl"))?;
+    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    mpv.command(&["change-list", "glsl-shaders", "append", &path])?;
+    Ok(file)
 }
 
 fn subtitle_options(s: &Settings) -> Vec<(String, String)> {
@@ -550,7 +606,10 @@ fn list_themes() -> Vec<String> {
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.strip_suffix(".toml").map(str::to_string))
         .collect();
+    names.retain(|n| !n.starts_with('.') && !n.is_empty() && *n == crate::text::clean(n));
+    names.extend(config::THEMES.keys().cloned());
     names.sort();
+    names.dedup();
     names
 }
 
@@ -616,6 +675,8 @@ impl App {
             ui: Ui {
                 size,
                 prompt: None,
+                searching: false,
+                history: Default::default(),
                 prompt_target: None,
                 menus: Vec::new(),
                 reveal_until: Some(Instant::now() + Duration::from_secs(3)),
@@ -643,6 +704,8 @@ impl App {
             engine,
             next_request: 1,
             quality_pick: None,
+            episode_pick: None,
+            nav: Default::default(),
             previews: Previews {
                 worker: None,
                 source: String::new(),
@@ -762,6 +825,8 @@ impl App {
             duration: self.media.duration,
             sub_delay: self.media.sub_delay,
             quality: self.quality_pick.clone(),
+            episode: self.episode_pick.clone(),
+            marks: self.nav.changed.clone(),
             error: error.or_else(|| self.last_error.clone()).map(|e| redact(&e)),
         }
     }
@@ -1007,10 +1072,24 @@ impl App {
                 true
             }
             EngineEvent::FileLoaded => {
+                self.nav = crate::navigation::Navigation {
+                    marks: self.ctx.marks.clone(),
+                    ..Default::default()
+                };
                 self.media.loaded = true;
                 self.skipped.iter_mut().for_each(|s| *s = false);
-                for s in self.ctx.sub_files.clone() {
-                    let mut args = vec!["sub-add".to_string(), s.path.clone(), "auto".into()];
+                // Session captions arrive after mpv has selected embedded tracks.
+                let sid = self
+                    .ctx
+                    .options
+                    .iter()
+                    .find(|(k, _)| k == "sid")
+                    .map(|(_, v)| v)
+                    .or_else(|| self.settings.engine.options.get("sid"));
+                let primary = sid.is_none_or(|s| s == "auto");
+                for (i, s) in self.ctx.sub_files.clone().into_iter().enumerate() {
+                    let mode = if primary && i == 0 { "select" } else { "auto" };
+                    let mut args = vec!["sub-add".to_string(), s.path, mode.into()];
                     if !s.title.is_empty() || !s.lang.is_empty() {
                         args.push(if s.title.is_empty() {
                             s.lang.clone()
@@ -1117,6 +1196,56 @@ impl App {
     /// Whether ranges of this kind are skipped without asking.
     pub fn auto_skips(&self, kind: &str) -> bool {
         self.ctx.auto_skip.iter().any(|k| k == kind) || self.settings.playback.auto_skip.iter().any(|k| k == kind)
+    }
+
+    fn jump_match(&mut self, backwards: bool) {
+        let delay = self.media.sub_delay;
+        if self.engine.property("current-tracks/sub/external-filename").as_deref() != Some(&self.nav.track)
+            || self.nav.matches.is_empty()
+        {
+            self.say(Tone::Info, "Search this subtitle track with /");
+            return;
+        }
+        if let Some((i, t)) = self.nav.next(self.shown_time().unwrap_or_default() - delay, backwards)
+            && self.seek_to(t + delay).is_some()
+        {
+            self.say(
+                Tone::Info,
+                format!("/{}  {i}/{}", self.nav.query, self.nav.matches.len()),
+            );
+        }
+    }
+
+    fn loop_point(&mut self) {
+        if !self.media.can_seek() {
+            self.say(Tone::Info, "This stream cannot loop");
+            return;
+        }
+        let Some(now) = self.shown_time() else { return };
+        if self.nav.looping {
+            self.set_prop("ab-loop-b", "no".into());
+            self.set_prop("ab-loop-a", "no".into());
+            self.nav.looping = false;
+            self.nav.loop_start = None;
+            self.say(Tone::Info, "Loop off");
+        } else if let Some(a) = self.nav.loop_start {
+            if now <= a {
+                self.nav.loop_start = None;
+                self.say(Tone::Info, "Loop cancelled · end must follow start");
+                return;
+            }
+            self.set_prop("ab-loop-a", a.to_string());
+            self.set_prop("ab-loop-b", now.to_string());
+            self.nav.looping = true;
+            self.seek_to(a);
+            self.say(
+                Tone::Info,
+                format!("Loop {} – {}", crate::text::clock(a), crate::text::clock(now)),
+            );
+        } else {
+            self.nav.loop_start = Some(now);
+            self.say(Tone::Info, format!("Loop start · {}", crate::text::clock(now)));
+        }
     }
 
     fn seek_by(&mut self, delta: f64) {
@@ -1263,14 +1392,44 @@ impl App {
         }
     }
 
+    pub fn display_theme(&self) -> &config::Theme {
+        self.ui
+            .menus
+            .last()
+            .and_then(|m| m.preview.as_ref())
+            .unwrap_or(&self.settings.theme)
+    }
+
+    fn theme_choice(&self, index: usize) -> Result<(config::Theme, Vec<String>), String> {
+        let mut overrides = self.overrides.clone();
+        overrides.retain(|o| !o.starts_with("theme.name="));
+        if index == 0 {
+            return Ok((config::Theme::default(), overrides));
+        }
+        let name = &self.ui.themes[index - 1];
+        overrides.push(format!("theme.name={}", toml::Value::String(name.clone())));
+        let s = config::load(self.profile_arg.as_deref(), &overrides, self.config_file.as_deref())?;
+        Ok((s.theme, overrides))
+    }
+
     fn open(&mut self, kind: MenuKind) {
         if self.ui.menus.last().is_some_and(|m| m.kind == kind) {
             self.ui.menus.pop();
             return;
         }
         self.ui.prompt = None;
-        let cursor = ui::menu_rows(self, &kind).iter().position(|r| !r.heading).unwrap_or(0);
+        let cursor = ui::menu_rows(self, &kind)
+            .iter()
+            .position(|r| {
+                if matches!(kind, MenuKind::Themes | MenuKind::Episodes) {
+                    r.active
+                } else {
+                    !r.heading
+                }
+            })
+            .unwrap_or(0);
         self.ui.menus.push(Menu {
+            preview: None,
             kind,
             cursor,
             scroll: 0,
@@ -1279,6 +1438,7 @@ impl App {
 
     fn toggle_full(&mut self, io: &mut Io<'_>) {
         self.ui.full_terminal = !self.ui.full_terminal;
+        self.set_prop("panscan", if self.ui.full_terminal { "1" } else { "0" }.into());
         self.refresh_layout(io);
     }
 
@@ -1313,8 +1473,33 @@ impl App {
             ActionId::Settings => self.open(MenuKind::Settings),
             ActionId::Stats => self.open(MenuKind::Stats),
             ActionId::Help => self.open(MenuKind::Help),
-            ActionId::Command => {
+            ActionId::Episodes => {
+                if self.ctx.episodes.is_empty() {
+                    self.say(Tone::Info, "No episodes supplied");
+                } else {
+                    self.open(MenuKind::Episodes)
+                }
+            }
+            ActionId::Frame => self.async_cmd(&["frame-step"]),
+            ActionId::BackFrame => self.async_cmd(&["frame-back-step"]),
+            ActionId::Loop => self.loop_point(),
+            ActionId::MatchNext | ActionId::MatchPrev => self.jump_match(id == ActionId::MatchPrev),
+            ActionId::Mark | ActionId::Jump => {
+                self.nav.mark_pending = Some(id == ActionId::Mark);
+                self.say(
+                    Tone::Info,
+                    if id == ActionId::Mark {
+                        "Set mark · a–z"
+                    } else {
+                        "Jump to mark · a–z"
+                    },
+                );
+            }
+            ActionId::Command | ActionId::Search => {
+                self.ui.searching = id == ActionId::Search;
+                self.ui.history.reset();
                 self.ui.menus.clear();
+                self.ui.message = None;
                 self.ui.prompt = Some(Editor::default());
             }
             ActionId::FullTerminal => self.toggle_full(io),
@@ -1345,7 +1530,11 @@ impl App {
 
     /// What the typed command would do, for the live preview.
     pub fn preview(&self, line: &str) -> Result<(String, Option<f64>), String> {
-        let cmd = command::parse(line)?;
+        self.preview_command(command::resolve(line, &self.settings.aliases)?)
+    }
+
+    fn preview_command(&self, cmd: Command) -> Result<(String, Option<f64>), String> {
+        let is_audio = matches!(cmd, Command::Audio(_));
         let now = self.media.time.unwrap_or(0.0);
         Ok(match cmd {
             Command::Seek(t) => {
@@ -1386,11 +1575,7 @@ impl App {
                 )
             }
             Command::Audio(p) | Command::Sub(p) => {
-                let kind = if line.trim_start().starts_with("audio") {
-                    TrackKind::Audio
-                } else {
-                    TrackKind::Sub
-                };
+                let kind = if is_audio { TrackKind::Audio } else { TrackKind::Sub };
                 match p {
                     TrackPick::Off => ("off".into(), None),
                     TrackPick::Next => ("next track".into(), None),
@@ -1428,35 +1613,48 @@ impl App {
             },
             Command::Next => ("next item".into(), None),
             Command::Previous => ("previous item".into(), None),
+            Command::Open(Panel::Episodes) if self.ctx.episodes.is_empty() => return Err("No episodes supplied".into()),
             Command::Open(p) => (format!("open {p:?}").to_lowercase(), None),
-            Command::FullTerminal => ("whole terminal".into(), None),
+            Command::FullTerminal => ("fill or fit".into(), None),
             Command::Reload => ("read settings again".into(), None),
             Command::Quit => ("leave playback".into(), None),
         })
     }
 
     fn submit(&mut self, io: &mut Io<'_>) {
-        let Some(ed) = self.ui.prompt.clone() else { return };
-        let cmd = match command::parse(&ed.text) {
+        let Some(ed) = self.ui.prompt.take() else { return };
+        let target = self.ui.prompt_target.take();
+        if ed.text.trim().is_empty() {
+            return;
+        }
+        if self.ui.searching {
+            let path = self
+                .engine
+                .property("current-tracks/sub/external-filename")
+                .unwrap_or_default();
+            match self.nav.search(&path, &ed.text) {
+                Ok(()) => self.jump_match(false),
+                Err(e) => self.say(Tone::Error, e),
+            }
+            return;
+        }
+        self.ui.history.record(ed.text.clone());
+        let cmd = match command::resolve(&ed.text, &self.settings.aliases) {
             Ok(c) => c,
             Err(e) => {
-                // Invalid input stays editable and sends nothing.
                 self.say(Tone::Error, e);
                 return;
             }
         };
-        if let Err(e) = self.preview(&ed.text) {
-            self.say(Tone::Error, e);
-            return;
-        }
-        // Commit what the preview showed for this exact text; if it was never
-        // drawn (keys arrived faster than a frame), what it would show now.
-        let shown = match &self.ui.prompt_target {
-            Some((text, t)) if *text == ed.text => Some(*t),
-            _ => self.preview(&ed.text).ok().and_then(|p| p.1),
+        let preview = match self.preview_command(cmd.clone()) {
+            Ok((_, t)) => t,
+            Err(e) => {
+                self.say(Tone::Error, e);
+                return;
+            }
         };
-        self.ui.prompt = None;
-        self.ui.prompt_target = None;
+        // Preserve the last displayed seek target when playback has moved on.
+        let shown = target.filter(|(text, _)| *text == ed.text).map(|(_, t)| t).or(preview);
         let result = match cmd {
             Command::Seek(_) => {
                 // Commit the target the preview showed, not a recomputation.
@@ -1507,6 +1705,8 @@ impl App {
             }
             Command::Open(p) => {
                 self.open(match p {
+                    Panel::Episodes => MenuKind::Episodes,
+                    Panel::Themes => MenuKind::Themes,
                     Panel::Help => MenuKind::Help,
                     Panel::Settings => MenuKind::Settings,
                     Panel::Tracks => MenuKind::Tracks,
@@ -1568,6 +1768,25 @@ impl App {
             self.suspend(io);
             return;
         }
+        if let Some(set) = self.nav.mark_pending.take() {
+            self.ui.message = None;
+            if let KeyCode::Char(c) = k.code
+                && c.is_ascii_lowercase()
+            {
+                if set {
+                    if let Some(t) = self.shown_time() {
+                        self.nav.marks.insert(c, t);
+                        self.nav.changed.insert(c, t);
+                        self.say(Tone::Info, format!("Mark {c} · {}", crate::text::clock(t)));
+                    }
+                } else if let Some(&t) = self.nav.marks.get(&c) {
+                    self.seek_to(t);
+                } else {
+                    self.say(Tone::Error, format!("No mark {c}"));
+                }
+            }
+            return;
+        }
         if self.ui.prompt.is_some() {
             self.prompt_key(k, io);
             return;
@@ -1591,7 +1810,11 @@ impl App {
                 self.ui.prompt_target = None;
             }
             KeyCode::Enter => self.submit(io),
-            KeyCode::Tab => ed.complete(),
+            KeyCode::Up | KeyCode::Down if !self.ui.searching => {
+                ed.text = self.ui.history.recall(&ed.text, k.code == KeyCode::Up);
+                ed.end();
+            }
+            KeyCode::Tab if !self.ui.searching => ed.complete(&self.settings.aliases),
             KeyCode::Backspace => {
                 if !ed.backspace() && ed.text.is_empty() {
                     self.ui.prompt = None;
@@ -1664,6 +1887,16 @@ impl App {
                 self.ui.menus.pop();
             }
             _ => return false,
+        }
+        if menu.kind == MenuKind::Themes
+            && let Some(m) = self.ui.menus.last()
+            && m.kind == MenuKind::Themes
+            && m.cursor != menu.cursor
+        {
+            let preview = self.theme_choice(m.cursor).ok().map(|(theme, _)| theme);
+            if let Some(m) = self.ui.menus.last_mut() {
+                m.preview = preview;
+            }
         }
         true
     }
@@ -1755,27 +1988,22 @@ impl App {
                     self.settings.playback.auto_skip.push(kind);
                 }
             }
-            ui::RowAction::Theme => {
-                let mut names = vec![None];
-                names.extend(self.ui.themes.iter().cloned().map(Some));
-                let cur = names.iter().position(|n| *n == self.settings.theme.name).unwrap_or(0);
-                let next = names[(cur + 1) % names.len()].clone();
-                let mut overrides = self.overrides.clone();
-                overrides.retain(|o| !o.starts_with("theme.name="));
-                if let Some(n) = &next {
-                    overrides.push(format!("theme.name={n}"));
-                }
-                match config::load(self.profile_arg.as_deref(), &overrides, self.config_file.as_deref()) {
-                    Ok(s) => {
-                        self.settings.theme = s.theme;
-                        self.overrides = overrides;
-                    }
-                    Err(e) => self.say(Tone::Error, e),
-                }
-                if next.is_none() {
-                    self.settings.theme = config::Theme::default();
+            ui::RowAction::Episode(ep) => {
+                self.ui.menus.pop();
+                if self.ctx.episode.as_ref() != Some(&ep) {
+                    self.episode_pick = Some(ep);
+                    self.end = Some((EndKind::Episode, None));
                 }
             }
+            ui::RowAction::Theme => self.open(MenuKind::Themes),
+            ui::RowAction::PickTheme => match self.theme_choice(row) {
+                Ok((theme, overrides)) => {
+                    self.settings.theme = theme;
+                    self.overrides = overrides;
+                    self.ui.menus.pop();
+                }
+                Err(e) => self.say(Tone::Error, e),
+            },
             ui::RowAction::Glyphs => {
                 self.settings.ui.glyphs = match self.settings.ui.glyphs {
                     config::Glyphs::Unicode => config::Glyphs::Ascii,
@@ -2029,12 +2257,46 @@ impl App {
             self.ui.size = s;
         }
         self.ui.layout = ui::layout(self, Instant::now());
+        self.update_target(io);
+    }
+
+    fn update_target(&self, io: &mut Io<'_>) {
         let v = self.ui.layout.video_px;
+        let panel = if self.ui.no_color {
+            config::Theme::default().panel
+        } else {
+            self.display_theme().panel
+        };
         io.renderer.set_target(Target {
+            light: matches!(panel, config::Color::Rgb(r,g,b) if u16::from(r)+u16::from(g)+u16::from(b) > 3*127),
             width: v.2,
             height: v.3,
             place: ui::pixel_place(self.ui.size, v.0, v.1),
             visible: v.2 > 0 && v.3 > 0,
+            menu: self.ui.layout.menu.and_then(|rect| {
+                let config::Color::Rgb(r, g, b) = panel else {
+                    return None;
+                };
+                let size = self.ui.size;
+                let x = u32::from(rect.x) * size.cell_w();
+                let top = u32::from(rect.y) * size.cell_h();
+                let bottom = u32::from(rect.bottom()) * size.cell_h();
+                if x >= v.0 + v.2 || top >= v.1 + v.3 || bottom <= v.1 {
+                    return None;
+                }
+                Some(render::MenuShade {
+                    left: x.saturating_sub(v.0),
+                    top: top.saturating_sub(v.1),
+                    bottom: bottom.saturating_sub(v.1),
+                    feather: u32::from(rect.width) * size.cell_w() / 2,
+                    tint: [r, g, b],
+                })
+            }),
+            fade: self
+                .ui
+                .layout
+                .fade_y
+                .map(|y| (y.saturating_sub(v.1), self.ui.size.px_h.saturating_sub(y))),
         });
     }
 
@@ -2050,13 +2312,10 @@ impl App {
             .ui
             .prompt
             .as_ref()
+            .filter(|_| !self.ui.searching)
             .and_then(|ed| Some((ed.text.clone(), self.preview(&ed.text).ok()?.1?)));
-        let layout = ui::layout(self, now);
-        let before = self.ui.layout.video_px;
-        self.ui.layout = layout;
-        if self.ui.layout.video_px != before {
-            self.refresh_layout(io);
-        }
+        self.ui.layout = ui::layout(self, now);
+        self.update_target(io);
         let app = &*self;
         io.terminal.draw(|f| ui::draw(f, app, &app.ui.layout))?;
         Ok(())

@@ -273,6 +273,8 @@ pub fn base_options() -> Vec<(String, String)> {
         ("hwdec", "auto-copy"),
         ("idle", "yes"),
         ("sub-auto", "fuzzy"),
+        ("sub-visibility", "yes"),
+        ("subs-fallback", "yes"),
         ("sws-scaler", "lanczos"),
         ("zimg-scaler", "spline36"),
         // The GPU renderer's scaling and debanding, as a graphical mpv's

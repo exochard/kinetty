@@ -9,6 +9,7 @@ mod engine;
 mod gl;
 mod kitty;
 mod mpv;
+mod navigation;
 mod render;
 mod session;
 mod term;
@@ -129,6 +130,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     duration: None,
                     sub_delay: 0.0,
                     quality: None,
+                    episode: None,
+                    marks: Default::default(),
                     error: Some(app::redact(&format!("{e:#}"))),
                 };
                 if let Err(w) = session::write_result(p, &failed) {
