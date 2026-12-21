@@ -16,13 +16,10 @@ struct Entry {
 }
 
 fn label(path: &str) -> String {
-    if path.contains("://") {
-        return "Stream".into();
-    }
     if path == "-" {
         return "Standard input".into();
     }
-    crate::text::clean(path.rsplit('/').next().unwrap_or(path))
+    crate::text::address_name(path)
 }
 
 fn entries(engine: &Mpv) -> Result<Vec<Entry>, &'static str> {
@@ -126,6 +123,6 @@ mod tests {
     #[test]
     fn playlist_labels_strip_paths_and_hide_signed_links() {
         assert_eq!(label("/films/first\npart.mkv"), "first part.mkv");
-        assert_eq!(label("https://user:pass@example.org/title?token=secret"), "Stream");
+        assert_eq!(label("https://user:pass@example.org/title?token=secret"), "example.org");
     }
 }

@@ -36,6 +36,7 @@ Every key, command and setting. The [README](../README.md) covers installation.
 | f | switch between filling the terminal and fitting the entire picture |
 | Esc | close the top layer |
 | q | quit |
+| ctrl-z | stop the job and return to the shell; `fg` resumes |
 
 Prefix a step with a count. With the default bindings, `3l` seeks forward
 15 seconds and `2k` raises the volume by two steps. Counts also work with
@@ -50,7 +51,7 @@ If a matching track is out of sync, pause at the first voice after a silence. Pr
 
 Press `p` to preview. Move one timeline cell with `h` or `l`. Zoom in with `k` and out with `j`. Comma and period move by the nominal frame duration when available, so variable frame rates can give uneven steps. Enter seeks to the preview. Esc leaves playback alone. Pause first to keep the picture still while you look around.
 
-Press `v` at each end of a selection to start looping. A third press clears it. Use `y` for the preview or playback time and `Y` for both loop endpoints separated by a space. The player sends an OSC 52 request. Your terminal decides whether to allow it.
+Press `v` at each end of a selection to start looping. A third press clears it, and so does opening another item. Use `y` for the preview or playback time and `Y` for both loop endpoints separated by a space. The player sends an OSC 52 request. Your terminal decides whether to allow it.
 
 A program that launches the player through a session can receive changed marks in the result file when playback ends.
 
@@ -138,10 +139,14 @@ A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bu
 | --- | --- |
 | Local Linux with kitty | Run `kinetty --check` for graphics support and pixel dimensions. |
 | SSH | Direct graphics use the shell connection. Open `i` and compare Written with Replaced if playback stutters. |
-| A multiplexer or another terminal | Run the check inside the pane. Graphics replies and pixel dimensions must reach the player. Clipboard requests depend on OSC 52 support. |
+| A multiplexer or another terminal | Run the check inside the pane. Graphics replies and pixel dimensions must reach the player, which refuses to start without them. Clipboard requests depend on OSC 52 support. |
 | A script without a controlling terminal | Use `--capabilities` or `--list-marks FILE`. Playback requires a terminal. |
 
 `kinetty --list-marks FILE` reads local history without opening the player. Its JSON has the shape `{"contract":1,"marks":{"a":3.0}}`. Times are seconds. A file without saved marks returns an empty marks object. A caller can check for `list-marks` in the features array from `--capabilities`.
+
+## Remote addresses
+
+An untitled stream shows its file name, or its host when the address names no media file. User names, passwords and query strings stay off the screen and out of messages, traces and results. Like any command-line argument, an address you type is still visible in the process list. A session manifest keeps it out.
 
 ## Callers
 

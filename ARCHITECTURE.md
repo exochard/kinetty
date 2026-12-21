@@ -20,7 +20,8 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `inspector.rs` samples mpv and process memory while the statistics menu is open. The writer counts flushed and replaced video images.
 - `render.rs`: render loop and target geometry. The terminal writer alternates image IDs after coalescing frames.
 - `kitty.rs`: capability probe, shared-memory and direct frame transport.
-- `term.rs`: terminal modes (`Session`), size, the writer.
+- `term.rs`: process signals, terminal modes (`Session`), job control, size, the writer.
+- `text.rs`: display text. It cleans metadata, names streams and cuts credentials out of addresses.
 - `dialogue.rs` reads local subtitles on a worker and owns the optional FFmpeg extraction process.
 - `cues.rs` parses SRT, WebVTT and ASS into rows with a start and an end. A row's index identifies it until the track changes.
 - `navigation.rs` holds per-file marks, loop points and the filtered cue list. It finds the line spoken at a given time.
@@ -43,4 +44,5 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - mpv owns the clock. The UI shows the last observed time, or a pending seek target that is cleared when mpv confirms or rejects the seek.
 - Paste and typed text in the command line never reach key bindings.
 - Settings and themes are data. Nothing in them is executed; mpv options that would take the screen, input or scripting are refused.
-- Metadata is cleaned of control characters before display. Headers and URL query strings never reach the screen or a trace.
+- Metadata is cleaned of control characters before display. Headers, credentials and URL query strings never reach the screen or a trace: `text::trace`, `say` and the error paths redact what they are given, and stream titles come from `text::media_name`.
+- `Session::enter` takes the installed `Signals`, so a signal during the graphics probe still restores the terminal.

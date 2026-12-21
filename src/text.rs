@@ -78,14 +78,142 @@ pub fn parse_clock(s: &str) -> Option<f64> {
     Some(total)
 }
 
+/// Cut credentials and query strings out of the addresses in a message, so a
+/// signed link reaches neither the screen nor a log.
+pub fn redact(text: &str) -> String {
+    let mut short = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(body) = rest.find("://").map(|at| at + 3) {
+        let before = rest[..body - 3]
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "+.-".contains(c))
+            .chars()
+            .next_back();
+        let quote = before.filter(|c| matches!(c, '\'' | '"'));
+        let closes = |i: usize| {
+            let after = rest[body + i + 1..].chars().next();
+            after.is_none_or(|c| c.is_whitespace() || ".,:;)".contains(c))
+        };
+        let end = rest[body..]
+            .char_indices()
+            .find(|&(i, c)| match quote {
+                Some(q) => c == q && closes(i),
+                None => c.is_whitespace(),
+            })
+            .map_or(rest.len(), |(i, _)| body + i);
+        let address = &rest[..end];
+        match address[body..].find(['?', '#']) {
+            Some(cut) => {
+                short.push_str(&address[..body + cut]);
+                short.push_str("?…");
+            }
+            None => short.push_str(address),
+        }
+        rest = &rest[end..];
+    }
+    short.push_str(rest);
+
+    let mut out = String::with_capacity(short.len());
+    let mut rest = short.as_str();
+    while let Some(body) = rest.find("://").map(|at| at + 3) {
+        let host = rest[body..]
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .map_or(rest.len(), |i| body + i);
+        let shown = rest[body..host].rfind('@').map_or(body, |i| body + i + 1);
+        out.push_str(&rest[..body]);
+        out.push_str(&rest[shown..host]);
+        rest = &rest[host..];
+    }
+    out.push_str(rest);
+
+    // A name cut from an address keeps the query without the scheme.
+    out.split_inclusive(char::is_whitespace)
+        .map(|word| match word.split_once('?') {
+            Some((name, query)) if query.contains('=') => {
+                format!("{name}?…{}", &query[query.trim_end().len()..])
+            }
+            _ => word.to_string(),
+        })
+        .collect()
+}
+
+const MEDIA: [&str; 21] = [
+    "3gp", "aac", "avi", "flac", "flv", "m2ts", "m4a", "m4v", "mka", "mkv", "mov", "mp3", "mp4", "mpeg", "mpg", "ogg",
+    "ogv", "opus", "ts", "wav", "webm",
+];
+
+fn unescape(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        let hex = |i: usize| tail.get(i).and_then(|b| char::from(*b).to_digit(16));
+        if let (b'%', Some(high), Some(low)) = (byte, hex(0), hex(1)) {
+            out.push((high * 16 + low) as u8);
+            rest = &tail[2..];
+        } else {
+            out.push(byte);
+            rest = tail;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A short name for an address: the file when it names one, else the host.
+pub fn address_name(address: &str) -> String {
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return clean(address.rsplit('/').next().unwrap_or(address));
+    };
+    if scheme == "file" {
+        return clean(&unescape(rest.rsplit('/').next().unwrap_or(rest)));
+    }
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let file = unescape(path.rsplit('/').next().unwrap_or(path));
+    let media = |ext: &str| MEDIA.contains(&ext.to_ascii_lowercase().as_str());
+    if file
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && !stem.contains('?') && media(ext))
+    {
+        return clean(&file);
+    }
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) if !name.starts_with('[') || name.ends_with(']') => (name, port),
+        _ => (host, ""),
+    };
+    let named = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || ".-_[]:".contains(c));
+    if named && port.chars().all(|c| c.is_ascii_digit()) {
+        clean(host)
+    } else {
+        "Stream".into()
+    }
+}
+
+/// The title of an item, unless mpv made it from a remote address; that one
+/// becomes [`address_name`], without the query a signed link carries.
+pub fn media_name(title: &str, path: &str) -> String {
+    const LOCAL: [&str; 4] = ["file", "fd", "av", "memory"];
+    let remote = path
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !LOCAL.contains(&scheme));
+    if remote {
+        let plain = unescape(path);
+        let plain = plain.split('\0').next().unwrap_or_default();
+        if path.ends_with(title) || plain.ends_with(title) {
+            return address_name(path);
+        }
+        return clean(&redact(title));
+    }
+    clean(title)
+}
+
 /// Append a diagnostic line to `$KINETTY_TRACE` when it is set.
-/// Tests read it to count commands; it never holds headers.
+/// Tests read it to count commands; it never holds headers or signed links.
 pub fn trace(line: &str) {
     use std::io::Write as _;
     if let Some(path) = std::env::var_os("KINETTY_TRACE")
         && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
     {
-        let _ = writeln!(f, "{line}");
+        let _ = writeln!(f, "{}", redact(line));
     }
 }
 
@@ -107,6 +235,60 @@ mod tests {
         assert!(cut.ends_with('…'));
         assert_eq!(fit("short", 10, true), "short");
         assert_eq!(fit("abcdefgh", 6, true), "abc...");
+    }
+
+    #[test]
+    fn redaction_hides_credentials_and_signed_queries() {
+        for (text, shown) in [
+            ("plain text", "plain text"),
+            ("what? a = b", "what? a = b"),
+            (
+                "open https://cdn.x/v.m3u8?token=abc failed",
+                "open https://cdn.x/v.m3u8?… failed",
+            ),
+            (
+                "Opening 'https://cdn.x/v.ts?k=a b&t=c' for reading",
+                "Opening 'https://cdn.x/v.ts?…' for reading",
+            ),
+            (
+                "url=\"https://x/it's.mkv?k=1\", next",
+                "url=\"https://x/it's.mkv?…\", next",
+            ),
+            ("rtsp://me:pw@cam.local/live#t=1", "rtsp://cam.local/live?…"),
+            ("https://me:p@w@x.org", "https://x.org"),
+            (
+                "https://proxy/https://me:pw@x.org/a?k=1 end",
+                "https://proxy/https://x.org/a?… end",
+            ),
+            ("a.mkv?ticket=abc: Not found\n", "a.mkv?… Not found\n"),
+            ("two http://a/?x=1 http://b/?y=2", "two http://a/?… http://b/?…"),
+        ] {
+            assert_eq!(redact(text), shown);
+        }
+    }
+
+    #[test]
+    fn streams_are_named_without_their_keys() {
+        for (address, name) in [
+            ("https://me:pw@cdn.x/films/Night%20train.mkv?key=s", "Night train.mkv"),
+            ("https://cdn.x:8443/hls/master.m3u8?key=s", "cdn.x:8443"),
+            ("https://cdn.x/watch?v=s", "cdn.x"),
+            ("https://cdn.x/a%3Fkey=s.mkv", "cdn.x"),
+            ("http://[::1]:80/live", "[::1]:80"),
+            ("http://[::1]/live", "[::1]"),
+            ("edl://%30%https://cdn.x/live?key=s", "Stream"),
+            ("http://me:p/w@cdn.x/live", "Stream"),
+            ("file:///films/a%20b.mkv", "a b.mkv"),
+        ] {
+            assert_eq!(address_name(address), name);
+        }
+        let signed = "https://cdn.x/a.mkv?key=x%2Fsecret";
+        assert_eq!(media_name("secret", signed), "a.mkv");
+        assert_eq!(media_name("a.mkv?key=x%2Fsecret", signed), "a.mkv");
+        assert_eq!(media_name("", signed), "a.mkv");
+        assert_eq!(media_name("Night train", signed), "Night train");
+        assert_eq!(media_name("what?.mkv", "/films/what?.mkv"), "what?.mkv");
+        assert_eq!(media_name("lavfi:testsrc", "av://lavfi:testsrc"), "lavfi:testsrc");
     }
 
     #[test]

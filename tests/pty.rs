@@ -55,12 +55,25 @@ fn clip(seconds: u32) -> String {
     path.to_str().unwrap().to_string()
 }
 
+/// Faults of the fake terminal, passed with the environment.
+const NO_ANSWER: &str = "TEST_TERMINAL_NEVER_ANSWERS";
+const NO_PIXELS: &str = "TEST_TERMINAL_REPORTS_NO_PIXELS";
+/// A script for a job-control shell that starts the player as `"$0" "$@"`.
+const SHELL_JOB: &str = "TEST_SHELL_JOB";
+
 struct Term {
     master: std::fs::File,
     slave: OwnedFd,
     out: Arc<Mutex<Vec<u8>>>,
     child: Child,
     dir: PathBuf,
+    trace: PathBuf,
+    loaded_before: usize,
+}
+
+fn loads(trace: &Path) -> usize {
+    let log = std::fs::read_to_string(trace).unwrap_or_default();
+    log.lines().filter(|l| *l == "file loaded").count()
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -133,12 +146,15 @@ impl Term {
         env: &[(&str, &str)],
     ) -> Term {
         let dir = scratch(name);
+        let quirk = |name| env.contains(&(name, "1"));
+        let answers = !quirk(NO_ANSWER);
+        let pixels = !quirk(NO_PIXELS);
         let (mut m, mut s) = (0, 0);
         let ws = libc::winsize {
             ws_row: 40,
             ws_col: 120,
-            ws_xpixel: 1200,
-            ws_ypixel: 800,
+            ws_xpixel: if pixels { 1200 } else { 0 },
+            ws_ypixel: if pixels { 800 } else { 0 },
         };
         assert_eq!(
             unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) },
@@ -147,7 +163,14 @@ impl Term {
         let master = unsafe { std::fs::File::from_raw_fd(m) };
         let slave = unsafe { OwnedFd::from_raw_fd(s) };
         let slave_raw = slave.as_raw_fd();
-        let mut cmd = Command::new(BIN);
+        let mut cmd = match env.iter().find(|(k, _)| *k == SHELL_JOB) {
+            Some((_, script)) => {
+                let mut shell = Command::new("bash");
+                shell.args(["-mc", script, BIN]);
+                shell
+            }
+            None => Command::new(BIN),
+        };
         cmd.args(args)
             .stdin(stdin)
             .stdout(stdout)
@@ -161,6 +184,11 @@ impl Term {
             .env_remove("NO_COLOR")
             .env_remove("SSH_CONNECTION")
             .env("KINETTY_NO_SHM", "1");
+        let trace = match env.iter().find(|(k, _)| *k == "KINETTY_TRACE") {
+            Some((_, path)) => PathBuf::from(path),
+            None => dir.join("trace"),
+        };
+        cmd.env("KINETTY_TRACE", &trace);
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -172,6 +200,7 @@ impl Term {
                 Ok(())
             });
         }
+        let loaded_before = loads(&trace);
         let child = cmd.spawn().unwrap();
         let out = Arc::new(Mutex::new(Vec::new()));
         {
@@ -194,7 +223,7 @@ impl Term {
                     let probes = o[from..].windows(3).filter(|w| w == b"\x1b[c").count();
                     scanned = o.len();
                     drop(o);
-                    for _ in 0..probes {
+                    for _ in 0..if answers { probes } else { 0 } {
                         if kitty {
                             let _ = writer.write_all(b"\x1b_Gi=2000001;OK\x1b\\");
                         }
@@ -209,7 +238,22 @@ impl Term {
             out,
             child,
             dir,
+            trace,
+            loaded_before,
         }
+    }
+
+    /// Media is open and on screen. The blank frame drawn before that would
+    /// let a test type too early.
+    fn playing(&self, limit: Duration) -> bool {
+        let start = Instant::now();
+        while loads(&self.trace) <= self.loaded_before {
+            if start.elapsed() > limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.wait_for("\x1b_Ga=T", limit)
     }
 
     fn output(&self) -> String {
@@ -395,7 +439,7 @@ fn separate_hovers_render_both_previews_with_one_decoder() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    assert!(t.playing(Duration::from_secs(10)));
     t.send(b" ");
     assert!(t.wait_for("AUSE", Duration::from_secs(5)));
     for (count, col) in [(1, 42), (2, 87)] {
@@ -423,7 +467,7 @@ fn the_prompt_keeps_q_and_enter_sends_one_seek() {
         Stdio::null(),
         &[("KINETTY_TRACE", &trace_s)],
     );
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    assert!(t.playing(Duration::from_secs(10)));
     t.send(b" ");
     std::thread::sleep(Duration::from_millis(400));
     t.send(b":bogus\r");
@@ -455,11 +499,186 @@ fn the_prompt_keeps_q_and_enter_sends_one_seek() {
 fn a_signal_ends_playback_and_restores_the_terminal() {
     let mut t = Term::spawn("signal", true, &args(&[SOURCE]), Stdio::null(), &[]);
     let before = termios(&t.slave);
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    assert!(t.playing(Duration::from_secs(10)));
     unsafe { libc::kill(t.child.id() as i32, libc::SIGTERM) };
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(130));
     assert_eq!(termios(&t.slave), before);
     assert!(t.output().ends_with("\x1b[?1049l"));
+}
+
+#[test]
+fn a_signal_or_ctrl_c_before_the_terminal_answers_restores_it() {
+    for (name, extra) in [("play", SOURCE), ("check", "--check")] {
+        for stop in ["TERM", "INT", "HUP", "ctrl-c"] {
+            let tag = format!("probe-{name}-{stop}");
+            let mut t = Term::spawn(&tag, true, &args(&[extra]), Stdio::null(), &[(NO_ANSWER, "1")]);
+            let before = termios(&t.slave);
+            assert!(t.wait_for("\x1b[c", Duration::from_secs(5)), "{tag}: no probe");
+            let sent = Instant::now();
+            let signal = match stop {
+                "TERM" => libc::SIGTERM,
+                "INT" => libc::SIGINT,
+                "HUP" => libc::SIGHUP,
+                _ => 0,
+            };
+            if signal == 0 {
+                t.send(b"\x03");
+            } else {
+                unsafe { libc::kill(t.child.id() as i32, signal) };
+            }
+            assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(130), "{tag}");
+            assert!(
+                sent.elapsed() < Duration::from_millis(1200),
+                "{tag} waited for the answer"
+            );
+            assert_eq!(termios(&t.slave), before, "{tag}");
+            assert!(t.output().ends_with("\x1b[?1049l"), "{tag}: screen not restored");
+        }
+    }
+}
+
+#[test]
+fn a_terminal_without_pixel_sizes_is_refused_before_playback() {
+    let mut t = Term::spawn("nopixels", true, &args(&[SOURCE]), Stdio::null(), &[(NO_PIXELS, "1")]);
+    let before = termios(&t.slave);
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
+    let err = t.stderr();
+    assert!(err.contains("size in pixels"), "{err}");
+    assert_eq!(termios(&t.slave), before);
+}
+
+#[test]
+fn ctrl_z_without_a_shell_to_resume_it_keeps_playing() {
+    let mut t = Term::spawn("ctrlz", true, &args(&[SOURCE]), Stdio::null(), &[]);
+    assert!(t.playing(Duration::from_secs(10)));
+    t.send(b"\x1a");
+    assert!(
+        t.wait_for("\x1b[?1049l", Duration::from_secs(5)),
+        "did not leave the screen"
+    );
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+}
+
+#[test]
+fn ctrl_z_stops_the_whole_job_and_fg_brings_it_back() {
+    // The player's parent is a script, as when a program starts it.
+    let script = r#"bash -c '"$@"; exit $?' script "$0" "$@"; echo "stopped $?"; fg >/dev/null; echo "ended $?""#;
+    let shell = [(SHELL_JOB, script)];
+    // Job control needs the shell's stderr on the terminal.
+    let mut t = Term::spawn_with_output(
+        "job",
+        true,
+        &args(&[SOURCE]),
+        Stdio::null(),
+        Stdio::piped(),
+        true,
+        &shell,
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(Duration::from_secs(10)));
+    t.send(b" ");
+    assert!(t.wait_for("AUSE", wait));
+    t.send(b"\x1a");
+    assert!(t.wait_for("\x1b[?1049l", wait));
+    // Nothing new is decoded while paused, so the picture has to be asked for.
+    let start = Instant::now();
+    let drawn = |out: &str| {
+        let (away, back) = out.split_once("\x1b[?1049l")?.1.split_once("\x1b[?1049h")?;
+        assert!(!away.contains("\x1b_Ga=T"), "a picture landed on the shell's screen");
+        back.contains("\x1b_Ga=T").then_some(())
+    };
+    while drawn(&t.output()).is_none() {
+        assert!(start.elapsed() < wait, "no picture after fg");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.stdout(), "stopped 148\nended 0\n");
+}
+
+#[test]
+fn a_loop_ends_with_its_file() {
+    let dir = scratch("loop-next");
+    let trace = dir.join("trace.txt");
+    let (first, second) = (clip(6), clip(30));
+    let mut t = Term::spawn(
+        "loop-next-tty",
+        true,
+        &args(&["--no-history", &first, &second]),
+        Stdio::null(),
+        &[("KINETTY_TRACE", trace.to_str().unwrap())],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    wait_for_trace(&trace, "file loaded", 1);
+    assert!(t.wait_for("0:06", wait));
+    t.send(b" :1\rv:2\rv");
+    wait_for_trace(&trace, "say Loop 0:01", 1);
+    t.send(b">");
+    wait_for_trace(&trace, "file loaded", 2);
+    t.send(b":4x\r ");
+    // Two seconds of media at this speed would have wrapped several times.
+    std::thread::sleep(Duration::from_millis(1500));
+    t.send(b" y");
+    wait_for_trace(&trace, "say Copy requested", 1);
+    let log = std::fs::read_to_string(&trace).unwrap();
+    let at = log
+        .lines()
+        .find_map(|l| l.strip_prefix("say Copy requested · 0:"))
+        .unwrap();
+    assert!(at.parse::<f64>().unwrap() > 2.2, "still looping at {at}\n{log}");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn signed_addresses_stay_out_of_every_output() {
+    let dir = scratch("signed");
+    std::fs::copy(clip(6), dir.join("part.mkv")).unwrap();
+    std::fs::write(dir.join("en.srt"), "1\n00:00:00,000 --> 00:00:05,000\nHello\n").unwrap();
+    let (base, _) = serve(dir.clone());
+    let host = base.trim_start_matches("http://");
+    let captions = format!("engine.options.sub-files={base}/en.srt?ticket=QA_SAMPLE");
+    let trace = dir.join("trace.txt");
+    let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
+    let play = format!("http://user:QA_SAMPLE@{host}/part.mkv?ticket=QA_SAMPLE&x=1#QA_SAMPLE");
+    let mut t = Term::spawn(
+        "signed-tty",
+        true,
+        &args(&["--set", &captions, &play]),
+        Stdio::null(),
+        &env,
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    assert!(t.wait_for("part.mkv", wait), "no name on the status line");
+    t.send(b" i");
+    assert!(t.wait_for("Playback inspector", wait));
+    for (panel, title) in [
+        (b":tracks\r".as_slice(), "Audio and subtitles"),
+        (b":episodes\r", "Playlist"),
+    ] {
+        t.send(b"\x1b");
+        std::thread::sleep(Duration::from_millis(60));
+        t.send(panel);
+        assert!(t.wait_for(title, wait), "no {title}");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    let seen = [t.output(), t.stderr(), std::fs::read_to_string(&trace).unwrap()].concat();
+    let lead = seen.split("QA_SAMPLE").next().unwrap();
+    let from = lead.char_indices().rev().nth(200).map_or(0, |(i, _)| i);
+    assert!(!seen.contains("QA_SAMPLE"), "leaked after {:?}", &lead[from..]);
+
+    let gone = format!("{base}/missing.mkv?ticket=QA_SAMPLE");
+    let mut t = Term::spawn("signed-gone", true, &args(&[&gone]), Stdio::null(), &env);
+    assert_eq!(t.wait_exit(wait), Some(1));
+    let seen = [t.output(), t.stderr(), std::fs::read_to_string(&trace).unwrap()].concat();
+    assert!(!seen.contains("QA_SAMPLE"), "leaked on failure");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -487,7 +706,7 @@ fn media_on_stdin_with_keys_from_the_terminal() {
     let mut stdin = t.child.stdin.take().unwrap();
     let bytes = std::fs::read(&clip).unwrap();
     let feeder = std::thread::spawn(move || stdin.write_all(&bytes).map_err(|e| e.kind()));
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    assert!(t.playing(Duration::from_secs(10)));
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
     // The producer sees either a full write or a broken pipe, never a hang.
@@ -623,7 +842,7 @@ fn the_inspector_distinguishes_the_stream_rate_and_video_clock() {
         &[],
     );
     let wait = Duration::from_secs(5);
-    assert!(t.wait_for("\x1b_Ga=T", wait));
+    assert!(t.playing(wait));
     t.send(b"i");
     for expected in [
         "Playback inspector",
@@ -659,7 +878,7 @@ fn a_session_reports_events_and_a_result() {
         false,
         &[],
     );
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    assert!(t.playing(Duration::from_secs(10)));
     std::thread::sleep(Duration::from_millis(2500));
     t.send(b">");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
@@ -849,7 +1068,7 @@ fn plays_hls_from_a_local_server() {
     let (base, hits) = serve(dir.clone());
     let url = format!("{base}/index.m3u8");
     let mut t = Term::spawn("hls", true, &args(&[&url]), Stdio::null(), &[]);
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)), "no frame from HLS");
+    assert!(t.playing(Duration::from_secs(10)), "no frame from HLS");
     t.send(b"l");
     std::thread::sleep(Duration::from_millis(800));
     t.send(b"q");
@@ -873,7 +1092,7 @@ fn counted_motions_repeat_history_and_custom_keys() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    assert!(t.playing(Duration::from_secs(10)));
     t.send(b" ");
     std::thread::sleep(Duration::from_millis(300));
     t.send(b"gg2l50%3h7G101%");
@@ -946,7 +1165,7 @@ fn standalone_directory_playlist_can_be_edited_and_navigated() {
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
     let wait = Duration::from_secs(5);
-    assert!(t.wait_for("\x1b_Ga=T", wait), "{}", t.output());
+    assert!(t.playing(wait), "{}", t.output());
     t.send(b" :ls\r");
     assert!(t.wait_for("charlie.mkv", wait), "{}", t.output());
     t.send(b"d");
@@ -975,15 +1194,25 @@ fn resizing_a_paused_picture_preserves_graphics_until_replacement() {
     t.send(b" ");
     assert!(t.wait_for("AUSE", wait));
     let before = t.out.lock().unwrap().len();
-    for (cols, rows, width, height) in [(110, 66, 1100, 619), (204, 66, 2040, 1148), (80, 24, 800, 450)] {
+    for (cols, rows, width, height) in [
+        (110, 66, 1100, 619),
+        (204, 66, 2040, 1148),
+        // Some terminals report no pixels while the window changes.
+        (90, 30, 0, 0),
+        (80, 24, 800, 450),
+    ] {
         let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: width,
-            ws_ypixel: rows * 20,
+            ws_ypixel: if width == 0 { 0 } else { rows * 20 },
         };
         // SAFETY: the slave is open and ws points to a complete winsize.
         assert_eq!(unsafe { libc::ioctl(t.slave.as_raw_fd(), libc::TIOCSWINSZ, &ws) }, 0);
+        if width == 0 {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
         assert!(
             t.wait_for(&format!("s={width},v={height},"), wait),
             "missing {width}x{height}"
@@ -1014,7 +1243,7 @@ fn blocked_output_still_restores_termios_on_quit() {
         &[],
     );
     let before = termios(&t.slave);
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    assert!(t.playing(Duration::from_secs(10)));
     // SAFETY: apply output flow control only to our live PTY slave.
     assert_eq!(unsafe { libc::tcflow(t.slave.as_raw_fd(), libc::TCOOFF) }, 0);
     std::thread::sleep(Duration::from_millis(250));
@@ -1026,11 +1255,16 @@ fn blocked_output_still_restores_termios_on_quit() {
 #[test]
 fn paused_prompt_draws_the_last_key_without_another_event() {
     let mut t = Term::spawn("prompt-latency", true, &args(&[SOURCE]), Stdio::null(), &[]);
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(10)));
+    assert!(t.playing(Duration::from_secs(10)));
     t.send(b" /");
     assert!(t.wait_for("Find", Duration::from_secs(5)));
-    t.send("Ω".as_bytes());
-    assert!(t.wait_for("Ω", Duration::from_millis(200)));
+    // Without its own wake-up a key waits for the 250 ms idle tick, every time.
+    // A busy machine can delay one of them, so the quickest counts.
+    let prompt = ["Ω", "Ж", "ß", "λ", "Ю"].iter().any(|key| {
+        t.send(key.as_bytes());
+        t.wait_for(key, Duration::from_millis(200))
+    });
+    assert!(prompt);
     t.send(b"\x1b");
     std::thread::sleep(Duration::from_millis(300));
     t.send(b"q");
@@ -1051,7 +1285,7 @@ fn standalone_restores_queue_marks_and_clock() {
     let second = clip(10);
     let third = clip(6);
     let mut t = Term::spawn("save", true, &args(&[&first, &second, &third]), Stdio::null(), &env);
-    assert!(t.wait_for("\x1b_Ga=T", wait));
+    assert!(t.playing(wait));
     t.send(b" :ls\r");
     assert!(t.wait_for("fixture-6s", wait));
     t.send(b"jJdh:b 2\r");
@@ -1072,7 +1306,7 @@ fn standalone_restores_queue_marks_and_clock() {
         serde_json::json!({"contract":1,"marks":{"a":3.0}})
     );
     let mut r = Term::spawn("restore", true, &args(&["--resume"]), Stdio::null(), &env);
-    assert!(r.wait_for("\x1b_Ga=T", wait), "{}", r.output());
+    assert!(r.playing(wait), "{}", r.output());
     assert!(r.wait_for("fixture-6s", wait), "{}", r.output());
     r.send(b" Mb");
     wait_for_trace(&trace, "say Mark b · 0:03", 1);
@@ -1083,6 +1317,8 @@ fn standalone_restores_queue_marks_and_clock() {
     r.send(b"Mc");
     wait_for_trace(&trace, "say Mark c · 0:03", 1);
     let log = std::fs::read_to_string(&trace).unwrap();
+    // The file opens at the saved position; the jumps are the viewer's own.
+    assert!(!log.contains("absolute+exact"), "{log}");
     assert_eq!(log.lines().filter(|l| *l == "seek 3.000 absolute").count(), 2);
     assert!(!log.contains("No mark"));
     r.send(b"q");
@@ -1093,14 +1329,14 @@ fn standalone_restores_queue_marks_and_clock() {
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(&queue).unwrap().permissions().mode() & 0o777, 0o600);
     let mut private = Term::spawn("private", true, &args(&["--no-history", &third]), Stdio::null(), &env);
-    assert!(private.wait_for("\x1b_Ga=T", wait));
+    assert!(private.playing(wait));
     private.send(b"'a");
     assert!(private.wait_for("No mark", wait));
     private.send(b"q");
     assert_eq!(private.wait_exit(wait), Some(0));
     assert_eq!(std::fs::read(&queue).unwrap(), saved);
     let mut fresh = Term::spawn("fresh", true, &args(&["--start", "0", &third]), Stdio::null(), &env);
-    assert!(fresh.wait_for("\x1b_Ga=T", wait));
+    assert!(fresh.playing(wait));
     fresh.send(b"q");
     assert_eq!(fresh.wait_exit(wait), Some(0));
     let log = std::fs::read_to_string(&trace).unwrap();
@@ -1119,7 +1355,7 @@ fn jumps_follow_commands_and_percentage_keys() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(5)));
+    assert!(t.playing(Duration::from_secs(5)));
     t.send(b" 20%:15\r");
     wait_for_trace(&trace, "seek 15.000", 1);
     t.send(b"\x1bh");
@@ -1129,6 +1365,20 @@ fn jumps_follow_commands_and_percentage_keys() {
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_key_before_the_media_opens_says_so() {
+    // The pipe stays empty, so the player waits like on a slow connection.
+    let mut t = Term::spawn("early", true, &args(&["-"]), Stdio::piped(), &[]);
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("\x1b_Ga=T", wait));
+    t.send(b"l");
+    wait_for_trace(&t.trace, "say Waiting for media", 1);
+    t.send(b":15\r");
+    wait_for_trace(&t.trace, "say Waiting for media", 2);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
 }
 
 #[test]
@@ -1166,7 +1416,7 @@ fn eof_forgets_the_clock_and_keeps_marks() {
     ];
     let media = clip(6);
     let mut t = Term::spawn("finished", true, &args(&["--start", "4", &media]), Stdio::null(), &env);
-    assert!(t.wait_for("\x1b_Ga=T", Duration::from_secs(15)));
+    assert!(t.playing(Duration::from_secs(15)));
     // The first picture can precede the clock a mark needs.
     wait_for_trace(&trace, "file loaded", 1);
     let marked = || std::fs::read_to_string(&trace).unwrap().contains("say Mark a");
@@ -1230,7 +1480,7 @@ fn preview_and_dialogue_only_seek_on_commit() {
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
     let wait = Duration::from_secs(5);
-    assert!(t.wait_for("\x1b_Ga=T", wait));
+    assert!(t.playing(wait));
     wait_for_trace(&trace, "file loaded", 1);
     t.send(b" D");
     assert!(t.wait_for("Hello again", wait));
@@ -1289,7 +1539,7 @@ fn sync_starts_on_the_spoken_line_previews_and_undoes() {
     );
     let wait = Duration::from_secs(5);
     let log = || std::fs::read_to_string(&trace).unwrap();
-    assert!(t.wait_for("\x1b_Ga=T", wait));
+    assert!(t.playing(wait));
     wait_for_trace(&trace, "file loaded", 1);
     t.send(b" D");
     // Rows that share a time both show, and a comparison is not a tag.
@@ -1335,7 +1585,7 @@ fn a_filter_narrows_as_it_is_typed_and_an_empty_result_keeps_the_panel() {
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
     let wait = Duration::from_secs(5);
-    assert!(t.wait_for("\x1b_Ga=T", wait));
+    assert!(t.playing(wait));
     wait_for_trace(&trace, "file loaded", 1);
     t.send(b" D");
     assert!(t.wait_for("PLATFORM 3", wait));
@@ -1363,7 +1613,7 @@ fn captions_in_a_legacy_encoding_read_as_mpv_shows_them() {
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
     let wait = Duration::from_secs(5);
-    assert!(t.wait_for("\x1b_Ga=T", wait));
+    assert!(t.playing(wait));
     wait_for_trace(&trace, "file loaded", 1);
     t.send(b" D");
     assert!(

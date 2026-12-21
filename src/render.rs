@@ -116,6 +116,12 @@ impl Renderer {
         }
     }
 
+    /// Draw the current picture again; a paused video sends no new one.
+    pub fn redraw(&self) {
+        self.target.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+        self.signal.notify();
+    }
+
     /// Stop the thread and free the render context. Must run before the
     /// last `Arc<Mpv>` is dropped.
     pub fn shutdown(&mut self) {

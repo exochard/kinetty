@@ -9,6 +9,7 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -25,6 +26,8 @@ pub enum Transport {
 pub enum ProbeError {
     NoAnswer,
     Refused(String),
+    /// A signal or Ctrl-C arrived before the answer.
+    Cancelled,
     Io(io::Error),
 }
 
@@ -33,6 +36,7 @@ impl std::fmt::Display for ProbeError {
         match self {
             ProbeError::NoAnswer => write!(f, "the terminal did not answer the Kitty graphics query"),
             ProbeError::Refused(why) => write!(f, "the terminal refused Kitty graphics ({why})"),
+            ProbeError::Cancelled => write!(f, "cancelled"),
             ProbeError::Io(e) => write!(f, "terminal probe failed: {e}"),
         }
     }
@@ -49,8 +53,8 @@ pub fn allow_shm() -> bool {
 
 /// Ask the terminal which transport works. The TTY must already be in raw
 /// mode so the answer is not echoed. A DA1 query bounds the wait: terminals
-/// that ignore graphics still answer it.
-pub fn probe(tty: &mut File, allow_shm: bool) -> Result<Transport, ProbeError> {
+/// that ignore graphics still answer it. `cancel` ends the wait early.
+pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Transport, ProbeError> {
     let mut query = Vec::new();
     write!(
         query,
@@ -74,7 +78,12 @@ pub fn probe(tty: &mut File, allow_shm: bool) -> Result<Transport, ProbeError> {
     tty.write_all(&query).map_err(ProbeError::Io)?;
     tty.flush().map_err(ProbeError::Io)?;
 
-    let answer = read_until_da1(tty, Duration::from_millis(1500)).map_err(ProbeError::Io)?;
+    let answer = read_until_da1(tty, Duration::from_millis(1500), cancel);
+    // Raw mode hands Ctrl-C over as a byte, and no answer contains one.
+    if cancel.load(Ordering::SeqCst) || answer.as_ref().is_ok_and(|a| a.contains(&0x03)) {
+        return Err(ProbeError::Cancelled);
+    }
+    let answer = answer.map_err(ProbeError::Io)?;
     drop(shm);
     let text = String::from_utf8_lossy(&answer);
     if !text.contains("\x1b[?") {
@@ -96,13 +105,15 @@ pub fn probe(tty: &mut File, allow_shm: bool) -> Result<Transport, ProbeError> {
     })
 }
 
-fn read_until_da1(tty: &mut File, limit: Duration) -> io::Result<Vec<u8>> {
+fn read_until_da1(tty: &mut File, limit: Duration, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
+    // A signal can land just before poll; a short wait notices it anyway.
+    const SLICE: Duration = Duration::from_millis(100);
     let deadline = Instant::now() + limit;
     let mut out = Vec::new();
     let mut buf = [0u8; 512];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left.is_zero() || cancel.load(Ordering::SeqCst) || out.contains(&0x03) {
             return Ok(out);
         }
         let mut pfd = libc::pollfd {
@@ -111,7 +122,7 @@ fn read_until_da1(tty: &mut File, limit: Duration) -> io::Result<Vec<u8>> {
             revents: 0,
         };
         // SAFETY: one valid pollfd for the duration of the call.
-        let n = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+        let n = unsafe { libc::poll(&mut pfd, 1, left.min(SLICE).as_millis() as i32 + 1) };
         if n < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -120,7 +131,7 @@ fn read_until_da1(tty: &mut File, limit: Duration) -> io::Result<Vec<u8>> {
             return Err(e);
         }
         if n == 0 {
-            return Ok(out);
+            continue;
         }
         let got = tty.read(&mut buf)?;
         if got == 0 {

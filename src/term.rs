@@ -60,8 +60,45 @@ fn output_tty() -> io::Result<File> {
         .open("/dev/tty")
 }
 
+/// Stop the whole job, so a script that started the player hands the prompt
+/// back too; returns once a shell continues it. With no shell to do that the
+/// kernel ignores the request, where SIGSTOP would hang the window for good.
+pub fn stop_job() {
+    // SAFETY: plain signals. The group's copy is ignored here, because another
+    // thread could take it after this one is drawing again; the raised copy
+    // stops the process before `raise` returns.
+    unsafe {
+        let before = libc::signal(libc::SIGTSTP, libc::SIG_IGN);
+        libc::kill(0, libc::SIGTSTP);
+        libc::signal(libc::SIGTSTP, before);
+        libc::raise(libc::SIGTSTP);
+    }
+}
+
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[2J";
 const LEAVE: &[u8] = b"\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[0m\x1b[2J\x1b[?25h\x1b[?1049l";
+
+/// Signals the player answers itself. [`Session::enter`] asks for them, so a
+/// signal can never end the process while the terminal is still taken.
+pub struct Signals {
+    pub end: Arc<AtomicBool>,
+    pub winch: Arc<AtomicBool>,
+}
+
+impl Signals {
+    pub fn install() -> io::Result<Self> {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
+        let signals = Signals {
+            end: Arc::default(),
+            winch: Arc::default(),
+        };
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal_hook::flag::register(sig, signals.end.clone())?;
+        }
+        signal_hook::flag::register(SIGWINCH, signals.winch.clone())?;
+        Ok(signals)
+    }
+}
 
 /// Raw mode, alternate screen, hidden cursor, mouse and paste reporting.
 /// Dropping it restores the saved termios and every mode it set.
@@ -72,7 +109,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn enter() -> io::Result<Self> {
+    pub fn enter(_: &Signals) -> io::Result<Self> {
         let tty = output_tty()?;
         let mut saved: libc::termios = unsafe { std::mem::zeroed() };
         // SAFETY: tcgetattr fills a termios we own.
@@ -158,6 +195,7 @@ struct Slots {
     video: Mutex<Option<Frame>>,
     thumb: Mutex<Option<Frame>>,
     woken: AtomicBool,
+    held: AtomicBool,
     spare: Mutex<Option<Vec<u8>>>,
     write_us: AtomicU64,
     written: AtomicU64,
@@ -302,6 +340,13 @@ impl Writer {
         }
     }
 
+    /// Drop pictures instead of writing them while the shell has the screen.
+    /// Once this returns, none is on its way.
+    pub fn hold(&self, on: bool) {
+        self.slots.held.store(on, Ordering::SeqCst);
+        self.sync();
+    }
+
     /// Block until queued output has been written.
     pub fn sync(&self) {
         let (tx, rx) = mpsc::channel();
@@ -346,6 +391,9 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots) {
             handle(m, &mut buf);
         }
         let mut frames = slots.take();
+        if slots.held.load(Ordering::SeqCst) {
+            frames.clear();
+        }
         let start = std::time::Instant::now();
         let written = (|| -> io::Result<()> {
             for f in &mut frames {

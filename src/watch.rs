@@ -97,8 +97,21 @@ impl Store {
 
     pub fn open(&mut self, path: &str) -> io::Result<Bookmark> {
         self.active = None;
-        if !local(path) {
+        let Some((key, saved)) = self.read(path)? else {
             return Ok(Bookmark::default());
+        };
+        self.active = Some(key);
+        Ok(saved)
+    }
+
+    /// Where a file was left, read before it opens.
+    pub fn position(&self, path: &str) -> Option<f64> {
+        self.read(path).ok()??.1.position
+    }
+
+    fn read(&self, path: &str) -> io::Result<Option<(PathBuf, Bookmark)>> {
+        if !local(path) {
+            return Ok(None);
         }
         let m = fs::metadata(path)?;
         // A replaced file at the same path should not inherit the previous cut's clock.
@@ -117,8 +130,7 @@ impl Store {
         };
         saved.position = saved.position.filter(|v| *v > 0.0);
         saved.marks.retain(|c, v| c.is_ascii_lowercase() && *v >= 0.0);
-        self.active = Some(key);
-        Ok(saved)
+        Ok(Some((key, saved)))
     }
 
     pub fn finish(&mut self, position: Option<f64>, marks: &BTreeMap<char, f64>) -> io::Result<()> {

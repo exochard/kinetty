@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use serde::Deserialize;
 
 use crate::mpv::{self, EndReason, Event, Mpv, PropKind, PropValue};
+use crate::text::media_name;
 
 /// A property the player watches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +121,8 @@ struct RawTrack {
     selected: bool,
     #[serde(default)]
     external: bool,
+    #[serde(default, rename = "external-filename")]
+    file: String,
     #[serde(default)]
     codec: Option<String>,
 }
@@ -137,7 +140,7 @@ pub fn parse_tracks(json: &str) -> Vec<Track> {
             Some(Track {
                 id: t.id,
                 kind,
-                title: t.title.unwrap_or_default(),
+                title: t.title.map(|title| media_name(&title, &t.file)).unwrap_or_default(),
                 lang: t.lang.unwrap_or_default(),
                 selected: t.selected,
                 external: t.external,
@@ -193,10 +196,15 @@ pub enum Prop {
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     Prop(Prop),
+    /// A file is open and waits for `continue_hook` before it plays.
+    Opening(u64),
     FileLoaded,
     Restarted,
     EndFile(EndReason),
-    Reply { id: u64, error: Option<String> },
+    Reply {
+        id: u64,
+        error: Option<String>,
+    },
     Log(String),
     Shutdown,
 }
@@ -227,7 +235,8 @@ fn translate(which: Watched, value: PropValue) -> Option<Prop> {
         Watched::Chapter => Prop::Chapter(double(&value).filter(|c| *c >= 0.0).map(|c| c as usize)),
         Watched::Chapters => Prop::Chapters(serde_json::from_str(&text(value)).unwrap_or_default()),
         Watched::Tracks => Prop::Tracks(parse_tracks(&text(value))),
-        Watched::Title => Prop::Title(crate::text::clean(&text(value))),
+        // Read together with the address it may come from, see `title`.
+        Watched::Title => return None,
         Watched::Cache => Prop::Cached(parse_cache(&text(value))),
         Watched::Width => Prop::Width(double(&value)),
         Watched::Height => Prop::Height(double(&value)),
@@ -261,6 +270,8 @@ pub fn base_options() -> Vec<(String, String)> {
         ("vo", "libmpv"),
         ("hwdec", "auto-copy"),
         ("idle", "yes"),
+        // A loop belongs to the file it was set in.
+        ("reset-on-next-file", "ab-loop-a,ab-loop-b"),
         ("sub-auto", "fuzzy"),
         ("sub-visibility", "yes"),
         ("subs-fallback", "yes"),
@@ -290,9 +301,8 @@ impl Engine {
         tx: Sender<T>,
     ) -> Result<Self, mpv::Error> {
         let mpv = Arc::new(Mpv::new(options)?);
-        if !options.iter().any(|(name, _)| name == "vd-lavc-threads") {
-            mpv.hook_preloaded()?;
-        }
+        let threads = !options.iter().any(|(name, _)| name == "vd-lavc-threads");
+        mpv.hook_preloaded()?;
         for (i, (_, name, kind)) in WATCHED.iter().enumerate() {
             mpv.observe(i as u64 + 1, name, *kind)?;
         }
@@ -301,7 +311,7 @@ impl Engine {
             let (mpv, stop) = (mpv.clone(), stop.clone());
             std::thread::Builder::new()
                 .name("mpv-events".into())
-                .spawn(move || event_loop(&mpv, &stop, &tx))
+                .spawn(move || event_loop(&mpv, threads, &stop, &tx))
                 .map_err(|e| mpv::Error {
                     context: "event thread".into(),
                     message: e.to_string(),
@@ -352,18 +362,27 @@ fn below_4k(property: impl Fn(&str) -> Option<String>) -> Option<bool> {
     Some(video)
 }
 
-fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, stop: &AtomicBool, tx: &Sender<T>) {
+/// What to call the playing item. mpv names an untitled stream after its
+/// address, so the title is only usable next to the path it belongs to.
+fn title(property: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let path = property("path")?;
+    let title = property("media-title")?;
+    // When the next item opened in between, its own changes follow.
+    (property("path").as_ref() == Some(&path)).then(|| media_name(&title, &path))
+}
+
+fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, stop: &AtomicBool, tx: &Sender<T>) {
     while !stop.load(Ordering::SeqCst) {
         let ev = mpv.wait_event(1.0);
         let out = match ev {
             Event::Preloaded(id) => {
-                if below_4k(|key| mpv.property(key)) == Some(true)
+                if threads
+                    && below_4k(|key| mpv.property(key)) == Some(true)
                     && mpv.command(&["set", "file-local-options/vd-lavc-threads", "4"]).is_ok()
                 {
                     crate::text::trace("decoder threads 4");
                 }
-                mpv.continue_hook(id);
-                continue;
+                EngineEvent::Opening(id)
             }
             Event::Other | Event::StartFile | Event::Seek | Event::VideoReconfig => continue,
             Event::Shutdown => EngineEvent::Shutdown,
@@ -376,6 +395,12 @@ fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, stop: &AtomicBool, tx: &Sender<T>
                 let Some((which, _, _)) = WATCHED.get((id as usize).wrapping_sub(1)) else {
                     continue;
                 };
+                if matches!(which, Watched::Title | Watched::Path)
+                    && let Some(name) = title(|key| mpv.property(key))
+                    && tx.send(EngineEvent::Prop(Prop::Title(name)).into()).is_err()
+                {
+                    return;
+                }
                 match translate(*which, value) {
                     Some(p) => EngineEvent::Prop(p),
                     None => continue,
@@ -402,6 +427,27 @@ mod tests {
             translate(Watched::TimePos, PropValue::Double(0.0)),
             Some(Prop::Time(Some(0.0)))
         ));
+    }
+
+    #[test]
+    fn a_title_waits_for_the_address_it_belongs_to() {
+        let steady = |key: &str| {
+            Some(
+                if key == "path" {
+                    "https://x.org/a.mkv?k=1"
+                } else {
+                    "a.mkv?k=1"
+                }
+                .to_owned(),
+            )
+        };
+        assert_eq!(title(steady).as_deref(), Some("a.mkv"));
+        let reads = std::cell::Cell::new(0);
+        let switching = |key: &str| {
+            reads.set(reads.get() + 1);
+            Some(format!("{key}{}", reads.get()))
+        };
+        assert_eq!(title(switching), None);
     }
 
     #[test]
@@ -437,6 +483,9 @@ mod tests {
             {"id":9,"type":"weird"}]"#;
         let t = parse_tracks(json);
         assert_eq!(t.len(), 3);
+        let signed = r#"[{"id":3,"type":"sub","external":true,"title":"en.vtt?key=secret",
+            "external-filename":"https://cdn.x/en.vtt?key=secret"}]"#;
+        assert_eq!(parse_tracks(signed)[0].label(), "cdn.x");
         assert_eq!(t[1].label(), "jpn · Japanese");
         assert!(t[2].external && t[2].kind == TrackKind::Sub);
     }

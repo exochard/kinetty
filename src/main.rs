@@ -84,7 +84,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("kinetty: {e:#}");
+            eprintln!("kinetty: {}", text::redact(&format!("{e:#}")));
             ExitCode::from(1)
         }
     }
@@ -172,17 +172,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Ok(o) => o,
         Err(e) => {
             if let Some(p) = &result_path {
-                let failed = session::Outcome {
-                    contract: session::CONTRACT,
-                    reason: session::EndKind::Error,
-                    position: None,
-                    duration: None,
-                    sub_delay: 0.0,
-                    quality: None,
-                    episode: None,
-                    marks: Default::default(),
-                    error: Some(app::redact(&format!("{e:#}"))),
-                };
+                let failed = session::Outcome::unplayed(session::EndKind::Error, Some(text::redact(&format!("{e:#}"))));
                 if let Err(w) = session::write_result(p, &failed) {
                     eprintln!("kinetty: could not write the result: {w}");
                 }
@@ -243,11 +233,15 @@ fn check(report: bool) -> anyhow::Result<ExitCode> {
         }
     };
     let size = term::size(&tty)?;
+    let signals = term::Signals::install()?;
     let probe = {
-        let _session = term::Session::enter()?;
+        let _session = term::Session::enter(&signals)?;
         let mut t = tty.try_clone()?;
-        kitty::probe(&mut t, kitty::allow_shm())
+        kitty::probe(&mut t, kitty::allow_shm(), &signals.end)
     };
+    if matches!(probe, Err(kitty::ProbeError::Cancelled)) {
+        return Ok(ExitCode::from(130));
+    }
     println!(
         "terminal: {}x{} cells, {}x{} px",
         size.cols, size.rows, size.px_w, size.px_h
@@ -266,6 +260,7 @@ fn check(report: bool) -> anyhow::Result<ExitCode> {
                 let reason = match e {
                     kitty::ProbeError::NoAnswer => "no response",
                     kitty::ProbeError::Refused(_) => "unsupported",
+                    kitty::ProbeError::Cancelled => "cancelled",
                     kitty::ProbeError::Io(_) => "I/O failure",
                 };
                 println!("graphics: {reason}");

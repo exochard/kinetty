@@ -261,6 +261,23 @@ pub struct Outcome {
     pub error: Option<String>,
 }
 
+impl Outcome {
+    /// Playback ended before there was a position to report.
+    pub fn unplayed(reason: EndKind, error: Option<String>) -> Self {
+        Outcome {
+            contract: CONTRACT,
+            reason,
+            position: None,
+            duration: None,
+            sub_delay: 0.0,
+            quality: None,
+            episode: None,
+            marks: BTreeMap::new(),
+            error,
+        }
+    }
+}
+
 /// Write the result through a temporary file and rename it into place, so
 /// the caller never reads half a result.
 pub fn write_result(path: &Path, outcome: &Outcome) -> std::io::Result<()> {

@@ -319,10 +319,12 @@ pub fn run(
 ) -> anyhow::Result<Outcome> {
     use anyhow::Context as _;
     let tty = term::open_tty().context("this player needs a terminal (/dev/tty)")?;
-    let mut session = term::Session::enter().context("cannot set up the terminal")?;
+    let signals = term::Signals::install()?;
+    let mut session = term::Session::enter(&signals).context("cannot set up the terminal")?;
     let mut probe_tty = tty.try_clone()?;
-    let transport = match kitty::probe(&mut probe_tty, kitty::allow_shm()) {
+    let transport = match kitty::probe(&mut probe_tty, kitty::allow_shm(), &signals.end) {
         Ok(t) => t,
+        Err(kitty::ProbeError::Cancelled) => return Ok(Outcome::unplayed(EndKind::Cancelled, None)),
         Err(e) => {
             drop(session);
             anyhow::bail!(
@@ -331,7 +333,13 @@ pub fn run(
         }
     };
 
-    let signals = Signals::install()?;
+    let size = term::size(&tty)?;
+    if size.px_w == 0 || size.px_h == 0 {
+        drop(session);
+        anyhow::bail!(
+            "the terminal does not report its size in pixels, so the picture cannot be scaled.\nInside a multiplexer, try the same command outside it. `kinetty --check` shows what the terminal reports."
+        );
+    }
     let (tx, rx) = mpsc::channel::<AppEvent>();
     let writer = term::Writer::spawn()?;
     let input = InputThread::spawn(tx.clone())?;
@@ -416,7 +424,6 @@ pub fn run(
 
     let backend = CrosstermBackend::new(TextSink::new(writer.sender()));
     let mut terminal = Terminal::new(backend)?;
-    let size = term::size(&tty)?;
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     ctx.events.send(&serde_json::json!({"event": "started"}));
     let mut app = App::new(
@@ -521,30 +528,9 @@ pub struct Io<'a> {
     terminal: &'a mut Terminal<CrosstermBackend<TextSink>>,
     renderer: &'a Renderer,
     writer: &'a term::Writer,
-    signals: &'a Signals,
+    signals: &'a term::Signals,
     tty: &'a std::fs::File,
     session: &'a mut term::Session,
-}
-
-pub struct Signals {
-    term: Arc<AtomicBool>,
-    winch: Arc<AtomicBool>,
-}
-
-impl Signals {
-    fn install() -> std::io::Result<Self> {
-        let term = Arc::new(AtomicBool::new(false));
-        let winch = Arc::new(AtomicBool::new(false));
-        for sig in [
-            signal_hook::consts::SIGTERM,
-            signal_hook::consts::SIGINT,
-            signal_hook::consts::SIGHUP,
-        ] {
-            signal_hook::flag::register(sig, term.clone())?;
-        }
-        signal_hook::flag::register(signal_hook::consts::SIGWINCH, winch.clone())?;
-        Ok(Signals { term, winch })
-    }
 }
 
 struct InputThread {
@@ -867,7 +853,9 @@ impl App {
             quality: self.quality_pick.clone(),
             episode: self.episode_pick.clone(),
             marks: self.nav.changed.clone(),
-            error: error.or_else(|| self.last_error.clone()).map(|e| redact(&e)),
+            error: error
+                .or_else(|| self.last_error.clone())
+                .map(|e| crate::text::redact(&e)),
         }
     }
 
@@ -896,7 +884,7 @@ impl App {
             while let Ok(ev) = io.rx.try_recv() {
                 schedule.dirty |= self.handle(ev, io);
             }
-            if io.signals.term.swap(false, Ordering::SeqCst) {
+            if io.signals.end.swap(false, Ordering::SeqCst) {
                 self.end.get_or_insert((EndKind::Cancelled, None));
             }
             if io.signals.winch.swap(false, Ordering::SeqCst) {
@@ -1026,7 +1014,7 @@ impl App {
     }
 
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
-        let text = text.into();
+        let text = crate::text::redact(&text.into());
         crate::text::trace(&format!("say {text}"));
         let secs = if tone == Tone::Error { 6 } else { 2 };
         self.ui.message = Some(Message {
@@ -1140,6 +1128,22 @@ impl App {
                 }
                 true
             }
+            // Opening at the saved position, where a seek after loading would show
+            // the beginning first and let an early key act on the wrong time.
+            EngineEvent::Opening(hook) => {
+                let fixed = self.ctx.start.is_some() || self.settings.engine.options.contains_key("start");
+                if !fixed
+                    && let Some(store) = &self.ctx.store
+                    && let Some(at) = self.engine.property("path").and_then(|path| store.position(&path))
+                {
+                    crate::text::trace(&format!("resume at {at:.3}"));
+                    let _ = self
+                        .engine
+                        .command(&["set", "file-local-options/start", &format!("{at:.3}")]);
+                }
+                self.engine.continue_hook(hook);
+                false
+            }
             EngineEvent::FileLoaded => {
                 crate::text::trace("file loaded");
                 self.dialogue = None;
@@ -1156,18 +1160,16 @@ impl App {
                     match store.open(&path) {
                         Ok(saved) => {
                             self.nav.marks = saved.marks;
-                            if self.ctx.start.is_none()
-                                && !self.settings.engine.options.contains_key("start")
-                                && let Some(t) = saved.position
-                            {
-                                crate::text::trace(&format!("resume at {t:.3}"));
-                                self.async_cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
-                            }
                         }
                         Err(_) => self.say(Tone::Error, "Cannot read local history"),
                     }
                 }
                 self.media.loaded = true;
+                // Their change events are still on the way, and a key may not be.
+                self.media.seekable = self.engine.property("seekable").as_deref() == Some("yes");
+                if let Some(length) = self.engine.property("duration").and_then(|d| d.parse().ok()) {
+                    self.media.duration = Some(length).filter(|d| *d > 0.0);
+                }
                 self.skipped.iter_mut().for_each(|s| *s = false);
                 // Session captions arrive after mpv has selected embedded tracks.
                 let sid = self
@@ -1251,7 +1253,7 @@ impl App {
             }
             EngineEvent::Log(line) => {
                 if line.contains("error") {
-                    self.last_error = Some(redact(&line));
+                    self.last_error = Some(crate::text::redact(&line));
                 }
                 false
             }
@@ -1272,7 +1274,7 @@ impl App {
     /// Queue a command; its id, or `None` when mpv refused it at once.
     fn send_cmd(&mut self, args: &[&str]) -> Option<u64> {
         self.next_request += 1;
-        crate::text::trace(&redact(&args.join(" ")));
+        crate::text::trace(&args.join(" "));
         match self.engine.command_async(self.next_request, args) {
             Ok(()) => Some(self.next_request),
             Err(e) => {
@@ -1288,9 +1290,17 @@ impl App {
         self.move_to(target, Motion::Jump, self.shown_time())
     }
 
+    fn cannot_seek(&self) -> &'static str {
+        if self.media.loaded {
+            "This stream cannot seek"
+        } else {
+            "Waiting for media"
+        }
+    }
+
     fn move_to(&mut self, target: f64, motion: Motion, origin: Option<f64>) -> Option<u64> {
         if !self.media.can_seek() {
-            self.say(Tone::Info, "This stream cannot seek");
+            self.say(Tone::Info, self.cannot_seek());
             return None;
         }
         let end = self.media.duration.unwrap_or(f64::MAX);
@@ -1442,8 +1452,11 @@ impl App {
     }
 
     fn seek_by(&mut self, delta: f64) {
-        if let Some(now) = self.shown_time() {
-            self.seek_to(now + delta);
+        match self.shown_time() {
+            Some(now) => {
+                self.seek_to(now + delta);
+            }
+            None => self.say(Tone::Info, self.cannot_seek()),
         }
     }
 
@@ -1863,7 +1876,7 @@ impl App {
         Ok(match cmd {
             Command::Seek(t) => {
                 if !self.media.can_seek() {
-                    return Err("this stream cannot seek".into());
+                    return Err(self.cannot_seek().into());
                 }
                 let dur = self.media.duration.unwrap_or(0.0);
                 let target = crate::timeline::resolve(t, now, dur);
@@ -2567,16 +2580,27 @@ impl App {
     fn suspend(&mut self, io: &mut Io<'_>) {
         let was_paused = self.media.paused;
         let _ = self.engine.command(&["set", "pause", "yes"]);
-        io.writer.sync();
+        io.writer.hold(true);
         if io.session.suspend().is_ok() {
-            // SAFETY: raising SIGSTOP on ourselves; execution resumes on SIGCONT.
-            unsafe { libc::raise(libc::SIGSTOP) };
+            let asked = Instant::now();
+            term::stop_job();
             let _ = io.session.resume();
+            if asked.elapsed() < Duration::from_millis(100) {
+                self.say(Tone::Info, "No shell to return to");
+            }
         }
+        io.writer.hold(false);
+        io.renderer.redraw();
         if !was_paused {
             let _ = self.engine.command(&["set", "pause", "no"]);
         }
-        let _ = io.terminal.clear();
+        // Not `clear`: it asks for the cursor position through stdout, which
+        // may be a file or a caller's pipe.
+        if let Ok(area) = io.terminal.size() {
+            let _ = io
+                .terminal
+                .resize(ratatui::layout::Rect::from((ratatui::layout::Position::ORIGIN, area)));
+        }
         self.refresh_layout(io);
     }
 
@@ -2897,20 +2921,6 @@ impl App {
     }
 }
 
-/// Drop query strings from URLs so signed links never reach a log or screen.
-pub fn redact(text: &str) -> String {
-    text.split(' ')
-        .map(|w| {
-            if (w.starts_with("http://") || w.starts_with("https://")) && w.contains('?') {
-                format!("{}?…", &w[..w.find('?').unwrap_or(w.len())])
-            } else {
-                w.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2943,14 +2953,5 @@ mod tests {
         assert_eq!(skip_kind("Ending Credits"), Some("ending"));
         assert_eq!(skip_kind("Part A"), None);
         assert_eq!(skip_kind("Episode"), None);
-    }
-
-    #[test]
-    fn redaction_hides_signed_queries() {
-        assert_eq!(
-            redact("open https://cdn.x/v.m3u8?token=abc failed"),
-            "open https://cdn.x/v.m3u8?… failed"
-        );
-        assert_eq!(redact("plain text"), "plain text");
     }
 }
