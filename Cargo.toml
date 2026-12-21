@@ -5,6 +5,7 @@ license = "MIT"
 edition = "2024"
 rust-version = "1.88"
 description = "A video player that draws inside the terminal through the Kitty graphics protocol"
+repository = "https://github.com/exochard/kinetty"
 publish = false
 
 [dependencies]

@@ -1,0 +1,114 @@
+# kinetty manual
+
+Every key, command and setting. The [README](../README.md) covers installation.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| Space | play or pause |
+| h l, ← → | seek 5 s; H L 60 s |
+| gg, G | beginning, end |
+| 35% | jump to 35 percent |
+| @: | repeat the last accepted command |
+| j k, ↓ ↑ | volume |
+| m | mute |
+| / | search the selected external subtitle file |
+| n N | next or previous dialogue match |
+| M then a–z | save the current time under a letter |
+| ' then a–z | jump to a saved mark |
+| v | set loop start, set end, clear loop |
+| , . | step one frame backward or forward |
+| e | playlist or episode list |
+| a s | next audio track, next subtitles |
+| z x | subtitle delay |
+| [ ] | previous or next chapter |
+| < > | previous or next item |
+| Tab | skip the opening or ending under the play head |
+| t o i | tracks, settings, playback inspector |
+| ? | keys and commands |
+| : | command line |
+| f | switch between filling the terminal and fitting the entire picture |
+| Esc | close the top layer |
+| q | quit |
+
+Prefix a step with a count. With the default bindings, `3l` seeks forward
+15 seconds and `2k` raises the volume by two steps. Counts also work with
+long seeks, speed and subtitle delay. Esc cancels a prefix. A digit bound
+in `[keys.playback]` keeps its assigned action.
+
+Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
+
+Search reads local VTT, SRT and ASS files on demand. Embedded and burned-in subtitles cannot be searched. A mark lasts for the current file. A program that launches the player can receive changed marks in the result file when playback ends.
+
+Press `i` or enter `:stats` to inspect playback. Use `j` and `k` to scroll,
+`l` to page forward and `h` to close. Measured video bitrate comes from
+mpv between keyframes. A caller can supply a declared stream rate in
+bits per second with the optional `stream_bps` manifest field. A dash
+means the value is unavailable.
+
+Written counts video images flushed to the terminal, including redraws.
+Replaced counts waiting images superseded by newer ones. The terminal
+does not report when a display shows an image. Render time includes
+any wait inside libmpv. Player RSS excludes the terminal process.
+
+## Commands
+
+`:` opens a command line with completion (Tab) and a live preview of what Enter will do. Enter closes the prompt and runs the command. If the command fails, the error appears on the same line. Esc cancels. Up and Down recall earlier commands and restore your draft. Type part of a command and press Ctrl-R to search backward. Press it again for an older match. Repeating a relative seek with `@:` uses the current playback time.
+
+A sign moves relative to the playhead. A clock time or percentage picks a position. An `x` changes speed, so `:1x` always returns to the original rate.
+
+```
+:+30       :-1:30       :12:34      :50%
+:1x        :1.25x       :+0.1x
+:vol 80    :sd +0.2     :au jpn     :sub off
+```
+
+Use `:ls` to browse files in playback order, including directories and playlists
+opened by mpv. Press `j` or `k` to select an item and Enter to play it. Move
+the selected item with `J` or `K`. Press `d` to remove a nonplaying item
+from the queue. Edits last for this run and leave files on disk untouched.
+Use `:b 3` to play the third item directly.
+
+With an episode list, `:ls` opens it and `:b 3` plays episode 3. Use `:n` for the next episode and `:N` for the previous one. Within an episode, `:ch 3` goes to chapter 3.
+
+`:set` opens settings. To change one value during playback, use `:set vol=80` or `:set sub=eng`. Choose a theme with `:colo`, open help with `:h` and quit with `:q`. Long commands such as `:seek +30` and `:speed 1` still work.
+
+## Settings
+
+Edit `~/.config/kinetty/config.toml` and run `:so` during playback. Give a repeated action a name that describes its purpose.
+
+```toml
+[aliases]
+op = "+90"
+subs_en = "sub eng"
+```
+
+`:op` jumps ahead 90 seconds even if the opening ends sooner. Use `:sk` to follow the episode’s opening or ending markers. `:subs_en` selects English subtitles.
+
+Aliases appear in `?` and Tab completion. Each runs one complete built-in command. An existing alias takes precedence over a new abbreviation.
+
+`kinetty --sample-config` prints the defaults. The selected profile overrides the file, and `--set section.key=value` takes precedence over both. Use `--print-config` to see which layer supplied each setting.
+
+On Linux, try `KINETTY_ANIME=1 kinetty episode.mkv` for slightly crisper lines. The experimental OpenGL filter adjusts brightness near strong edges only when upscaling. Leave the variable unset for normal playback.
+
+Software decoding uses four threads below 4K. UHD and tracks with unknown dimensions use mpv’s automatic thread selection. Set `vd-lavc-threads` under `[engine.options]` to override this per-file choice.
+
+Playback fits the entire picture by default, keeping its aspect ratio as you resize. Controls overlay the terminal without reserving any video space. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
+
+Open `:theme` or choose Theme in settings. Preview palettes with `j` and `k`. Enter applies the highlighted theme for this session. Esc restores the previous one. To keep a theme across launches, put its name in `config.toml`.
+
+```toml
+[theme]
+name = "tokyo-night"
+```
+
+A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bundled palette of the same name. `NO_COLOR` uses reverse video for focus.
+
+`:reload` reads the file again. A broken file keeps the working settings and names the key and line.
+
+## Callers
+
+Programs that browse media can hand playback to this player through a versioned contract: `--capabilities` prints it, `--session MANIFEST` plays a private JSON manifest, events stream to the caller's Unix socket, and a result file appears atomically when playback ends. See [`src/session.rs`](../src/session.rs) for the fields.
+
+Callers with a connected Unix socket on standard output can set `"events":"-"` when `--capabilities` lists `events-stdout`. This avoids creating a socket file. The terminal still uses `/dev/tty` and standard input remains available for media.

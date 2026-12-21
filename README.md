@@ -1,145 +1,69 @@
 # kinetty
 
-Watch video in a terminal that supports Kitty graphics. kinetty uses libmpv for playback and draws the controls as terminal text.
+A video player that lives in your terminal. The picture is real pixels, the controls are text, and it never opens a window.
+
+<img src="docs/images/demo.webp" width="960" alt="A terminal running kinetty on the film Sintel. A search for the words dark past jumps to that line of dialogue, hovering over the timeline previews a frame at 5:36, a click seeks there, and the theme menu recolours the controls while the film keeps playing.">
+
+libmpv does the decoding, so whatever mpv can open plays here: local files, folders, streams, or a pipe. Frames reach the screen through the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). On your own machine they travel through shared memory; over SSH they go down the same connection as your shell.
 
 ```sh
 kinetty movie.mkv
-kinetty first.webm second.mp4
 kinetty ~/Videos/
 kinetty 'https://example.org/stream.m3u8'
 yt-dlp -o - URL | kinetty -
-kinetty --check          # terminal and libmpv, no media
-kinetty --report         # shareable checks with config errors and paths omitted
 ```
 
-## Requirements
+## Install
 
-- A terminal that speaks the Kitty graphics protocol and reports its pixel size. Tested in kitty 0.51; shared memory is used locally and direct transport over SSH.
-- libmpv 2.x (mpv 0.38 or later) and a Rust toolchain (1.88 or later) to build.
-
-When the terminal cannot show graphics, the player says so and exits before reading any media. It never opens a window.
-
-## Build and install
+kinetty is developed on Linux and tested in kitty 0.51. Building it takes Rust 1.88 or later and libmpv from mpv 0.38 or later, which Arch ships in `mpv` and Debian in `libmpv-dev`.
 
 ```sh
-cargo build --locked --release
-install -m 755 target/release/kinetty ~/.local/bin/
+cargo install --locked --git https://github.com/exochard/kinetty
+kinetty --check
 ```
 
-Uninstalling is removing that file; settings live in `~/.config/kinetty/`.
+`--check` tests your terminal and libmpv before you play anything. Other terminals that speak the protocol and report their size in pixels may work. If yours can't show the picture, kinetty says so and exits.
 
-## Keys
+## Drive it like Vim
 
 | Key | Action |
 | --- | --- |
-| Space | play or pause |
-| h l, ← → | seek 5 s; H L 60 s |
-| gg, G | beginning, end |
-| 35% | jump to 35 percent |
-| @: | repeat the last accepted command |
-| j k, ↓ ↑ | volume |
-| m | mute |
-| / | search the selected external subtitle file |
-| n N | next or previous dialogue match |
-| M then a–z | save the current time under a letter |
-| ' then a–z | jump to a saved mark |
-| v | set loop start, set end, clear loop |
-| , . | step one frame backward or forward |
-| e | playlist or episode list |
-| a s | next audio track, next subtitles |
-| z x | subtitle delay |
-| [ ] | previous or next chapter |
-| < > | previous or next item |
-| Tab | skip the opening or ending under the play head |
-| t o i | tracks, settings, playback inspector |
-| ? | keys and commands |
-| : | command line |
-| f | switch between filling the terminal and fitting the entire picture |
-| Esc | close the top layer |
-| q | quit |
+| `Space` | play or pause |
+| `h` `l` | seek 5 seconds, or 60 with `H` `L` |
+| `3l` `35%` `gg` `G` | counts, percentages, beginning and end |
+| `j` `k` | volume |
+| `/` `n` `N` | search the dialogue and step through matches |
+| `Ma` `'a` | set a mark, then jump back to it |
+| `v` | loop a section |
+| `,` `.` | step one frame |
+| `e` | playlist |
+| `i` | playback inspector |
+| `?` | everything else |
 
-Prefix a step with a count. With the default bindings, `3l` seeks forward
-15 seconds and `2k` raises the volume by two steps. Counts also work with
-long seeks, speed and subtitle delay. Esc cancels a prefix. A digit bound
-in `[keys.playback]` keeps its assigned action.
-
-Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
-
-Search reads local VTT, SRT and ASS files on demand. Embedded and burned-in subtitles cannot be searched. A mark lasts for the current file. A program that launches the player can receive changed marks in the result file.
-
-Press `i` or enter `:stats` to inspect playback. Use `j` and `k` to scroll,
-`l` to page forward and `h` to close. Measured video bitrate comes from
-mpv between keyframes. A caller can supply a declared stream rate in
-bits per second with the optional `stream_bps` manifest field. A dash
-means the value is unavailable.
-
-Written counts video images flushed to the terminal, including redraws.
-Replaced counts waiting images superseded by newer ones. The terminal
-does not report when a display shows an image. Render time includes
-any wait inside libmpv. Player RSS excludes the terminal process.
-
-## Commands
-
-`:` opens a command line with completion (Tab) and a live preview of what Enter will do. Enter closes the prompt and runs the command. If the command fails, the error appears on the same line. Esc cancels. Up and Down recall earlier commands and restore your draft. Type part of a command and press Ctrl-R to search backward. Press it again for an older match. Repeating a relative seek with `@:` uses the current playback time.
-
-A sign moves relative to the playhead. A clock time or percentage picks a position. An `x` changes speed, so `:1x` always returns to the original rate.
+`:` opens a command line that previews what Enter will do. Type a time to go there, a signed time to move, or a number with an `x` to change speed.
 
 ```
-:+30       :-1:30       :12:34      :50%
-:1x        :1.25x       :+0.1x
-:vol 80    :sd +0.2     :au jpn     :sub off
+:12:34     :+30      :50%      :1.25x
+:au jpn    :sub off  :vol 80   :theme
 ```
 
-Use `:ls` to browse files in playback order, including directories and playlists
-opened by mpv. Press `j` or `k` to select an item and Enter to play it. Move
-the selected item with `J` or `K`. Press `d` to remove a nonplaying item
-from the queue. Edits last for this run and leave files on disk untouched.
-Use `:b 3` to play the third item directly.
+The mouse works too. Hover over the timeline to preview a frame, click to seek, scroll to change the volume.
 
-With an episode list, `:ls` opens it and `:b 3` plays episode 3. Use `:n` for the next episode and `:N` for the previous one. Within an episode, `:ch 3` goes to chapter 3.
+Dialogue search reads subtitle files that sit beside the video (SRT, VTT or ASS). It can't see embedded or burned-in subtitles yet.
 
-`:set` opens settings. To change one value during playback, use `:set vol=80` or `:set sub=eng`. Choose a theme with `:colo`, open help with `:h` and quit with `:q`. Long commands such as `:seek +30` and `:speed 1` still work.
+## See what is playing
 
-## Settings
+<img src="docs/images/inspector.webp" width="960" alt="The playback inspector over a playing film, listing its resolution, codec, colour space, frame rate and bitrate, then the hardware decoder, the renderer and the frames written to the terminal.">
 
-Edit `~/.config/kinetty/config.toml` and run `:so` during playback. Give a repeated action a name that describes its purpose.
+Press `i` for the source, the decoder and the frames that reached your terminal, all measured while the film runs.
 
-```toml
-[aliases]
-op = "+90"
-subs_en = "sub eng"
-```
+## Make it yours
 
-`:op` jumps ahead 90 seconds even if the opening ends sooner. Use `:sk` to follow the episode’s opening or ending markers. `:subs_en` selects English subtitles.
+Sixteen palettes come built in, and `:theme` previews each one over the film. Keys, aliases and mpv options go in `~/.config/kinetty/config.toml`; `kinetty --sample-config` prints a file to start from, and `:so` reloads it during playback.
 
-Aliases appear in `?` and Tab completion. Each runs one complete built-in command. An existing alias takes precedence over a new abbreviation.
+The [manual](docs/manual.md) lists every key, command and setting. It also describes the session contract, which lets another program launch kinetty and follow its progress.
 
-`kinetty --sample-config` prints the defaults. The selected profile overrides the file, and `--set section.key=value` takes precedence over both. Use `--print-config` to see which layer supplied each setting.
-
-On Linux, try `KINETTY_ANIME=1 kinetty episode.mkv` for slightly crisper lines. The experimental OpenGL filter adjusts brightness near strong edges only when upscaling. Leave the variable unset for normal playback.
-
-Software decoding uses four threads below 4K. UHD and tracks with unknown dimensions use mpv’s automatic thread selection. Set `vd-lavc-threads` under `[engine.options]` to override this per-file choice.
-
-Playback fits the entire picture by default, keeping its aspect ratio as you resize. Controls overlay the terminal without reserving any video space. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
-
-Open `:theme` or choose Theme in settings. Preview palettes with `j` and `k`. Enter applies the highlighted theme for this session. Esc restores the previous one. To keep a theme across launches, put its name in `config.toml`.
-
-```toml
-[theme]
-name = "tokyo-night"
-```
-
-A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bundled palette of the same name. `NO_COLOR` uses reverse video for focus.
-
-`:reload` reads the file again. A broken file keeps the working settings and names the key and line.
-
-## Callers
-
-Programs that browse media can hand playback to this player through a versioned contract: `--capabilities` prints it, `--session MANIFEST` plays a private JSON manifest, events stream to the caller's Unix socket, and a result file appears atomically when playback ends. See `src/session.rs` for the fields.
-
-Callers with a connected Unix socket on standard output can set `"events":"-"` when `--capabilities` lists `events-stdout`. This avoids creating a socket file. The terminal still uses `/dev/tty` and standard input remains available for media.
-
-## Development
+## Work on it
 
 ```sh
 cargo fmt --all -- --check
@@ -148,8 +72,8 @@ cargo test --locked --all-targets
 cargo build --locked --release
 ```
 
-The PTY tests in `tests/pty.rs` run the real binary against a fake terminal and need `ffmpeg` for their fixtures. Read CONVENTIONS.md before a change and ARCHITECTURE.md for the map.
+The terminal tests run the real binary against a fake terminal and need `ffmpeg` for their fixtures. Start with [ARCHITECTURE.md](ARCHITECTURE.md) for the map and [CONVENTIONS.md](CONVENTIONS.md) before a change.
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+[MIT](LICENSE). The film in the captures is [Sintel](https://durian.blender.org/), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
