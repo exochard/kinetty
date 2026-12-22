@@ -27,6 +27,8 @@ cargo install --locked --git https://github.com/exochard/kinetty
 kinetty --check
 ```
 
+From a clone, `make install` builds kinetty and puts it in `~/.local/bin`. Run it again after `git pull` to update; set `PREFIX` to install somewhere else.
+
 `--check` tests your terminal and libmpv without playing anything. Install FFmpeg too if you want to search subtitles embedded in a video.
 
 In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip with subtitles and plays it.
