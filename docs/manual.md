@@ -134,12 +134,14 @@ Software decoding uses four threads below 4K. UHD and tracks with unknown dimens
 
 Playback fits the entire picture by default, keeping its aspect ratio as you resize. Controls overlay the terminal without reserving any video space. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
 
-Open `:theme` or choose Theme in settings. Preview palettes with `j` and `k`. Enter applies the highlighted theme for this session. Esc restores the previous one. To keep a theme across launches, put its name in `config.toml`.
+Open `:theme` or choose Theme in settings. Preview palettes with `j` and `k`. Enter applies the highlighted theme and saves it to `config.toml`, so the next launch opens with it. Esc restores the previous one.
 
 ```toml
 [theme]
 name = "tokyo-night"
 ```
+
+The settings panel saves its choices the same way: glyphs, controls, previews, fill mode, subtitle size, position and style, preferred languages and automatic skips. Choosing default, auto or the bottom position removes the line again. Only the changed value is rewritten, and the comments around it stay. Volume, speed, subtitle delay, track picks and the `f` key apply to what is playing and are not saved. When a profile or `--set` gives a value, a change to it lasts for the run and the player says so. During a caller session the player never writes the file.
 
 A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bundled palette of the same name. `NO_COLOR` uses reverse video for focus.
 

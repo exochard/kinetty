@@ -83,7 +83,7 @@ Press `i` to see how it is going. The panel shows the source, the decoder and li
 
 ## Themes and settings
 
-There are sixteen built-in palettes, and `:theme` previews them over the film. Keys, aliases and mpv options go in `~/.config/kinetty/config.toml`. `kinetty --sample-config` prints a file to start from, and `:so` reloads it during playback.
+There are sixteen built-in palettes, and `:theme` previews them over the film. Keys, aliases and mpv options go in `~/.config/kinetty/config.toml`. `kinetty --sample-config` prints a file to start from, and `:so` reloads it during playback. The theme you pick and the choices in the settings panel are saved there too.
 
 kinetty doesn't read `mpv.conf` or load mpv scripts. If you rely on those, or want a window or HDR output, use mpv.
 

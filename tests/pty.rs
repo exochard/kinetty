@@ -453,6 +453,122 @@ fn theme_picker_previews_cancels_and_applies() {
     assert!(t.wait_for("38;2;192;202;245", wait));
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
+
+    // The pick is saved, and the next launch opens with it.
+    let config = t.dir.join("config");
+    let saved = std::fs::read_to_string(config.join("kinetty/config.toml")).unwrap();
+    assert_eq!(saved, "[theme]\nname = \"tokyo-night\"\n");
+    let home = config.to_str().unwrap().to_owned();
+    let mut t = Term::spawn(
+        "theme-again",
+        true,
+        &args(&[&source]),
+        Stdio::null(),
+        &[("XDG_CONFIG_HOME", &home)],
+    );
+    assert!(t.wait_for("Skip opening", wait));
+    t.send(b"?");
+    assert!(t.wait_for("38;2;192;202;245", wait));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+}
+
+#[test]
+fn a_refused_save_still_applies_and_the_next_one_replaces_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("refused-save");
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "# mine\n").unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let file = config.to_str().unwrap().to_owned();
+    let mut t = Term::spawn(
+        "refused-tty",
+        true,
+        &args(&["--config", &file, &clip(30)]),
+        Stdio::null(),
+        &[],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("Skip opening", wait));
+    // tokyo-night is the last row; help shows its text colour.
+    t.send(b":theme\rk\r");
+    assert!(t.wait_for("is read-only", wait));
+    t.send(b"?");
+    t.sees("Keys and commands");
+    assert!(t.wait_for("38;2;192;202;245", wait));
+    t.send(b"\x1b");
+    t.see("help closed", |s| !s.iter().any(|r| r.contains("Keys and commands")));
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "# mine\n");
+
+    // Once the file can be written, the next pick goes in and a reload keeps it.
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    // The menu opens on the active theme, one row below solarized-light.
+    t.send(b":theme\rk\r");
+    let want = "# mine\n\n[theme]\nname = \"solarized-light\"\n";
+    let until = std::time::Instant::now() + wait;
+    while std::fs::read_to_string(&config).unwrap() != want && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), want);
+    t.send(b":so\r");
+    wait_for_trace(&t.trace, "say Settings reloaded", 1);
+    t.send(b":theme\r");
+    t.see("solarized-light is active", |s| {
+        s.iter().any(|r| r.contains("solarized-light") && r.contains("active"))
+    });
+    t.send(b"\x1b");
+    t.see("the menu closed", |s| !s.iter().any(|r| r.contains("tokyo-night")));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_caller_session_never_writes_settings() {
+    let dir = scratch("session-settings");
+    let (path, _) = manifest(&dir, &clip(30), "", None);
+    let mut t = Term::spawn(
+        "session-settings-tty",
+        true,
+        &["--session", path.to_str().unwrap()],
+        Stdio::null(),
+        &[],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    t.send(b":theme\rk\r");
+    t.see("the menu closed", |s| !s.iter().any(|r| r.contains("tokyo-night")));
+    t.send(b"o");
+    t.sees("Previews");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    let written: Vec<_> = std::fs::read_dir(t.dir.join("config")).unwrap().collect();
+    assert!(written.is_empty(), "{written:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn choices_a_profile_controls_last_for_the_run() {
+    let dir = scratch("profile-choice");
+    let config = dir.join("config.toml");
+    let text = "profile = \"night\"\n[profiles.night.theme]\nname = \"dracula\"\n";
+    std::fs::write(&config, text).unwrap();
+    let file = config.to_str().unwrap().to_owned();
+    let mut t = Term::spawn(
+        "profile-tty",
+        true,
+        &args(&["--config", &file, &clip(30)]),
+        Stdio::null(),
+        &[],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("Skip opening", wait));
+    t.send(b":theme\rk\r");
+    assert!(t.wait_for("For this run only: profile night sets theme.name", wait));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1541,7 +1657,9 @@ fn reload_changes_what_is_playing_and_keeps_the_rest() {
     t.send(b"k");
     wait_for_trace(&t.trace, "set volume 85", 1);
     let reload = |t: &mut Term, text: &str, count: usize| {
-        std::fs::write(&config, text).unwrap();
+        if !text.is_empty() {
+            std::fs::write(&config, text).unwrap();
+        }
         t.send(b":reload\r");
         wait_for_trace(&t.trace, "say Settings reloaded", count);
         std::fs::read_to_string(&t.trace).unwrap()
@@ -1561,14 +1679,19 @@ fn reload_changes_what_is_playing_and_keeps_the_rest() {
     }
     // The file asks for the same volume as before, so the viewer's stays.
     assert!(!log.contains("set volume 80"), "{log}");
-    // The same goes for what the settings panel changed.
+    // The settings panel saves its change in place, and reloading the
+    // file as it stands keeps it.
     t.send(b"o");
     t.sees("SUBTITLES");
     t.send(b"l");
     wait_for_trace(&t.trace, "set sub-scale 1.6", 1);
     t.send(b"\x1b");
     t.see("the panel closed", |s| !s.iter().any(|r| r.contains("SUBTITLES")));
-    let log = reload(&mut t, changed, 2);
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        changed.replace("scale = 1.5", "scale = 1.6")
+    );
+    let log = reload(&mut t, "", 2);
     assert_eq!(log.matches("set sub-scale").count(), 2, "{log}");
     let log = reload(&mut t, "[playback]\nvolume = 60\n", 3);
     let back = log.rsplit_once("set slang jpn").unwrap().1;
