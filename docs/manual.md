@@ -132,6 +132,8 @@ Aliases appear in `?` and Tab completion. Each runs one complete built-in comman
 
 On Linux, try `KINETTY_ANIME=1 kinetty episode.mkv` for slightly crisper lines. The experimental OpenGL filter adjusts brightness near strong edges only when upscaling. Leave the variable unset for normal playback.
 
+With a GPU renderer, decoded frames stay on the GPU when mpv supports it. Set `hwdec` under `[engine.options]` to choose another way; a video filter (`vf`) needs the copy in main memory and gets it.
+
 Software decoding uses four threads below 4K. UHD and tracks with unknown dimensions use mpv’s automatic thread selection. Set `vd-lavc-threads` under `[engine.options]` to override this per-file choice.
 
 Playback fits the entire picture by default, keeping its aspect ratio as you resize. Controls overlay the terminal without reserving any video space. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.

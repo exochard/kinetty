@@ -315,6 +315,9 @@ pub struct App {
     pub nav: crate::navigation::Navigation,
     previews: Previews,
     reported_failure: Option<String>,
+    /// The picture is drawn by the GPU, as last seen, and the video track.
+    on_gpu: bool,
+    video_track: Option<i64>,
     dialogue: Option<crate::dialogue::Load>,
 }
 
@@ -341,6 +344,7 @@ pub fn run(
 ) -> anyhow::Result<Outcome> {
     use anyhow::Context as _;
     let tty = term::open_tty().context("this player needs a terminal (/dev/tty)")?;
+    let _sharing = kitty::Sharing::start();
     let signals = term::Signals::install()?;
     let mut session = term::Session::enter(&signals).context("cannot set up the terminal")?;
     // Declared after the session, so an early return can still say why.
@@ -401,6 +405,17 @@ pub fn run(
     }
     let mut renderer = Renderer::spawn(mpv.clone(), screen, writer.frames())
         .map_err(|e| anyhow::anyhow!("video output could not start: {e}"))?;
+    // Drawn by the GPU, a picture decoded there need not visit main memory.
+    // Filters run in main memory and need the copy.
+    let chosen = |name: &str| {
+        options
+            .iter()
+            .skip(crate::engine::base_options().len())
+            .any(|(k, _)| k == name)
+    };
+    if renderer.stats.gpu.load(Ordering::SeqCst) && !chosen("hwdec") && !chosen("vf") {
+        let _ = mpv.command(&["set", "hwdec", "auto-safe,auto-copy"]);
+    }
     // Keep the shader available for mpv to reopen after a renderer reset.
     #[cfg(target_os = "linux")]
     let _lines = if renderer.stats.gpu.load(Ordering::SeqCst) && std::env::var("KINETTY_ANIME").as_deref() == Ok("1") {
@@ -523,7 +538,6 @@ pub fn run(
     drop(writer);
     drop(quiet);
     drop(session);
-    kitty::unlink_unread();
     if let Some(Err(e)) = saved {
         crate::text::complain(&format!("could not save local history: {e}"));
     }
@@ -748,6 +762,7 @@ impl App {
         screen: kitty::Answers,
     ) -> Self {
         let full = settings.ui.full_terminal;
+        let on_gpu = renderer_stats.gpu.load(Ordering::SeqCst);
         let skipped = vec![false; ctx.skips.len()];
         App {
             file_settings: settings.clone(),
@@ -808,6 +823,8 @@ impl App {
                 tx: mpsc::channel().0,
             },
             reported_failure: None,
+            on_gpu,
+            video_track: None,
             dialogue: None,
         }
     }
@@ -1018,6 +1035,15 @@ impl App {
             self.ui.reveal_until = None;
             dirty = true;
         }
+        if self.on_gpu && !self.renderer_stats.gpu.load(Ordering::SeqCst) {
+            // mpv drops the video track along with the renderer it was drawn
+            // by. The one that took over cannot read the GPU's memory.
+            self.on_gpu = false;
+            self.set_prop("hwdec", "auto-copy".into());
+            if let Some(id) = self.video_track {
+                self.set_prop("vid", id.to_string());
+            }
+        }
         let failure = self
             .renderer_stats
             .failure
@@ -1171,7 +1197,10 @@ impl App {
                     Prop::AudioDelay(_) => {}
                     Prop::Chapter(v) => m.chapter = v,
                     Prop::Chapters(v) => m.chapters = v,
-                    Prop::Tracks(v) => m.tracks = v,
+                    Prop::Tracks(v) => {
+                        m.tracks = v;
+                        self.video_track = m.track(TrackKind::Video).map(|t| t.id).or(self.video_track);
+                    }
                     Prop::Title(v) => m.title = v,
                     Prop::Cached(v) => m.cached = v,
                     Prop::Width(v) => m.width = v,

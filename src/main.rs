@@ -265,6 +265,7 @@ fn check(report: bool) -> anyhow::Result<ExitCode> {
         }
     };
     let size = term::size(&tty)?;
+    let _sharing = kitty::Sharing::start();
     let signals = term::Signals::install()?;
     let probe = {
         let _session = term::Session::enter(&signals)?;

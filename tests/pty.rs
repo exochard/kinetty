@@ -710,6 +710,39 @@ fn the_default_look_keeps_to_its_few_colours() {
 }
 
 #[test]
+fn the_picture_goes_on_when_the_gpu_stops_drawing() {
+    let mut t = Term::spawn(
+        "gpu-fails",
+        true,
+        &args(&[&clip(30)]),
+        Stdio::null(),
+        &[("KINETTY_FAIL_GPU", "10")],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    let trace = || std::fs::read_to_string(&t.trace).unwrap_or_default();
+    if trace().contains("GPU renderer unavailable") {
+        eprintln!("no OpenGL here: nothing to fail");
+        return;
+    }
+    let start = Instant::now();
+    while !trace().contains("GPU rendering failed") {
+        assert!(start.elapsed() < wait, "{}", trace());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pictures = || t.output().matches("a=T,").count();
+    let before = pictures();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        pictures() > before + 10,
+        "{} pictures after the failure",
+        pictures() - before
+    );
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+}
+
+#[test]
 fn separate_hovers_render_both_previews_with_one_decoder() {
     let dir = scratch("hover-trace");
     let trace = dir.join("trace.txt");

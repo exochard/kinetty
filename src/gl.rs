@@ -34,6 +34,8 @@ const GL_PACK_ROW_LENGTH: c_uint = 0x0D02;
 const GL_TEXTURE_MIN_FILTER: c_uint = 0x2801;
 const GL_TEXTURE_MAG_FILTER: c_uint = 0x2800;
 const GL_NEAREST: c_int = 0x2600;
+const GL_SCISSOR_TEST: c_uint = 0x0C11;
+const GL_COLOR_BUFFER_BIT: c_uint = 0x4000;
 
 #[link(name = "EGL")]
 unsafe extern "C" {
@@ -93,6 +95,10 @@ gl_api! {
     tex_image_2d: glTexImage2D = unsafe extern "C" fn(c_uint, c_int, c_int, c_int, c_int, c_int, c_uint, c_uint, *const c_void),
     tex_parameteri: glTexParameteri = unsafe extern "C" fn(c_uint, c_uint, c_int),
     pixel_storei: glPixelStorei = unsafe extern "C" fn(c_uint, c_int),
+    disable: glDisable = unsafe extern "C" fn(c_uint),
+    color_mask: glColorMask = unsafe extern "C" fn(u8, u8, u8, u8),
+    clear_color: glClearColor = unsafe extern "C" fn(f32, f32, f32, f32),
+    clear: glClear = unsafe extern "C" fn(c_uint),
     read_pixels: glReadPixels = unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_uint, c_uint, *mut c_void),
 }
 
@@ -279,7 +285,7 @@ impl Surface {
         Ok(self.fbo)
     }
 
-    /// Copy the framebuffer into `target` as RGBA rows of `stride` bytes.
+    /// Copy the framebuffer into `target` as opaque RGBA rows of `stride` bytes.
     pub fn read(&mut self, stride: usize, target: &mut [u8]) -> Result<(), String> {
         let (w, h) = self.size;
         if self.fbo == 0 || stride < w as usize * 4 || target.len() < stride * h as usize || !stride.is_multiple_of(4) {
@@ -289,6 +295,12 @@ impl Surface {
         // SAFETY: target holds stride*h bytes, checked above; the context is current.
         unsafe {
             (g.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
+            // Only alpha is written: the terminal would blend anything less.
+            (g.disable)(GL_SCISSOR_TEST);
+            (g.color_mask)(0, 0, 0, 1);
+            (g.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (g.clear)(GL_COLOR_BUFFER_BIT);
+            (g.color_mask)(1, 1, 1, 1);
             (g.pixel_storei)(GL_PACK_ALIGNMENT, 4);
             (g.pixel_storei)(GL_PACK_ROW_LENGTH, (stride / 4) as c_int);
             (g.read_pixels)(
