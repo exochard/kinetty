@@ -607,6 +607,7 @@ mod tests {
             place: Placement::default(),
             z,
             image_id: 1,
+            transient: false,
         }
     }
 

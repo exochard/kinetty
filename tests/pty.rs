@@ -58,6 +58,8 @@ fn clip(seconds: u32) -> String {
 /// Faults of the fake terminal, passed with the environment.
 const NO_ANSWER: &str = "TEST_TERMINAL_NEVER_ANSWERS";
 const NO_PIXELS: &str = "TEST_TERMINAL_REPORTS_NO_PIXELS";
+const NO_HINTS: &str = "TEST_TERMINAL_KNOWS_NO_USAGE_HINTS";
+const LIGHT: &str = "TEST_TERMINAL_IS_LIGHT";
 /// A script for a job-control shell that starts the player as `"$0" "$@"`.
 const SHELL_JOB: &str = "TEST_SHELL_JOB";
 
@@ -149,6 +151,12 @@ impl Term {
         let quirk = |name| env.contains(&(name, "1"));
         let answers = !quirk(NO_ANSWER);
         let pixels = !quirk(NO_PIXELS);
+        let hints = !quirk(NO_HINTS);
+        let colours: &[u8] = if quirk(LIGHT) {
+            b"\x1b]10;rgb:2020/2020/2020\x1b\\\x1b]11;rgb:fafa/f8f8/f4f4\x1b\\"
+        } else {
+            b"\x1b]10;rgb:d8d8/d8d8/d8d8\x1b\\\x1b]11;rgb:1010/1010/1414\x1b\\"
+        };
         let (mut m, mut s) = (0, 0);
         let ws = libc::winsize {
             ws_row: 40,
@@ -226,6 +234,10 @@ impl Term {
                     for _ in 0..if answers { probes } else { 0 } {
                         if kitty {
                             let _ = writer.write_all(b"\x1b_Gi=2000001;OK\x1b\\");
+                            if hints {
+                                let _ = writer.write_all(b"\x1b_Gi=2000003;OK\x1b\\");
+                            }
+                            let _ = writer.write_all(colours);
                         }
                         let _ = writer.write_all(b"\x1b[?62;4c");
                     }
@@ -450,10 +462,10 @@ fn theme_picker_previews_cancels_and_applies() {
     t.send(b":colo\r");
     assert!(t.wait_for("tokyo-night", wait));
     t.send(b"j");
-    assert!(t.wait_for("48;2;136;57;239", wait));
+    assert!(t.wait_for("38;2;136;57;239", wait));
     t.send(b"h");
     t.send(b":theme\rk");
-    assert!(t.wait_for("48;2;122;162;247", wait));
+    assert!(t.wait_for("38;2;122;162;247", wait));
     t.send(b"\r?");
     assert!(t.wait_for("38;2;192;202;245", wait));
     t.send(b"q");
@@ -634,6 +646,66 @@ fn wait_for_trace(trace: &Path, event: &str, count: usize) {
             "missing {event} occurrence {count}"
         );
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn pictures_are_marked_short_lived_only_where_the_terminal_knows_the_hint() {
+    let source = clip(2);
+    for (name, env, marked) in [("hints", &[][..], true), ("no-hints", &[(NO_HINTS, "1")][..], false)] {
+        let mut t = Term::spawn(name, true, &args(&[&source]), Stdio::null(), env);
+        assert!(t.playing(Duration::from_secs(5)));
+        assert!(t.wait_for("a=T,", Duration::from_secs(5)));
+        t.send(b"q");
+        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+        let output = t.output();
+        let heads: Vec<&str> = output.split("\x1b_G").filter(|h| h.starts_with("a=T,")).collect();
+        assert!(!heads.is_empty());
+        let marks = |h: &&&str| h.split(';').next().unwrap().ends_with(",N=1") || h.contains(",N=1,");
+        assert_eq!(
+            heads.iter().filter(marks).count(),
+            if marked { heads.len() } else { 0 },
+            "{}",
+            heads[0]
+        );
+    }
+}
+
+/// The interface stays with the terminal's own colours, greys and one blue;
+/// amber means attention and red an error.
+#[test]
+fn the_default_look_keeps_to_its_few_colours() {
+    let source = clip(30);
+    for (name, env) in [("dark-look", &[][..]), ("light-look", &[(LIGHT, "1")][..])] {
+        let mut t = Term::spawn(name, true, &args(&[&source]), Stdio::null(), env);
+        assert!(t.playing(Duration::from_secs(5)));
+        t.see("the clock", |s| s.iter().any(|r| r.contains("PLAY")));
+        let from = t.output().len();
+        for keys in [
+            &b" "[..],
+            b"o",
+            b"\x1bt",
+            b"\x1b?",
+            b"\x1bi",
+            b"\x1b:vol 80",
+            b"\x1bMav",
+        ] {
+            t.send(keys);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let output = t.output();
+        t.send(b"q");
+        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+        let mut seen = std::collections::BTreeSet::new();
+        for part in output[from..].split("8;2;").skip(1) {
+            let mut n = part.split([';', 'm']).map_while(|v| v.parse::<i32>().ok());
+            seen.insert([n.next().unwrap(), n.next().unwrap(), n.next().unwrap()]);
+        }
+        assert!(seen.len() > 5, "{seen:?}");
+        for c @ [r, g, b] in seen {
+            let grey = c.iter().max().unwrap() - c.iter().min().unwrap() <= 14;
+            assert!(grey || (b > g && g > r), "{name}: {c:?} is neither grey nor blue");
+        }
     }
 }
 
