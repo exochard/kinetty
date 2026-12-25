@@ -120,20 +120,67 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         print!("{}", config::sample());
         return Ok(ExitCode::SUCCESS);
     }
-    let settings = config::load(cli.profile.as_deref(), &cli.set, cli.config.as_deref()).map_err(anyhow::Error::msg)?;
+    let settings = || config::load(cli.profile.as_deref(), &cli.set, cli.config.as_deref()).map_err(anyhow::Error::msg);
     if cli.print_config {
-        print_config(&settings);
+        print_config(&settings()?);
         return Ok(ExitCode::SUCCESS);
     }
     if cli.check {
+        settings()?;
         return check(false);
     }
 
-    let mut ctx = match &cli.session {
-        Some(path) => {
-            let m = session::Manifest::load(path)?;
-            app::Context::from_manifest(m).map_err(anyhow::Error::msg)?
+    // The caller waits for a result file, so from here on every end writes one.
+    let (manifest, result_path) = match &cli.session {
+        None => (None, None),
+        Some(path) => match session::Manifest::load(path) {
+            Ok(m) => {
+                let result = m.result.clone();
+                (Some(m), Some(result))
+            }
+            Err(refusal) => {
+                let error = refusal.error.into();
+                report_failure(refusal.result.as_deref(), &error);
+                return Err(error);
+            }
+        },
+    };
+    let play = || {
+        let settings = settings()?;
+        let ctx = context(&cli, manifest)?;
+        app::run(settings, ctx, cli.config.clone(), cli.profile.clone(), cli.set.clone())
+    };
+    let outcome = caught(play).inspect_err(|e| report_failure(result_path.as_deref(), e))?;
+    if let Some(p) = &result_path {
+        session::write_result(p, &outcome).map_err(|e| anyhow::anyhow!("could not write the result: {e}"))?;
+    }
+    Ok(match outcome.reason {
+        session::EndKind::Error => {
+            if result_path.is_none()
+                && let Some(e) = &outcome.error
+            {
+                text::complain(e);
+            }
+            ExitCode::from(1)
         }
+        session::EndKind::Cancelled => ExitCode::from(130),
+        _ => ExitCode::SUCCESS,
+    })
+}
+
+/// Tell the caller why nothing was played.
+fn report_failure(result: Option<&std::path::Path>, error: &anyhow::Error) {
+    let Some(path) = result else { return };
+    let failed = session::Outcome::unplayed(session::EndKind::Error, Some(text::redact(&format!("{error:#}"))));
+    if let Err(e) = session::write_result(path, &failed) {
+        text::complain(&format!("could not write the result: {e}"));
+    }
+}
+
+/// What to play: the caller's session, the last queue, or what was typed.
+fn context(cli: &Cli, manifest: Option<session::Manifest>) -> anyhow::Result<app::Context> {
+    let mut ctx = match manifest {
+        Some(m) => app::Context::from_manifest(m).map_err(anyhow::Error::msg)?,
         None if cli.resume => {
             let queue = watch::resume()?;
             let mut ctx = app::Context::standalone(queue.files);
@@ -166,36 +213,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Some(t) = &cli.title {
         ctx.title = Some(text::clean(t));
     }
-
-    let result_path = ctx.result.clone();
-    let run = || app::run(settings, ctx, cli.config.clone(), cli.profile.clone(), cli.set.clone());
-    let outcome = match caught(run) {
-        Ok(o) => o,
-        Err(e) => {
-            if let Some(p) = &result_path {
-                let failed = session::Outcome::unplayed(session::EndKind::Error, Some(text::redact(&format!("{e:#}"))));
-                if let Err(w) = session::write_result(p, &failed) {
-                    text::complain(&format!("could not write the result: {w}"));
-                }
-            }
-            return Err(e);
-        }
-    };
-    if let Some(p) = &result_path {
-        session::write_result(p, &outcome).map_err(|e| anyhow::anyhow!("could not write the result: {e}"))?;
-    }
-    Ok(match outcome.reason {
-        session::EndKind::Error => {
-            if result_path.is_none()
-                && let Some(e) = &outcome.error
-            {
-                text::complain(e);
-            }
-            ExitCode::from(1)
-        }
-        session::EndKind::Cancelled => ExitCode::from(130),
-        _ => ExitCode::SUCCESS,
-    })
+    Ok(ctx)
 }
 
 /// Run the player and turn a panic into an error. Its message would appear on

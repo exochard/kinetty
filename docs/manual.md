@@ -168,9 +168,13 @@ The default look asks the terminal for its text and background colours and build
 
 An untitled stream shows its file name, or its host when the address names no media file. User names, passwords and query strings stay off the screen and out of messages, traces and results. Like any command-line argument, an address you type is still visible in the process list. A session manifest keeps it out.
 
+A web page typed on the command line goes to `yt-dlp` when mpv cannot play it. Addresses inside a playlist do not, nor does anything a caller sends. Set `ytdl = "yes"` under `[engine.options]` if your own playlists hold video pages. A playlist entry that names a device, a pipe or one of mpv's own schemes is skipped.
+
 ## Callers
 
 Programs that browse media can hand playback to this player through a versioned contract: `--capabilities` prints it, `--session MANIFEST` plays a private JSON manifest, events stream to the caller's Unix socket, and a result file appears atomically when playback ends. See [`src/session.rs`](../src/session.rs) for the fields.
+
+Once the manifest is read, every end leaves a result, including a setting or an option that stops the player before it starts. A manifest that others can read, or that speaks another contract, gets none. Video and audio filters (`vf`, `af`) in `options` are left out, and the player says so.
 
 When the manifest lists captions in `sub_files`, the player opens those and looks for no others beside the file.
 

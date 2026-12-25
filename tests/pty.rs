@@ -1368,6 +1368,127 @@ fn serve(dir: PathBuf) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
 }
 
 #[test]
+fn a_playlist_with_a_device_in_it_goes_on_to_the_next_item() {
+    let dir = scratch("device-list");
+    let link = dir.join("film.mkv");
+    std::os::unix::fs::symlink("/dev/tty", &link).unwrap();
+    let list = dir.join("list.m3u");
+    let body = format!(
+        "/dev/tty\nfile:///dev/tty\nedl:///dev/tty\n{}\n{}\n",
+        link.display(),
+        clip(30)
+    );
+    std::fs::write(&list, body).unwrap();
+    let wait = Duration::from_secs(5);
+    let mut t = Term::spawn("device-tty", true, &args(&[list.to_str().unwrap()]), Stdio::null(), &[]);
+    assert!(t.wait_for("not a media file", wait));
+    assert!(t.playing(wait), "the film after the devices never opened");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+}
+
+/// Runs a player with a yt-dlp of our own and returns what that was asked for.
+fn asked_of_ytdlp(name: &str, args: &[&str]) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch(&format!("{name}-bin"));
+    let program = dir.join("yt-dlp");
+    let log = dir.join("asked");
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let mut t = Term::spawn(name, true, args, Stdio::null(), &[("PATH", &path)]);
+    assert_eq!(t.wait_exit(Duration::from_secs(10)), Some(1));
+    std::fs::read_to_string(&log).unwrap_or_default()
+}
+
+#[test]
+fn only_a_page_somebody_typed_goes_to_ytdlp() {
+    let dir = scratch("pages");
+    std::fs::write(dir.join("watch"), "<html>no media here</html>").unwrap();
+    std::fs::write(dir.join("list.m3u8"), "http://127.0.0.1:9/inner\n").unwrap();
+    let (base, _) = serve(dir.clone());
+    let page = format!("{base}/watch");
+    assert!(asked_of_ytdlp("typed-page", &args(&[&page])).contains(&page));
+
+    for (name, source) in [("session-page", "watch"), ("session-list", "list.m3u8")] {
+        let (session, result) = manifest(&scratch(&format!("{name}-in")), &format!("{base}/{source}"), "", None);
+        assert_eq!(
+            asked_of_ytdlp(name, &["--session", session.to_str().unwrap()]),
+            "",
+            "{source}"
+        );
+        let ended = std::fs::read_to_string(result).unwrap();
+        assert!(ended.contains(r#""reason":"error""#), "{ended}");
+    }
+    // A list on disk is no page either, whoever wrote its lines.
+    let local = dir.join("local.m3u");
+    std::fs::write(&local, format!("{page}\n")).unwrap();
+    assert_eq!(asked_of_ytdlp("local-list", &args(&[local.to_str().unwrap()])), "");
+}
+
+#[test]
+fn a_callers_filters_are_left_out_and_the_viewer_is_told() {
+    let dir = scratch("filters");
+    let (session, result) = manifest(&dir, &clip(30), "", None);
+    let text = std::fs::read_to_string(&session).unwrap();
+    // Either filter would fail loudly if mpv ever saw it.
+    let text = text.replace(
+        r#""hwdec":"no""#,
+        r#""hwdec":"no","vf":"vapoursynth=/x.py","af":"nonsense""#,
+    );
+    std::fs::write(&session, text).unwrap();
+    let mut t = Term::spawn(
+        "filters-tty",
+        true,
+        &["--session", session.to_str().unwrap()],
+        Stdio::null(),
+        &[],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("Left out from the caller: vf, af", wait));
+    assert!(t.playing(wait));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    let ended = std::fs::read_to_string(result).unwrap();
+    assert!(
+        ended.contains(r#""reason":"quit""#) && !ended.contains("error"),
+        "{ended}"
+    );
+}
+
+#[test]
+fn a_session_that_never_starts_still_leaves_a_result() {
+    let dir = scratch("early-errors");
+    let film = clip(2);
+    let gone = dir.join("nobody-listens");
+    let broken = dir.join("broken.toml");
+    std::fs::write(&broken, "[ui]\nglyfs = 1\n").unwrap();
+    let broken = broken.to_str().unwrap().to_owned();
+    for (name, extra, sock, config, says) in [
+        ("early-option", r#","sharpen":7"#, None, None, "sharpen"),
+        ("early-field", r#","surprise":1"#, None, None, "surprise"),
+        ("early-events", "", Some(gone.as_path()), None, "event socket"),
+        ("early-config", "", None, Some(&broken), "glyfs"),
+    ] {
+        let (session, result) = manifest(&scratch(name), &film, extra, sock);
+        let mut args = vec!["--session", session.to_str().unwrap()];
+        args.extend(config.into_iter().flat_map(|c| ["--config", c.as_str()]));
+        let mut t = Term::spawn(&format!("{name}-tty"), true, &args, Stdio::null(), &[]);
+        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1), "{name}");
+        assert_eq!(t.output(), "", "{name}: the screen was touched");
+        let ended = std::fs::read_to_string(&result).unwrap_or_else(|e| panic!("{name}: no result, {e}"));
+        assert!(
+            ended.contains(r#""reason":"error""#) && ended.contains(says),
+            "{name}: {ended}"
+        );
+    }
+}
+
+#[test]
 fn plays_hls_from_a_local_server() {
     let dir = scratch("hls-fixture");
     let ok = Command::new("ffmpeg")

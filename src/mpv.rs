@@ -233,10 +233,16 @@ impl Mpv {
         Ok(f(ptrs.as_mut_ptr()))
     }
 
-    pub fn hook_preloaded(&self) -> Result<(), Error> {
-        // SAFETY: live handle, static hook name. The event loop continues each hook.
-        let code = unsafe { ffi::mpv_hook_add(self.raw(), 0, c"on_preloaded".as_ptr(), 0) };
-        check(code, || "on_preloaded".into())
+    /// Ask to be told before an item opens and once it is open. The event loop
+    /// continues each hook.
+    pub fn hook_opening(&self) -> Result<(), Error> {
+        // The yt-dlp script waits at 10 and must come second.
+        for (which, name) in [(HOOK_LOAD, c"on_load"), (HOOK_PRELOADED, c"on_preloaded")] {
+            // SAFETY: live handle, static hook name.
+            let code = unsafe { ffi::mpv_hook_add(self.raw(), which, name.as_ptr(), 0) };
+            check(code, || name.to_string_lossy().into_owned())?;
+        }
+        Ok(())
     }
 
     pub fn continue_hook(&self, id: u64) {
@@ -296,7 +302,12 @@ impl Mpv {
         match ev.event_id {
             ffi::EVENT_HOOK => {
                 // SAFETY: MPV_EVENT_HOOK carries an mpv_event_hook.
-                Event::Preloaded(unsafe { (*ev.data.cast::<ffi::MpvEventHook>()).id })
+                let id = unsafe { (*ev.data.cast::<ffi::MpvEventHook>()).id };
+                if ev.reply_userdata == HOOK_LOAD {
+                    Event::Loading(id)
+                } else {
+                    Event::Preloaded(id)
+                }
             }
             ffi::EVENT_SHUTDOWN => Event::Shutdown,
             ffi::EVENT_START_FILE => Event::StartFile,
@@ -368,6 +379,9 @@ impl Drop for Mpv {
     }
 }
 
+const HOOK_LOAD: u64 = 1;
+const HOOK_PRELOADED: u64 = 0;
+
 #[derive(Clone, Copy, Debug)]
 pub enum PropKind {
     Flag,
@@ -394,6 +408,8 @@ pub enum EndReason {
 
 #[derive(Clone, Debug)]
 pub enum Event {
+    /// An item is about to open.
+    Loading(u64),
     Preloaded(u64),
     Shutdown,
     StartFile,

@@ -211,6 +211,9 @@ pub enum EngineEvent {
     Prop(Prop),
     /// mpv moved on to an item and has yet to open it.
     Starting,
+    /// An item nobody typed names something other than a file or a network
+    /// address. It ends without being opened.
+    Refused(String),
     /// A file is open and waits for `continue_hook` before it plays.
     Opening(u64),
     FileLoaded,
@@ -301,7 +304,6 @@ pub fn base_options() -> Vec<(String, String)> {
         ("profile", "high-quality"),
         ("deband", "yes"),
         ("dither-depth", "auto"),
-        ("ytdl", "yes"),
     ]
     .iter()
     .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -317,11 +319,12 @@ pub struct Engine {
 impl Engine {
     pub fn start<T: From<EngineEvent> + Send + 'static>(
         options: &[(String, String)],
+        typed: Vec<String>,
         tx: Sender<T>,
     ) -> Result<Self, mpv::Error> {
         let mpv = Arc::new(Mpv::new(options)?);
         let threads = !options.iter().any(|(name, _)| name == "vd-lavc-threads");
-        mpv.hook_preloaded()?;
+        mpv.hook_opening()?;
         for (i, (_, name, kind)) in WATCHED.iter().enumerate() {
             mpv.observe(i as u64 + 1, name, *kind)?;
         }
@@ -330,7 +333,7 @@ impl Engine {
             let (mpv, stop) = (mpv.clone(), stop.clone());
             std::thread::Builder::new()
                 .name("mpv-events".into())
-                .spawn(move || event_loop(&mpv, threads, &stop, &tx))
+                .spawn(move || event_loop(&mpv, threads, &typed, &stop, &tx))
                 .map_err(|e| mpv::Error {
                     context: "event thread".into(),
                     message: e.to_string(),
@@ -381,6 +384,25 @@ fn below_4k(property: impl Fn(&str) -> Option<String>) -> Option<bool> {
     Some(video)
 }
 
+/// Whether an address that came out of a playlist, or from a caller, may be
+/// opened. A device or a pipe blocks the player or takes its keyboard, and
+/// mpv's own schemes reach local files by other names.
+pub fn openable(address: &str) -> bool {
+    const NETWORK: [&str; 15] = [
+        "http", "https", "ytdl", "rtmp", "rtmps", "rtsp", "rtsps", "mms", "mmsh", "srt", "udp", "rtp", "ftp", "ftps",
+        "sftp",
+    ];
+    let path = match address.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => crate::text::unescape(rest),
+        Some((scheme, _)) if scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b)) => {
+            return NETWORK.contains(&scheme.to_ascii_lowercase().as_str());
+        }
+        _ => address.into(),
+    };
+    // What does not exist fails in mpv, which says so better.
+    std::fs::metadata(path).map_or(true, |m| m.is_file() || m.is_dir())
+}
+
 /// What to call the playing item. mpv names an untitled stream after its
 /// address, so the title is only usable next to the path it belongs to.
 fn title(property: impl Fn(&str) -> Option<String>) -> Option<String> {
@@ -390,10 +412,23 @@ fn title(property: impl Fn(&str) -> Option<String>) -> Option<String> {
     (property("path").as_ref() == Some(&path)).then(|| media_name(&title, &path))
 }
 
-fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, stop: &AtomicBool, tx: &Sender<T>) {
+fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, typed: &[String], stop: &AtomicBool, tx: &Sender<T>) {
     while !stop.load(Ordering::SeqCst) {
         let ev = mpv.wait_event(1.0);
         let out = match ev {
+            Event::Loading(id) => {
+                let refused = mpv.property("path").filter(|p| !typed.contains(p) && !openable(p));
+                if refused.is_some() {
+                    // The hook cannot say no. This address opens to nothing and
+                    // the item ends with an error, as any broken file does.
+                    let _ = mpv.command(&["set", "stream-open-filename", "null://"]);
+                }
+                mpv.continue_hook(id);
+                match refused {
+                    Some(path) => EngineEvent::Refused(crate::text::address_name(&path)),
+                    None => continue,
+                }
+            }
             Event::Preloaded(id) => {
                 if threads
                     && below_4k(|key| mpv.property(key)) == Some(true)
@@ -447,6 +482,39 @@ mod tests {
             translate(Watched::TimePos, PropValue::Double(0.0)),
             Some(Prop::Time(Some(0.0)))
         ));
+    }
+
+    #[test]
+    fn a_playlist_opens_files_and_network_addresses_only() {
+        let link = std::env::temp_dir().join(format!("kinetty-device-{}.mkv", std::process::id()));
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        for bad in [
+            "/dev/null",
+            "/dev/tty",
+            "file:///dev/null",
+            "FILE:///dev/%6eull",
+            "/tmp/../dev/null",
+            link.to_str().unwrap(),
+            "edl:///dev/tty",
+            "av://lavfi:testsrc",
+            "fd://0",
+            "memory://#EXTM3U",
+        ] {
+            assert!(!openable(bad), "{bad}");
+        }
+        std::fs::remove_file(&link).unwrap();
+        let own = std::env::current_exe().unwrap();
+        for good in [
+            own.to_str().unwrap(),
+            "/tmp",
+            "/no/such/film.mkv",
+            "https://x.org/a.m3u8?u=file:///dev/tty",
+            "HTTP://x.org/a",
+            "ytdl://abc",
+            "What? A film: part 1.mkv",
+        ] {
+            assert!(openable(good), "{good}");
+        }
     }
 
     #[test]

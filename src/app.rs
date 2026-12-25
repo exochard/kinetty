@@ -129,6 +129,8 @@ pub struct Context {
     pub stream_bps: Option<u64>,
     pub result: Option<PathBuf>,
     pub options: Vec<(String, String)>,
+    /// Options of the caller's the player leaves out.
+    pub ignored: Vec<String>,
     pub sharpen: Option<f64>,
     pub events: Events,
 }
@@ -157,12 +159,20 @@ impl Context {
             stream_bps: None,
             result: None,
             options: Vec::new(),
+            ignored: Vec::new(),
             sharpen: None,
             events: Events::connect(None).expect("no socket means no failure"),
         }
     }
 
-    pub fn from_manifest(m: Manifest) -> Result<Self, String> {
+    pub fn from_manifest(mut m: Manifest) -> Result<Self, String> {
+        // These open beside the video, past the check its own address gets.
+        let count = m.audio_files.len() + m.sub_files.len();
+        m.audio_files.retain(|a| crate::engine::openable(a));
+        m.sub_files.retain(|s| crate::engine::openable(&s.path));
+        if m.audio_files.len() + m.sub_files.len() < count {
+            m.ignored.push("a track that is not a file".into());
+        }
         let events = Events::connect(m.events.as_deref())?;
         Ok(Context {
             sources: vec![m.source],
@@ -201,6 +211,7 @@ impl Context {
             stream_bps: m.stream_bps.filter(|v| *v > 0),
             result: Some(m.result),
             options: m.options.into_iter().collect(),
+            ignored: m.ignored,
             sharpen: m.sharpen,
             events,
         })
@@ -308,6 +319,8 @@ pub struct App {
     end: Option<(EndKind, Option<String>)>,
     last_progress: Option<Instant>,
     last_error: Option<String>,
+    /// Why the item that is ending was never opened.
+    refused: Option<String>,
     engine: Arc<crate::mpv::Mpv>,
     next_request: u64,
     quality_pick: Option<String>,
@@ -373,6 +386,15 @@ pub fn run(
     let input = InputThread::spawn(tx.clone(), tty.try_clone()?)?;
 
     let mut options = crate::engine::base_options();
+    // yt-dlp reads pages a person asked for. An address from a caller, or from
+    // a list, was checked by nobody who expects a program to follow it.
+    let page = |s: &String| {
+        ["http://", "https://", "ytdl://"]
+            .iter()
+            .any(|scheme| s.starts_with(scheme))
+    };
+    let pages = !ctx.is_session() && ctx.sources.iter().any(page);
+    options.push(("ytdl".into(), if pages { "yes" } else { "no" }.into()));
     if settings.ui.full_terminal {
         options.push(("panscan".into(), "1".into()));
     }
@@ -387,6 +409,9 @@ pub fn run(
         options.push(("sub-auto".into(), "no".into()));
     }
     options.extend(ctx.options.iter().cloned());
+    if ctx.is_session() {
+        options.push(("ytdl".into(), "no".into()));
+    }
     if let Some(t) = &ctx.title {
         options.push(("force-media-title".into(), t.clone()));
     }
@@ -397,7 +422,13 @@ pub fn run(
         options.push(("sub-delay".into(), format!("{d:.3}")));
     }
 
-    let mut engine = Engine::start(&options, tx.clone()).map_err(|e| anyhow::anyhow!("mpv could not start: {e}"))?;
+    // `-` is the caller's own pipe.
+    let typed = match ctx.is_session() {
+        true => vec!["-".into()],
+        false => ctx.sources.clone(),
+    };
+    let mut engine =
+        Engine::start(&options, typed, tx.clone()).map_err(|e| anyhow::anyhow!("mpv could not start: {e}"))?;
     let mpv = engine.mpv.clone();
     for h in &ctx.headers {
         mpv.command(&["change-list", "http-header-fields", "append", h])
@@ -481,6 +512,13 @@ pub fn run(
     app.profile_arg = profile_arg;
     app.launch_overrides = overrides.clone();
     app.overrides = overrides;
+
+    if !app.ctx.ignored.is_empty() {
+        app.say(
+            Tone::Info,
+            format!("Left out from the caller: {}", app.ctx.ignored.join(", ")),
+        );
+    }
 
     let mut io = Io {
         rx: &rx,
@@ -811,6 +849,7 @@ impl App {
             end: None,
             last_progress: None,
             last_error: None,
+            refused: None,
             engine,
             next_request: 1,
             quality_pick: None,
@@ -1243,6 +1282,10 @@ impl App {
                 self.engine.continue_hook(hook);
                 false
             }
+            EngineEvent::Refused(name) => {
+                self.refused = Some(format!("{name} is not a media file"));
+                false
+            }
             EngineEvent::Starting => {
                 self.media.opening = true;
                 true
@@ -1326,7 +1369,7 @@ impl App {
                 }
                 match reason {
                     EndReason::Error(e) => {
-                        let msg = format!("Playback failed: {e}");
+                        let msg = self.refused.take().unwrap_or_else(|| format!("Playback failed: {e}"));
                         self.last_error = Some(msg.clone());
                         self.say(Tone::Error, msg.clone());
                         if self.ctx.is_session() || !self.has_next() {

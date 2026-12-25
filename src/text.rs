@@ -179,7 +179,7 @@ const MEDIA: [&str; 21] = [
     "ogv", "opus", "ts", "wav", "webm",
 ];
 
-fn unescape(s: &str) -> String {
+pub fn unescape(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s.as_bytes();
     while let Some((&byte, tail)) = rest.split_first() {

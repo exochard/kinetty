@@ -105,8 +105,25 @@ pub struct Manifest {
     pub result: PathBuf,
     #[serde(default)]
     pub options: BTreeMap<String, String>,
+    /// Names taken out of `options`, see [`FILTERS`].
+    #[serde(skip)]
+    pub ignored: Vec<String>,
     #[serde(default)]
     pub sharpen: Option<f64>,
+}
+
+/// A manifest that cannot be played, and where to say so: the result file it
+/// names, when the file is ours and speaks this contract.
+#[derive(Debug)]
+pub struct Refusal {
+    pub error: ManifestError,
+    pub result: Option<PathBuf>,
+}
+
+impl From<ManifestError> for Refusal {
+    fn from(error: ManifestError) -> Self {
+        Refusal { error, result: None }
+    }
 }
 
 #[derive(Debug)]
@@ -137,6 +154,10 @@ impl std::fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
+/// Filters can load plug-ins and run scripts. Callers have sent these two all
+/// along, so a session goes on without them and the viewer is told.
+const FILTERS: [&str; 2] = ["vf", "af"];
+
 /// Options a caller may pass to the engine. Anything that would take the
 /// screen, input, scripting or launch a program stays with the player.
 fn caller_option_allowed(name: &str) -> bool {
@@ -161,8 +182,6 @@ fn caller_option_allowed(name: &str) -> bool {
         "ytdl-format",
         "sws-scaler",
         "zimg-scaler",
-        "vf",
-        "af",
         "start",
         "pause",
         "mute",
@@ -171,19 +190,40 @@ fn caller_option_allowed(name: &str) -> bool {
         && crate::config::engine_option_conflict(name).is_none()
 }
 
+/// The result file a manifest names, even when the rest of it is no good.
+fn result_of(text: &str) -> Option<PathBuf> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    Some(value.get("result")?.as_str().filter(|p| !p.is_empty())?.into())
+}
+
 impl Manifest {
-    pub fn load(path: &Path) -> Result<Self, ManifestError> {
-        let meta = std::fs::metadata(path).map_err(ManifestError::Read)?;
+    pub fn load(path: &Path) -> Result<Self, Refusal> {
+        use std::io::Read;
+        // One descriptor for the checks and the text: the name may point
+        // elsewhere a moment later. A pipe must not hold the player.
+        let mut file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(ManifestError::Read)?;
+        let meta = file.metadata().map_err(ManifestError::Read)?;
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
+        if !meta.is_file() {
+            return Err(ManifestError::Exposed("it is not a file".into()).into());
+        }
         if meta.uid() != uid {
-            return Err(ManifestError::Exposed("it belongs to another user".into()));
+            return Err(ManifestError::Exposed("it belongs to another user".into()).into());
         }
         if meta.permissions().mode() & 0o077 != 0 {
-            return Err(ManifestError::Exposed("others can read it (use mode 0600)".into()));
+            return Err(ManifestError::Exposed("others can read it (use mode 0600)".into()).into());
         }
-        let text = std::fs::read_to_string(path).map_err(ManifestError::Read)?;
-        Self::parse(&text)
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(ManifestError::Read)?;
+        Self::parse(&text).map_err(|error| Refusal {
+            result: result_of(&text).filter(|_| !matches!(error, ManifestError::Contract(_))),
+            error,
+        })
     }
 
     pub fn parse(text: &str) -> Result<Self, ManifestError> {
@@ -194,10 +234,15 @@ impl Manifest {
         if version != CONTRACT {
             return Err(ManifestError::Contract(version));
         }
-        let m: Manifest = serde_json::from_value(probe).map_err(|e| ManifestError::Parse(e.to_string()))?;
+        let mut m: Manifest = serde_json::from_value(probe).map_err(|e| ManifestError::Parse(e.to_string()))?;
         debug_assert_eq!(m.contract, CONTRACT);
         if m.source.is_empty() {
             return Err(ManifestError::Invalid("source is empty".into()));
+        }
+        for name in FILTERS {
+            if m.options.remove(name).is_some() {
+                m.ignored.push(name.into());
+            }
         }
         for name in m.options.keys() {
             if !caller_option_allowed(name) {
@@ -402,6 +447,45 @@ mod tests {
         assert!(Manifest::parse(&text).is_err());
         let text = BASE.replace("}", r#","skips":[{"kind":"op","start":50,"end":10}]}"#);
         assert!(Manifest::parse(&text).is_err());
+    }
+
+    #[test]
+    fn filters_are_left_out_and_named() {
+        let text = BASE.replace(
+            "}",
+            r#","options":{"vf":"vapoursynth=x.py","af":"lavfi=[ladspa=x]","alang":"jpn"}}"#,
+        );
+        let m = Manifest::parse(&text).unwrap();
+        assert_eq!(m.ignored, ["vf", "af"]);
+        assert_eq!(m.options.keys().collect::<Vec<_>>(), ["alang"]);
+    }
+
+    #[test]
+    fn a_manifest_is_read_from_the_file_that_was_checked() {
+        let dir = std::env::temp_dir().join(format!("tp-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.json");
+        // A pipe nobody writes to is refused at once.
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            Manifest::load(&path).unwrap_err().error,
+            ManifestError::Exposed(_)
+        ));
+        std::fs::remove_file(&path).unwrap();
+        let write = |text: &str, mode| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            Manifest::load(&path).unwrap_err().result
+        };
+        let bad = BASE.replace("}", r#","options":{"vo":"x"}}"#);
+        assert_eq!(write(&bad, 0o600), Some("/tmp/r.json".into()));
+        // Someone else's words, or another contract, get no file written.
+        assert_eq!(write(&bad, 0o644), None);
+        assert_eq!(write(&bad.replace(":1,\"source", ":2,\"source"), 0o600), None);
+        assert_eq!(write("{", 0o600), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
