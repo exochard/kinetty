@@ -286,6 +286,12 @@ pub fn write_result(path: &Path, outcome: &Outcome) -> std::io::Result<()> {
 
 pub fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     let body = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    write_file(path, &body, 0o600)
+}
+
+/// Replace `path` through a temporary file beside it, so a reader never sees
+/// half of it. `mode` applies as given, whatever the umask.
+pub fn write_file(path: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("result");
     let mut suffix = String::new();
@@ -306,7 +312,10 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    let written = file.write_all(&body).and_then(|_| file.sync_all());
+    let written = file
+        .set_permissions(std::fs::Permissions::from_mode(mode))
+        .and_then(|_| file.write_all(body))
+        .and_then(|_| file.sync_all());
     drop(file);
     written.and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);

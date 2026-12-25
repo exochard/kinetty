@@ -1,2 +1,7 @@
 /target/
 /tmp/
+.handoff/
+.claude/
+.codex/
+.agents/
+/graft/

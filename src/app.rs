@@ -294,6 +294,8 @@ pub struct App {
     pub config_file: Option<PathBuf>,
     pub profile_arg: Option<String>,
     pub overrides: Vec<String>,
+    /// The `--set` values given at launch, which the player never saves over.
+    launch_overrides: Vec<String>,
     pub media: Media,
     pub ui: Ui,
     pub ctx: Context,
@@ -461,6 +463,7 @@ pub fn run(
     };
     app.config_file = config_file;
     app.profile_arg = profile_arg;
+    app.launch_overrides = overrides.clone();
     app.overrides = overrides;
 
     let mut io = Io {
@@ -586,6 +589,7 @@ fn keep_adjustments(new: &mut Settings, file: &Settings, now: &Settings) {
     keep(&mut n.controls, &f.controls, &v.controls);
     keep(&mut n.glyphs, &f.glyphs, &v.glyphs);
     keep(&mut n.thumbnails, &f.thumbnails, &v.thumbnails);
+    keep(&mut n.full_terminal, &f.full_terminal, &v.full_terminal);
 }
 
 /// Handles the event loop borrows while it runs.
@@ -750,6 +754,7 @@ impl App {
             config_file: None,
             profile_arg: None,
             overrides: Vec::new(),
+            launch_overrides: Vec::new(),
             media: Media {
                 volume: 100.0,
                 speed: 1.0,
@@ -1680,6 +1685,49 @@ impl App {
             .last()
             .and_then(|m| m.preview.as_ref())
             .unwrap_or(&self.settings.theme)
+    }
+
+    /// Who decides `key` for this run when it is not the settings file: a
+    /// `--set` given at launch, or the active profile.
+    fn controller(&self, key: &str) -> Option<String> {
+        if self
+            .launch_overrides
+            .iter()
+            .any(|o| o.split_once('=').is_some_and(|(k, _)| k == key))
+        {
+            return Some("the command line".into());
+        }
+        let s = config::load(self.profile_arg.as_deref(), &[], self.config_file.as_deref()).ok()?;
+        s.origins.get(key).filter(|o| o.starts_with("profile ")).cloned()
+    }
+
+    /// Write the current value of a setting to the settings file. False means
+    /// it lasts for this run: a caller session, a value a profile or the
+    /// command line decides, or a failed write.
+    fn save(&mut self, key: &str) -> bool {
+        if self.ctx.is_session() {
+            return false;
+        }
+        if let Some(by) = self.controller(key) {
+            self.say(Tone::Info, format!("For this run only: {by} sets {key}"));
+            return false;
+        }
+        match config::save(self.config_file.as_deref(), key, config::saved(&self.settings, key)) {
+            Ok(()) => true,
+            Err(e) => {
+                self.say(Tone::Error, format!("Not saved: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Save a setting and count it as the file's own, so reloading an
+    /// unchanged file keeps it.
+    fn remember<T: Clone>(&mut self, key: &str, field: fn(&mut Settings) -> &mut T) {
+        if self.save(key) {
+            let now = field(&mut self.settings).clone();
+            *field(&mut self.file_settings) = now;
+        }
     }
 
     fn theme_choice(&self, index: usize) -> Result<(config::Theme, Vec<String>), String> {
@@ -2696,13 +2744,16 @@ impl App {
                 let v = self.settings.subtitles.scale + if up { 0.1 } else { -0.1 };
                 self.settings.subtitles.scale = (v.clamp(0.3, 3.0) * 10.0).round() / 10.0;
                 self.set_prop("sub-scale", format!("{:.1}", self.settings.subtitles.scale));
+                self.remember("subtitles.scale", |s| &mut s.subtitles.scale);
             }
             ui::RowAction::SubPos => {
                 let cur = self.settings.subtitles.position.unwrap_or(100.0);
                 let v = (cur + if up { 2.0 } else { -2.0 }).clamp(0.0, 150.0);
-                self.settings.subtitles.position = Some(v);
+                // Back at the bottom, captions follow the controls again.
+                self.settings.subtitles.position = (v != 100.0).then_some(v);
                 self.set_prop("sub-pos", format!("{v}"));
                 self.ui.subtitle_position = v as u32;
+                self.remember("subtitles.position", |s| &mut s.subtitles.position);
             }
             ui::RowAction::SubDelay => {
                 let s = self.settings.playback.sub_delay_step;
@@ -2716,6 +2767,7 @@ impl App {
                     "force"
                 };
                 self.set_prop("sub-ass-override", v.into());
+                self.remember("subtitles.keep_ass_style", |s| &mut s.subtitles.keep_ass_style);
             }
             ui::RowAction::Speed => {
                 let s = self.settings.playback.speed_step;
@@ -2731,7 +2783,9 @@ impl App {
                     .map(|t| t.lang.clone())
                     .collect();
                 langs.dedup();
-                if langs.is_empty() {
+                // An empty preference is automatic: the file's default.
+                langs.push(String::new());
+                if langs.len() == 1 {
                     self.say(Tone::Info, "No tagged languages");
                 } else {
                     let field = if kind == TrackKind::Audio {
@@ -2742,8 +2796,16 @@ impl App {
                     let pos = langs.iter().position(|l| l == field).map(|p| p + 1).unwrap_or(0) % langs.len();
                     *field = langs[pos].clone();
                     let value = field.clone();
-                    let _ = self.pick_track(kind, &TrackPick::Lang(value.clone()));
-                    self.set_prop(if kind == TrackKind::Audio { "alang" } else { "slang" }, value);
+                    if !value.is_empty() {
+                        let _ = self.pick_track(kind, &TrackPick::Lang(value.clone()));
+                    }
+                    if kind == TrackKind::Audio {
+                        self.set_prop("alang", value);
+                        self.remember("playback.audio_lang", |s| &mut s.playback.audio_lang);
+                    } else {
+                        self.set_prop("slang", value);
+                        self.remember("playback.sub_lang", |s| &mut s.playback.sub_lang);
+                    }
                 }
             }
             ui::RowAction::Quality => self.open(MenuKind::Quality),
@@ -2765,6 +2827,7 @@ impl App {
                 } else {
                     self.settings.playback.auto_skip.push(kind);
                 }
+                self.remember("playback.auto_skip", |s| &mut s.playback.auto_skip);
             }
             ui::RowAction::PlayItem => self.edit_playlist(row, Edit::Play),
             ui::RowAction::Episode(ep) => {
@@ -2775,8 +2838,14 @@ impl App {
             ui::RowAction::PickTheme => match self.theme_choice(row) {
                 Ok((theme, overrides)) => {
                     self.settings.theme = theme;
-                    self.overrides = overrides;
                     self.ui.menus.pop();
+                    // A saved pick lives in the file; any other stays an
+                    // override so that reloading keeps it for the run.
+                    if self.save("theme.name") {
+                        self.overrides.retain(|o| !o.starts_with("theme.name="));
+                    } else {
+                        self.overrides = overrides;
+                    }
                 }
                 Err(e) => self.say(Tone::Error, e),
             },
@@ -2785,6 +2854,7 @@ impl App {
                     config::Glyphs::Unicode => config::Glyphs::Ascii,
                     config::Glyphs::Ascii => config::Glyphs::Unicode,
                 };
+                self.remember("ui.glyphs", |s| &mut s.ui.glyphs);
             }
             ui::RowAction::Controls => {
                 self.settings.ui.controls = match self.settings.ui.controls {
@@ -2792,14 +2862,20 @@ impl App {
                     Controls::Always => Controls::Hidden,
                     Controls::Hidden => Controls::OnInput,
                 };
+                self.remember("ui.controls", |s| &mut s.ui.controls);
             }
             ui::RowAction::Thumbnails => {
                 self.settings.ui.thumbnails = !self.settings.ui.thumbnails;
                 if !self.settings.ui.thumbnails {
                     self.previews.worker = None;
                 }
+                self.remember("ui.thumbnails", |s| &mut s.ui.thumbnails);
             }
-            ui::RowAction::FullTerminal => self.toggle_full(io),
+            ui::RowAction::FullTerminal => {
+                self.toggle_full(io);
+                self.settings.ui.full_terminal = self.ui.full_terminal;
+                self.remember("ui.full_terminal", |s| &mut s.ui.full_terminal);
+            }
             ui::RowAction::Stats => self.open(MenuKind::Stats),
         }
         if let Some(m) = self.ui.menus.last_mut()

@@ -21,7 +21,7 @@ def package(binary, host):
         (binary, "bin/kinetty"),
         *[(Path(p), p) for p in (
             "LICENSE", "README.md", "CONVENTIONS.md", "ARCHITECTURE.md", "docs/manual.md", "docs/images/demo.webp",
-            "docs/images/inspector.webp", "src/session.rs", "examples/review.py",
+            "docs/images/dialogue.webp", "src/session.rs", "examples/review.py",
             "examples/demo.sh",
         )],
     ]

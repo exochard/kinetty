@@ -588,10 +588,119 @@ pub fn engine_option_conflict(name: &str) -> Option<&'static str> {
     }
 }
 
+fn file_path(file: Option<&Path>) -> PathBuf {
+    file.map(Path::to_path_buf)
+        .unwrap_or_else(|| config_dir().join("config.toml"))
+}
+
+/// The file form of a setting the player saves; `None` means the default, which
+/// the file leaves out.
+pub fn saved(s: &Settings, key: &str) -> Option<toml_edit::Value> {
+    let text = |t: &str| (!t.is_empty()).then(|| t.into());
+    match key {
+        "theme.name" => s.theme.name.as_deref().map(Into::into),
+        "ui.glyphs" => Some(
+            match s.ui.glyphs {
+                Glyphs::Unicode => "unicode",
+                Glyphs::Ascii => "ascii",
+            }
+            .into(),
+        ),
+        "ui.controls" => Some(
+            match s.ui.controls {
+                Controls::OnInput => "on-input",
+                Controls::Always => "always",
+                Controls::Hidden => "hidden",
+            }
+            .into(),
+        ),
+        "ui.thumbnails" => Some(s.ui.thumbnails.into()),
+        "ui.full_terminal" => Some(s.ui.full_terminal.into()),
+        "subtitles.scale" => Some(s.subtitles.scale.into()),
+        "subtitles.position" => s.subtitles.position.map(Into::into),
+        "subtitles.keep_ass_style" => Some(s.subtitles.keep_ass_style.into()),
+        "playback.audio_lang" => text(&s.playback.audio_lang),
+        "playback.sub_lang" => text(&s.playback.sub_lang),
+        "playback.auto_skip" => Some(
+            s.playback
+                .auto_skip
+                .iter()
+                .map(String::as_str)
+                .collect::<toml_edit::Array>()
+                .into(),
+        ),
+        _ => unreachable!("{key} is not a saved setting"),
+    }
+}
+
+/// Write one `section.key` into the settings file, or remove it for `None`,
+/// keeping the rest of the file as the viewer wrote it. A missing file is
+/// created; a symlink is followed to its target.
+pub fn save(file: Option<&Path>, key: &str, value: Option<toml_edit::Value>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (section, name) = key.split_once('.').expect("a section.key setting");
+    let path = file_path(file);
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let (path, text, mode) = match std::fs::canonicalize(&path) {
+        Ok(real) => {
+            let text = std::fs::read_to_string(&real).map_err(fail)?;
+            let mode = std::fs::metadata(&real).map_err(fail)?.permissions().mode() & 0o7777;
+            if mode & 0o200 == 0 {
+                return Err(format!("{} is read-only", path.display()));
+            }
+            (real, text, mode)
+        }
+        Err(_) if std::fs::symlink_metadata(&path).is_ok() => {
+            return Err(format!("{} links to a missing file", path.display()));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(fail)?;
+            }
+            (path.clone(), String::new(), 0o644)
+        }
+        Err(e) => return Err(fail(e)),
+    };
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        let first = e.to_string().lines().next().unwrap_or_default().to_owned();
+        format!("{}: {first}", path.display())
+    })?;
+    match (doc.get(section), &value) {
+        (None, None) => return Ok(()),
+        (None, Some(_)) => {
+            // Comments after the last table stay above the new one.
+            let mut table = toml_edit::Table::new();
+            let tail = doc.trailing().as_str().unwrap_or_default().trim_end().to_owned();
+            if !tail.is_empty() {
+                table.decor_mut().set_prefix(format!("{tail}\n\n"));
+                doc.set_trailing("");
+            }
+            doc.insert(section, toml_edit::Item::Table(table));
+        }
+        (Some(item), _) if item.is_table_like() => {}
+        (Some(_), _) => return Err(format!("{}: {section} is not a table", path.display())),
+    }
+    let table = doc[section].as_table_like_mut().expect("checked above");
+    match value {
+        Some(mut value) => {
+            // The old value's spacing and trailing comment stay with the new one.
+            if let Some(old) = table.get(name).and_then(toml_edit::Item::as_value) {
+                *value.decor_mut() = old.decor().clone();
+            }
+            table.insert(name, toml_edit::Item::Value(value));
+        }
+        None => {
+            table.remove(name);
+        }
+    }
+    crate::session::write_file(&path, doc.to_string().as_bytes(), mode).map_err(fail)
+}
+
 /// Load the user's settings. A missing file means defaults.
 pub fn load(profile: Option<&str>, overrides: &[String], file: Option<&Path>) -> Result<Settings, String> {
     let dir = config_dir();
-    let path = file.map(Path::to_path_buf).unwrap_or_else(|| dir.join("config.toml"));
+    let path = file_path(file);
     let mut layers = Vec::new();
     match std::fs::read_to_string(&path) {
         Ok(text) => layers.push(Layer::parse(&path.display().to_string(), &text)?),
@@ -627,7 +736,8 @@ pub fn sample() -> String {
         ("background", d.theme.background),
         ("danger", d.theme.danger),
     ] {
-        out.push_str(&format!("{k} = \"{}\"\n", hex(c)));
+        // Commented out: colours set here would cover any named theme.
+        out.push_str(&format!("# {k} = \"{}\"\n", hex(c)));
     }
     out.push_str(&format!(
         "\n[playback]\nseek = {}\nseek_long = {}\nvolume_step = {}\nspeed_step = {}\nsub_delay_step = {}\naudio_lang = \"\"   # e.g. \"jpn,ja\"\nsub_lang = \"\"     # e.g. \"eng,en\"\nauto_skip = []     # e.g. [\"opening\", \"ending\"]\n\n",
@@ -794,5 +904,144 @@ mod tests {
         assert_eq!(s.theme, d.theme);
         assert_eq!(s.playback, d.playback);
         assert_eq!(s.keys, d.keys);
+    }
+
+    #[test]
+    fn saving_changes_one_value_and_keeps_the_rest() {
+        let dir = std::env::temp_dir().join(format!("tp-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        let text = "# mine\n[ui]\nglyphs = \"ascii\"  # keep\n\n[subtitles]\nscale = 1.2\n";
+        std::fs::write(&file, text).unwrap();
+        save(Some(&file), "subtitles.scale", Some(1.5.into())).unwrap();
+        save(Some(&file), "theme.name", Some("tokyo-night".into())).unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            after,
+            "# mine\n[ui]\nglyphs = \"ascii\"  # keep\n\n[subtitles]\nscale = 1.5\n\n[theme]\nname = \"tokyo-night\"\n"
+        );
+        let s = load(None, &[], Some(&file)).unwrap();
+        assert_eq!((s.subtitles.scale, s.theme.name.as_deref()), (1.5, Some("tokyo-night")));
+
+        // A missing file is created, and a link keeps pointing at its target.
+        let fresh = dir.join("new/config.toml");
+        save(Some(&fresh), "ui.thumbnails", Some(false.into())).unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "[ui]\nthumbnails = false\n");
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        save(Some(&link), "ui.glyphs", Some("unicode".into())).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("glyphs = \"unicode\"  # keep")
+        );
+
+        // Inline tables take the key in place; a broken file is left alone.
+        std::fs::write(&file, "theme = { name = \"dracula\" }\n").unwrap();
+        save(Some(&file), "theme.name", Some("oxide".into())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "theme = { name = \"oxide\" }\n"
+        );
+        std::fs::write(&file, "[ui\n").unwrap();
+        assert!(save(Some(&file), "ui.glyphs", Some("ascii".into())).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[ui\n");
+        std::fs::write(&file, "theme = \"dracula\"\n").unwrap();
+        assert!(save(Some(&file), "theme.name", Some("oxide".into())).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary file is left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What the player writes back when the viewer changes it in a menu.
+    const SAVED: [&str; 11] = [
+        "theme.name",
+        "ui.glyphs",
+        "ui.controls",
+        "ui.thumbnails",
+        "ui.full_terminal",
+        "subtitles.scale",
+        "subtitles.position",
+        "subtitles.keep_ass_style",
+        "playback.audio_lang",
+        "playback.sub_lang",
+        "playback.auto_skip",
+    ];
+
+    #[test]
+    fn every_saved_setting_loads_back_and_defaults_leave_the_file() {
+        let dir = std::env::temp_dir().join(format!("tp-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("config.toml");
+        let mut s = Settings::default();
+        s.theme.name = Some("dracula".into());
+        s.ui.glyphs = Glyphs::Ascii;
+        s.ui.controls = Controls::Hidden;
+        s.ui.thumbnails = false;
+        s.ui.full_terminal = true;
+        s.subtitles.scale = 1.6;
+        s.subtitles.position = Some(84.0);
+        s.subtitles.keep_ass_style = false;
+        s.playback.audio_lang = "jpn".into();
+        s.playback.sub_lang = "eng".into();
+        s.playback.auto_skip = vec!["opening".into(), "ending".into()];
+        for key in SAVED {
+            save(Some(&file), key, saved(&s, key)).unwrap();
+        }
+        let back = load(None, &[], Some(&file)).unwrap();
+        assert_eq!((&back.ui, &back.subtitles), (&s.ui, &s.subtitles));
+        assert_eq!(back.theme.name, s.theme.name);
+        assert_eq!(
+            (
+                back.playback.audio_lang,
+                back.playback.sub_lang,
+                back.playback.auto_skip
+            ),
+            (s.playback.audio_lang, s.playback.sub_lang, s.playback.auto_skip)
+        );
+
+        let d = Settings::default();
+        for key in SAVED {
+            save(Some(&file), key, saved(&d, key)).unwrap();
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        for key in ["name", "position", "audio_lang", "sub_lang"] {
+            assert!(!text.contains(key), "{key} is left in\n{text}");
+        }
+        assert_eq!(load(None, &[], Some(&file)).unwrap().ui, d.ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_refuses_files_it_should_not_replace() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tp-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gone = dir.join("gone.toml");
+        std::os::unix::fs::symlink(dir.join("moved.toml"), &gone).unwrap();
+        let err = save(Some(&gone), "ui.glyphs", Some("ascii".into())).unwrap_err();
+        assert!(err.ends_with("links to a missing file"), "{err}");
+        assert!(std::fs::symlink_metadata(&gone).unwrap().file_type().is_symlink());
+
+        let locked = dir.join("locked.toml");
+        std::fs::write(&locked, "[ui]\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let err = save(Some(&locked), "ui.glyphs", Some("ascii".into())).unwrap_err();
+        assert!(err.ends_with("is read-only"), "{err}");
+
+        let shared = dir.join("shared.toml");
+        std::fs::write(&shared, "").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o664)).unwrap();
+        save(Some(&shared), "ui.glyphs", Some("ascii".into())).unwrap();
+        let mode = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o664, "the file keeps its mode");
+
+        let broken = dir.join("broken.toml");
+        std::fs::write(&broken, "[ui]\nglyphs = \n").unwrap();
+        let err = save(Some(&broken), "ui.glyphs", Some("ascii".into())).unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

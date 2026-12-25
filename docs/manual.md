@@ -1,6 +1,6 @@
 # kinetty manual
 
-Every key, command and setting. The [README](../README.md) covers installation.
+Every key, command and setting. The [README](../README.md) covers building from source.
 
 ## Keys
 
@@ -93,6 +93,17 @@ With an episode list, `:ls` opens it and `:b 3` plays episode 3. Use `:n` for th
 
 `:set` opens settings. To change one value during playback, use `:set vol=80` or `:set sub=eng`. Choose a theme with `:colo`, open help with `:h` and quit with `:q`. Long commands such as `:seek +30` and `:speed 1` still work.
 
+## Install from an archive
+
+`make dist` writes a native archive and a SHA-256 file to `target/dist`, using Python 3 and the release build. The machine that receives it needs the same libmpv runtime and system libraries, and no Rust. From a directory holding one trusted archive and its checksum, run
+
+```sh
+sha256sum -c kinetty-*.tar.gz.sha256
+tar -xzf kinetty-*.tar.gz
+install -Dm755 kinetty-*/bin/kinetty "$HOME/.local/bin/kinetty"
+kinetty --check
+```
+
 ## Resume local playback
 
 Open a local file again to continue where you left off. When you reach the end, the next play starts from the beginning. Letter marks survive both quitting and finishing. Use `--start 0` to start at the beginning without losing your marks.
@@ -125,12 +136,14 @@ Software decoding uses four threads below 4K. UHD and tracks with unknown dimens
 
 Playback fits the entire picture by default, keeping its aspect ratio as you resize. Controls overlay the terminal without reserving any video space. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
 
-Open `:theme` or choose Theme in settings. Preview palettes with `j` and `k`. Enter applies the highlighted theme for this session. Esc restores the previous one. To keep a theme across launches, put its name in `config.toml`.
+Open `:theme` or choose Theme in settings. Preview palettes with `j` and `k`. Enter applies the highlighted theme and saves it to `config.toml`, so the next launch opens with it. Esc restores the previous one.
 
 ```toml
 [theme]
 name = "tokyo-night"
 ```
+
+The settings panel saves its choices the same way: glyphs, controls, previews, fill mode, subtitle size, position and style, preferred languages and automatic skips. Choosing default, auto or the bottom position removes the line again. Only the changed value is rewritten, and the comments around it stay. Volume, speed, subtitle delay, track picks and the `f` key apply to what is playing and are not saved. When a profile or `--set` gives a value, a change to it lasts for the run and the player says so. During a caller session the player never writes the file.
 
 A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bundled palette of the same name. `NO_COLOR` uses reverse video for focus.
 
