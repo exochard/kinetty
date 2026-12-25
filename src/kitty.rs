@@ -76,11 +76,9 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Ans
         B64.encode([0u8; 3])
     )
     .map_err(ProbeError::Io)?;
-    let shm = if allow_shm { SharedFrame::create(3).ok() } else { None };
-    if let Some(frame) = &shm {
-        let mut mapped = frame.map().map_err(ProbeError::Io)?;
-        mapped.bytes().fill(0);
-        drop(mapped);
+    let mut shm = if allow_shm { SharedFrame::create(3).ok() } else { None };
+    if let Some(frame) = &mut shm {
+        frame.bytes().fill(0);
         write!(
             query,
             "\x1b_Gi={PROBE_SHM},s=1,v=1,a=q,t=s,f=24;{}\x1b\\",
@@ -193,19 +191,32 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// A POSIX shared-memory object sized for one frame.
-pub struct SharedFrame {
+/// Memory for one frame, shared with the terminal and used again.
+///
+/// The terminal removes the name it is given once it has read the pixels, so
+/// a buffer keeps a name of its own and every picture goes out under an extra
+/// one. Memory that was written before takes a frame five times faster than
+/// memory the kernel has to clear and map first.
+struct Buffer {
     name: String,
-    sent: bool,
-    fd: OwnedFd,
+    ptr: *mut u8,
     len: usize,
+    /// Held locked, so [`sweep`] can tell a live player's memory from a dead one's.
+    _fd: OwnedFd,
 }
 
-impl SharedFrame {
-    pub fn create(len: usize) -> io::Result<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let name = format!("/tp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+// SAFETY: the mapping belongs to this value alone and has no thread affinity.
+unsafe impl Send for Buffer {}
+
+fn shm_name() -> String {
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    format!("/tp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+impl Buffer {
+    fn new(len: usize) -> io::Result<Self> {
+        let name = shm_name();
         let c = CString::new(name.clone()).map_err(io::Error::other)?;
         // SAFETY: c is NUL-terminated; O_EXCL makes the name ours alone.
         let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600) };
@@ -214,49 +225,52 @@ impl SharedFrame {
         }
         // SAFETY: fd is a fresh descriptor we own.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        // Reserve the pages: a size alone lets the first write into a full
-        // /dev/shm kill the process.
-        // SAFETY: fd is a valid shm descriptor.
-        let full = unsafe { libc::posix_fallocate(fd.as_raw_fd(), 0, len as libc::off_t) };
-        if full != 0 {
-            unlink_name(&name);
-            return Err(io::Error::from_raw_os_error(full));
+        let mapped = (|| {
+            // SAFETY: fd is a valid descriptor; the lock ends with it.
+            unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            // Reserve the pages: a size alone lets the first write into a full
+            // /dev/shm kill the process.
+            // SAFETY: fd is a valid shm descriptor.
+            let full = unsafe { libc::posix_fallocate(fd.as_raw_fd(), 0, len as libc::off_t) };
+            if full != 0 {
+                return Err(io::Error::from_raw_os_error(full));
+            }
+            // SAFETY: mapping a descriptor we own with its full length.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(ptr.cast())
+        })();
+        match mapped {
+            Ok(ptr) => Ok(Buffer {
+                name,
+                ptr,
+                len,
+                _fd: fd,
+            }),
+            Err(e) => {
+                unlink_name(&name);
+                Err(e)
+            }
         }
-        Ok(SharedFrame {
-            name,
-            fd,
-            len,
-            sent: false,
-        })
-    }
-
-    pub fn map(&self) -> io::Result<Mapping> {
-        // SAFETY: mapping a descriptor we own with its full length.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                self.len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                self.fd.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Mapping {
-            ptr: ptr.cast(),
-            len: self.len,
-        })
     }
 }
 
-impl Drop for SharedFrame {
+impl Drop for Buffer {
     fn drop(&mut self) {
-        if !self.sent {
-            unlink_name(&self.name);
-        }
+        unlink_name(&self.name);
+        // SAFETY: unmapping exactly the region mmap returned.
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
     }
 }
 
@@ -267,22 +281,147 @@ fn unlink_name(name: &str) {
     }
 }
 
-pub struct Mapping {
-    ptr: *mut u8,
-    len: usize,
+fn shm_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new("/dev/shm").join(&name[1..])
 }
 
-impl Mapping {
-    pub fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: ptr maps len writable bytes until Drop.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+/// The buffers that wait for a picture, and those the terminal was given,
+/// oldest first, with the name each went out under.
+struct Pool {
+    free: Vec<Buffer>,
+    given: VecDeque<(String, Buffer)>,
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool {
+    free: Vec::new(),
+    given: VecDeque::new(),
+});
+
+fn pool() -> std::sync::MutexGuard<'static, Pool> {
+    POOL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Pool {
+    fn take(&mut self, len: usize) -> Option<Buffer> {
+        // The terminal reads pictures in order and removes each name when it
+        // gets there. It may still be copying the newest one whose name is
+        // gone; it has finished with all before that.
+        let reached = self.given.iter().rposition(|(name, _)| !shm_path(name).exists());
+        for (_, buffer) in self.given.drain(..reached.unwrap_or(0)) {
+            self.free.push(buffer);
+        }
+        self.free.retain(|b| b.len == len);
+        self.free.truncate(SPARE + 1);
+        self.free.pop()
+    }
+
+    /// Note a picture the terminal was given, and take back the oldest name
+    /// beyond the limit. A terminal that catches up goes straight to the newest.
+    fn give(&mut self, name: String, buffer: Buffer) {
+        self.given.push_back((name, buffer));
+        if self.given.len() > UNREAD
+            && let Some((name, _)) = self.given.pop_front()
+        {
+            unlink_name(&name);
+        }
     }
 }
 
-impl Drop for Mapping {
+/// How many pictures may wait for the terminal. One that stops reading would
+/// otherwise collect a picture in memory for every frame played.
+const UNREAD: usize = 8;
+/// Idle buffers worth keeping.
+const SPARE: usize = 1;
+
+/// One picture in shared memory, under a name the terminal may remove.
+pub struct SharedFrame {
+    name: String,
+    buffer: Option<Buffer>,
+}
+
+impl SharedFrame {
+    pub fn create(len: usize) -> io::Result<Self> {
+        let known = pool().take(len);
+        let buffer = match known {
+            Some(b) => b,
+            None => Buffer::new(len)?,
+        };
+        let name = shm_name();
+        std::fs::hard_link(shm_path(&buffer.name), shm_path(&name))?;
+        Ok(SharedFrame {
+            name,
+            buffer: Some(buffer),
+        })
+    }
+
+    pub fn bytes(&mut self) -> &mut [u8] {
+        let buffer = self.buffer.as_mut().expect("present until the frame is sent");
+        // SAFETY: ptr maps len writable bytes for as long as the buffer lives,
+        // and this borrow is the only way to them.
+        unsafe { std::slice::from_raw_parts_mut(buffer.ptr, buffer.len) }
+    }
+
+    fn len(&self) -> usize {
+        self.buffer.as_ref().map_or(0, |b| b.len)
+    }
+}
+
+impl Drop for SharedFrame {
     fn drop(&mut self) {
-        // SAFETY: unmapping exactly the region mmap returned.
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        // Never sent: the terminal does not know the name.
+        if let Some(buffer) = self.buffer.take() {
+            unlink_name(&self.name);
+            pool().free.push(buffer);
+        }
+    }
+}
+
+/// While this lives, frames may be shared; afterwards none of their memory
+/// stays behind.
+pub struct Sharing(());
+
+impl Sharing {
+    pub fn start() -> Self {
+        sweep();
+        Sharing(())
+    }
+}
+
+impl Drop for Sharing {
+    fn drop(&mut self) {
+        let mut pool = pool();
+        for (name, _) in pool.given.drain(..) {
+            unlink_name(&name);
+        }
+        pool.free.clear();
+    }
+}
+
+/// Remove what a killed player left in shared memory. The lock says whether
+/// its owner still lives, also when that runs in another container.
+fn sweep() {
+    use std::os::unix::fs::OpenOptionsExt;
+    for entry in std::fs::read_dir("/dev/shm").into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let owner = name.to_str().and_then(|n| {
+            let (pid, number) = n.strip_prefix("tp-")?.split_once('-')?;
+            number.parse::<u64>().ok()?;
+            pid.parse::<i32>().ok()
+        });
+        // SAFETY: signal 0 only asks whether the process exists.
+        let dead =
+            |pid| unsafe { libc::kill(pid, 0) } != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if !owner.is_some_and(dead) {
+            continue;
+        }
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(entry.path());
+        // SAFETY: a valid descriptor for the duration of the call.
+        if file.is_ok_and(|f| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -336,7 +475,7 @@ impl Frame {
                 write!(
                     out,
                     "\x1b_G{head},t=s,S={};{}\x1b\\",
-                    shm.len,
+                    shm.len(),
                     B64.encode(shm.name.as_bytes())
                 )?;
             }
@@ -369,39 +508,14 @@ impl Frame {
         out.write_all(b"\x1b8")
     }
 
-    /// After a successful flush the terminal needs the name until it maps
-    /// the frame. Kitty unlinks the object itself once it has read it.
+    /// After a successful flush the terminal needs the name until it has read
+    /// the picture. Kitty removes it then.
     pub fn sent(self) {
-        if let FramePixels::Shared(mut shm) = self.pixels {
-            shm.sent = true;
-            keep_until_read(&mut SENT.lock().unwrap_or_else(|e| e.into_inner()), shm.name.clone());
+        if let FramePixels::Shared(mut shm) = self.pixels
+            && let Some(buffer) = shm.buffer.take()
+        {
+            pool().give(std::mem::take(&mut shm.name), buffer);
         }
-    }
-}
-
-/// How many frames may wait for the terminal. One that stops reading would
-/// otherwise collect a picture in memory for every frame played.
-const UNREAD: usize = 8;
-
-/// Note a frame the terminal was given, and remove the oldest beyond the
-/// limit. A terminal that keeps up has already removed that one itself; one
-/// that catches up goes straight to the newest.
-fn keep_until_read(sent: &mut VecDeque<String>, name: String) {
-    sent.push_back(name);
-    if sent.len() > UNREAD
-        && let Some(oldest) = sent.pop_front()
-    {
-        unlink_name(&oldest);
-    }
-}
-
-static SENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-
-/// Remove the frames the terminal was given and never read, which would
-/// otherwise stay in memory after the player has gone.
-pub fn unlink_unread() {
-    for name in SENT.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-        unlink_name(&name);
     }
 }
 
@@ -446,45 +560,8 @@ mod tests {
         assert_eq!(colour_reply("\x1b]11;rgb:10/10/10", 11), None);
     }
 
-    #[test]
-    fn a_terminal_that_stops_reading_holds_a_few_frames() {
-        let present = |name: &str| std::path::Path::new("/dev/shm").join(&name[1..]).exists();
-        let mut sent = VecDeque::new();
-        let names: Vec<String> = (0..UNREAD + 3)
-            .map(|_| {
-                let mut frame = SharedFrame::create(4).unwrap();
-                frame.sent = true;
-                keep_until_read(&mut sent, frame.name.clone());
-                frame.name.clone()
-            })
-            .collect();
-        assert!(names[..3].iter().all(|n| !present(n)), "old frames stayed");
-        assert!(names[3..].iter().all(|n| present(n)), "a waiting frame went");
-        for name in &sent {
-            unlink_name(name);
-        }
-    }
-
-    #[test]
-    fn unsent_shared_memory_is_unlinked_even_on_early_return() {
-        let frame = SharedFrame::create(4).unwrap();
-        let name = CString::new(frame.name.clone()).unwrap();
-        drop(frame);
-        // SAFETY: name is a NUL-terminated POSIX shared memory name.
-        let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
-        if fd >= 0 {
-            // SAFETY: the successful call returned a fresh descriptor.
-            drop(unsafe { OwnedFd::from_raw_fd(fd) });
-            unlink_name(name.to_str().unwrap());
-            panic!("unsent frame survived drop");
-        }
-        assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn flushed_frame_is_still_available_to_the_terminal() {
-        let shm = SharedFrame::create(4).unwrap();
-        let name = CString::new(shm.name.clone()).unwrap();
+    /// These tests share the pool, and each looks at a size of its own.
+    fn picture(shm: SharedFrame) -> Frame {
         Frame {
             width: 1,
             height: 1,
@@ -494,13 +571,90 @@ mod tests {
             image_id: 1,
             transient: false,
         }
-        .sent();
-        // SAFETY: name is NUL-terminated. Simulate Kitty opening and unlinking it.
-        let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
-        unlink_name(name.to_str().unwrap());
-        assert!(fd >= 0);
-        // SAFETY: the successful call returned a fresh descriptor.
-        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    fn alone() -> (std::sync::MutexGuard<'static, ()>, Sharing) {
+        let guard = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        (guard, Sharing::start())
+    }
+
+    #[test]
+    fn a_terminal_that_stops_reading_holds_a_few_frames() {
+        let _alone = alone();
+        let names: Vec<String> = (0..UNREAD + 3)
+            .map(|_| {
+                let frame = SharedFrame::create(4096).unwrap();
+                let name = frame.name.clone();
+                picture(frame).sent();
+                name
+            })
+            .collect();
+        let present = |name: &String| shm_path(name).exists();
+        assert!(!names[..3].iter().any(present), "old frames stayed");
+        assert!(names[3..].iter().all(present), "a waiting frame went");
+        drop(_alone);
+        assert!(!names.iter().any(present), "frames stayed after the player");
+    }
+
+    #[test]
+    fn a_picture_the_terminal_may_still_read_is_never_drawn_over() {
+        let _alone = alone();
+        let send = |value: u8| {
+            let mut frame = SharedFrame::create(5000).unwrap();
+            frame.bytes().fill(value);
+            let (name, own) = (frame.name.clone(), frame.buffer.as_ref().unwrap().name.clone());
+            picture(frame).sent();
+            (name, own)
+        };
+        let (first, first_memory) = send(1);
+        let mut reading = File::open(shm_path(&first)).unwrap();
+        // The terminal removes the name and is still copying.
+        unlink_name(&first);
+        let (second, second_memory) = send(2);
+        assert_ne!(first_memory, second_memory);
+        let mut seen = Vec::new();
+        reading.read_to_end(&mut seen).unwrap();
+        assert_eq!(seen, vec![1; 5000]);
+        // It reached the second picture, so the first memory is free again.
+        unlink_name(&second);
+        assert_eq!(send(3).1, first_memory);
+    }
+
+    #[test]
+    fn unsent_shared_memory_is_used_again_and_its_name_goes() {
+        let _alone = alone();
+        let frame = SharedFrame::create(6000).unwrap();
+        let (name, own) = (frame.name.clone(), frame.buffer.as_ref().unwrap().name.clone());
+        drop(frame);
+        assert!(!shm_path(&name).exists(), "unsent frame survived drop");
+        assert_eq!(SharedFrame::create(6000).unwrap().buffer.as_ref().unwrap().name, own);
+        // Another size after a resize leaves none of the old one behind.
+        drop(SharedFrame::create(7000).unwrap());
+        assert!(!shm_path(&own).exists());
+    }
+
+    #[test]
+    fn a_killed_players_memory_is_swept_and_a_live_ones_is_not() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let dead = shm_path(&format!("/tp-{}-7", child.id()));
+        let held = shm_path(&format!("/tp-{}-8", child.id()));
+        let ours = shm_path(&format!("/tp-{}-900000000", std::process::id()));
+        let other = shm_path(&format!("/tp-{}-notes", child.id()));
+        for path in [&dead, &held, &ours, &other] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let lock = File::open(&held).unwrap();
+        // SAFETY: a valid descriptor.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        sweep();
+        let left: Vec<bool> = [&dead, &held, &ours, &other].iter().map(|p| p.exists()).collect();
+        for path in [&dead, &held, &ours, &other] {
+            let _ = std::fs::remove_file(path);
+        }
+        assert_eq!(left, [false, true, true, true]);
     }
 
     #[test]

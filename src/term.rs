@@ -296,6 +296,7 @@ struct Slots {
     held: AtomicBool,
     spare: Mutex<Option<Vec<u8>>>,
     write_us: AtomicU64,
+    last_write_us: AtomicU64,
     written: AtomicU64,
     replaced: AtomicU64,
 }
@@ -326,6 +327,11 @@ impl FrameSender {
     pub fn video_buffer(&self, len: usize) -> Vec<u8> {
         let spare = self.slots.spare.lock().unwrap_or_else(|e| e.into_inner()).take();
         spare.filter(|b| b.len() == len).unwrap_or_else(|| vec![0; len])
+    }
+
+    /// What the last picture took to reach the terminal.
+    pub fn write_time(&self) -> Duration {
+        Duration::from_micros(self.slots.last_write_us.load(Ordering::Relaxed))
     }
 
     /// Replace the waiting frame of this role. False once the writer is gone.
@@ -518,9 +524,9 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots) {
         }
         for frame in frames {
             if frame.z < 0 {
-                slots
-                    .write_us
-                    .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let took = start.elapsed().as_micros() as u64;
+                slots.write_us.fetch_add(took, Ordering::Relaxed);
+                slots.last_write_us.store(took, Ordering::Relaxed);
                 slots.written.fetch_add(1, Ordering::Relaxed);
                 if let kitty::FramePixels::Bytes(b) = frame.pixels {
                     slots.recycle(b);

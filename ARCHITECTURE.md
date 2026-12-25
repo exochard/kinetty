@@ -19,7 +19,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `engine.rs`: options, observed properties, track and cache parsing.
 - `inspector.rs` samples mpv and process memory while the statistics menu is open. The writer counts flushed and replaced video images.
 - `render.rs`: render loop and target geometry. The terminal writer alternates image IDs after coalescing frames.
-- `kitty.rs`: capability probe, shared-memory and direct frame transport.
+- `kitty.rs`: the probe (transport, usage hints, the terminal's colours), shared-memory and direct frame transport.
 - `term.rs`: process signals, terminal modes (`Session`), job control, size, the writer.
 - `text.rs`: display text. It cleans metadata, names streams and cuts credentials out of addresses.
 - `dialogue.rs` reads local subtitles on a worker and owns the optional FFmpeg extraction process.
@@ -41,6 +41,9 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - One writer. No other code writes to the terminal while a session runs, so graphics escapes never interleave with text.
 - Text stands on solid cells and never blends into the picture, so it reads the same on a white frame as on a black one. Frames leave mpv unshaded.
 - The previous frame stays until its replacement is placed: frames alternate between image ids 1 and 2, and the old id is deleted after the new placement.
+- Shared memory is used again only after the terminal has reached a later picture: it reads in order and removes each name as it goes. A lock on every buffer lets the next start sweep what a killed player left.
+- A finished picture waits for the time mpv gave it. A new target or a new frame ends the wait.
+- When the GPU renderer fails, the software one takes over and the main loop selects the video track again, because mpv drops it with the old renderer.
 - Teardown order: thumbnails, input, render context, event thread, mpv core, then the screen. The render context holds an `Arc<Mpv>`, so it can never outlive the core.
 - mpv owns the clock. The UI shows the last observed time, or a pending seek target that is cleared when mpv confirms or rejects the seek.
 - Paste and typed text in the command line never reach key bindings.

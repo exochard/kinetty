@@ -88,6 +88,7 @@ mod ffi {
     pub const RENDER_PARAM_API_TYPE: c_int = 1;
     pub const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
     pub const RENDER_PARAM_OPENGL_FBO: c_int = 3;
+    pub const RENDER_PARAM_NEXT_FRAME_INFO: c_int = 11;
     pub const RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
     pub const RENDER_PARAM_SW_SIZE: c_int = 17;
     pub const RENDER_PARAM_SW_FORMAT: c_int = 18;
@@ -129,6 +130,8 @@ mod ffi {
             callback: Option<unsafe extern "C" fn(*mut c_void)>,
             callback_ctx: *mut c_void,
         );
+        pub fn mpv_render_context_get_info(ctx: *mut MpvRenderContext, param: MpvRenderParam) -> c_int;
+        pub fn mpv_get_time_us(ctx: *mut MpvHandle) -> i64;
         pub fn mpv_render_context_update(ctx: *mut MpvRenderContext) -> u64;
         pub fn mpv_render_context_render(ctx: *mut MpvRenderContext, params: *mut MpvRenderParam) -> c_int;
         pub fn mpv_render_context_free(ctx: *mut MpvRenderContext);
@@ -571,7 +574,34 @@ impl RenderContext {
         unsafe { ffi::mpv_render_context_update(self.ctx.as_ptr()) & ffi::RENDER_UPDATE_FRAME != 0 }
     }
 
-    /// Render the current frame as `rgb0` into `target`.
+    /// How long until the waiting frame is meant to be seen. None when it has
+    /// no time of its own, as after a seek or for a redraw.
+    pub fn frame_due(&mut self) -> Option<std::time::Duration> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Info {
+            flags: u64,
+            target: i64,
+        }
+        let mut info = Info::default();
+        let param = ffi::MpvRenderParam {
+            kind: ffi::RENDER_PARAM_NEXT_FRAME_INFO,
+            data: (&mut info as *mut Info).cast(),
+        };
+        // SAFETY: live context and handle; info outlives the call.
+        let (code, now) = unsafe {
+            (
+                ffi::mpv_render_context_get_info(self.ctx.as_ptr(), param),
+                ffi::mpv_get_time_us(self._mpv.raw()),
+            )
+        };
+        if code < 0 {
+            return None;
+        }
+        until_target(info.target, now)
+    }
+
+    /// Render the current frame as opaque RGBA into `target`.
     /// `target` must hold `stride * height` bytes and `stride >= width * 4`.
     pub fn render(&mut self, width: u32, height: u32, stride: usize, target: &mut [u8]) -> Result<(), Error> {
         let fits = stride >= width as usize * 4 && target.len() >= stride * height as usize;
@@ -651,8 +681,24 @@ impl RenderContext {
         // SAFETY: every pointer refers to a local that outlives the call and
         // the target size was checked above.
         let code = unsafe { ffi::mpv_render_context_render(self.ctx.as_ptr(), params.as_mut_ptr()) };
-        check(code, || "render".into())
+        check(code, || "render".into())?;
+        crate::kitty::make_opaque(&mut target[..stride * height as usize]);
+        Ok(())
     }
+}
+
+/// libmpv documents the target in microseconds and hands out nanoseconds
+/// since 0.37. The reading closest to the present is the right one.
+fn until_target(target: i64, now_us: i64) -> Option<std::time::Duration> {
+    if target == 0 {
+        return None;
+    }
+    let now = now_us.checked_mul(1000)?;
+    let left = [target, target.saturating_mul(1000)]
+        .map(|t| t.saturating_sub(now))
+        .into_iter()
+        .min_by_key(|left| left.unsigned_abs())?;
+    u64::try_from(left).ok().map(std::time::Duration::from_nanos)
 }
 
 impl Drop for RenderContext {
@@ -663,5 +709,20 @@ impl Drop for RenderContext {
             ffi::mpv_render_context_set_update_callback(self.ctx.as_ptr(), None, std::ptr::null_mut());
             ffi::mpv_render_context_free(self.ctx.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frames_time_reads_the_same_in_either_unit() {
+        let left = |target| until_target(target, 5_000_000).map(|d| d.as_millis());
+        assert_eq!(left(5_040_000), Some(40));
+        assert_eq!(left(5_040_000_000), Some(40));
+        // Late frames and frames without a time are drawn at once.
+        assert_eq!(left(4_990_000_000), None);
+        assert_eq!(left(0), None);
     }
 }

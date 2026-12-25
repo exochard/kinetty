@@ -149,6 +149,21 @@ fn open_context(mpv: Arc<Mpv>, stats: &Stats) -> Result<RenderContext, crate::mp
 /// Consecutive failures before the viewer is told the picture stopped.
 const FAILURES_BEFORE_REPORT: u32 = 12;
 
+/// From handing over a picture to seeing it, in a terminal on this machine.
+const LATENCY: Duration = Duration::from_millis(2);
+/// mpv hands frames over at most this early.
+const LONGEST_HOLD: Duration = Duration::from_millis(100);
+
+/// Keep a finished picture until its time: libmpv hands frames over early and
+/// unevenly, and shown at once they run ahead of the sound. Anything new to
+/// draw ends the wait, and stays signalled.
+fn hold(signal: &crate::mpv::UpdateSignal, due: Instant, ahead: Duration) {
+    let left = due.saturating_duration_since(Instant::now() + ahead);
+    if !left.is_zero() && signal.wait(left.min(LONGEST_HOLD)) {
+        signal.notify();
+    }
+}
+
 fn render_loop(
     mut ctx: RenderContext,
     screen: kitty::Answers,
@@ -176,6 +191,7 @@ fn render_loop(
             continue;
         }
         seen_gen = generation;
+        let due = ctx.frame_due().map(|left| Instant::now() + left).filter(|_| new_frame);
         let stride = t.width as usize * 4;
         let len = stride * t.height as usize;
         let started = Instant::now();
@@ -197,15 +213,12 @@ fn render_loop(
             Transport::Direct => {
                 let mut scratch = out.video_buffer(len);
                 match ctx.render(t.width, t.height, stride, &mut scratch) {
-                    Ok(()) => {
-                        kitty::make_opaque(&mut scratch);
-                        Ok(FramePixels::Bytes(scratch))
-                    }
+                    Ok(()) => Ok(FramePixels::Bytes(scratch)),
                     Err(e) => Err(e.to_string()),
                 }
             }
         };
-        let pixels = match pixels {
+        let pixels = match fault(&ctx, &stats).map_or(pixels, Err) {
             Ok(p) => {
                 if failures >= FAILURES_BEFORE_REPORT {
                     *stats.failure.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -252,6 +265,9 @@ fn render_loop(
                 .fetch_add(ctx.readback.as_micros() as u64, Ordering::Relaxed);
         }
         stats.frames.fetch_add(1, Ordering::Relaxed);
+        if let Some(due) = due {
+            hold(&signal, due, LATENCY + out.write_time());
+        }
         // A resize can finish while libmpv is still drawing the old size.
         // Leave the displayed image in place until the new target is ready.
         let latest = target.lock().unwrap_or_else(|e| e.into_inner()).0;
@@ -278,13 +294,45 @@ enum Fault {
     Render(String),
 }
 
+/// Debug builds fail the GPU renderer after the pictures `KINETTY_FAIL_GPU`
+/// names, so a test can watch the software one take over.
+fn fault(ctx: &RenderContext, stats: &Stats) -> Option<String> {
+    let after = std::env::var("KINETTY_FAIL_GPU")
+        .ok()
+        .filter(|_| cfg!(debug_assertions) && ctx.is_gpu())?;
+    let drawn = stats.frames.load(Ordering::Relaxed);
+    after
+        .parse()
+        .is_ok_and(|n: u64| drawn >= n)
+        .then(|| "asked to fail".into())
+}
+
 fn render_shared(ctx: &mut RenderContext, t: Target, stride: usize, len: usize) -> Result<FramePixels, Fault> {
-    let shm = SharedFrame::create(len).map_err(|e| Fault::Memory(e.to_string()))?;
-    let mut map = shm.map().map_err(|e| Fault::Memory(e.to_string()))?;
-    let bytes = map.bytes();
-    ctx.render(t.width, t.height, stride, bytes)
+    let mut shm = SharedFrame::create(len).map_err(|e| Fault::Memory(e.to_string()))?;
+    ctx.render(t.width, t.height, stride, shm.bytes())
         .map_err(|e| Fault::Render(e.to_string()))?;
-    kitty::make_opaque(bytes);
-    drop(map);
     Ok(FramePixels::Shared(shm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_waits_for_its_time_unless_something_new_comes() {
+        let signal = crate::mpv::UpdateSignal::default();
+        let ms = Duration::from_millis;
+        let took = |due: Duration, ahead: Duration| {
+            let start = Instant::now();
+            hold(&signal, start + due, ahead);
+            start.elapsed()
+        };
+        let held = took(ms(40), ms(10));
+        assert!((ms(29)..ms(45)).contains(&held), "{held:?}");
+        assert!(took(ms(5), ms(10)) < ms(5), "a late picture waited");
+        assert!(took(ms(5000), ms(0)) < ms(200), "an odd time stopped the picture");
+        signal.notify();
+        assert!(took(ms(90), ms(0)) < ms(20), "a new target waited");
+        assert!(signal.wait(ms(0)), "the reason to draw was lost");
+    }
 }

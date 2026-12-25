@@ -194,7 +194,6 @@ fn run<T: From<Thumb>>(
             continue;
         }
         crate::text::trace(&format!("thumbnail {time:.1} {w}x{h}"));
-        crate::kitty::make_opaque(&mut buf);
         if tx
             .send(
                 Thumb {
