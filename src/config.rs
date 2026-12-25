@@ -97,7 +97,63 @@ pub struct Theme {
     pub accent: Color,
     pub panel: Color,
     pub background: Color,
+    /// Something needs attention: waiting for data, a doubtful value.
+    pub warning: Color,
     pub danger: Color,
+}
+
+/// The colours a frame is drawn with, all of them definite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub text: Rgb,
+    pub muted: Rgb,
+    pub accent: Rgb,
+    pub panel: Rgb,
+    /// The row under the cursor.
+    pub row: Rgb,
+    pub warning: Rgb,
+    pub danger: Rgb,
+}
+
+pub type Rgb = [u8; 3];
+
+/// `part` in `whole` parts of `a`, the rest `b`.
+pub fn mix(a: Rgb, b: Rgb, part: u16, whole: u16) -> Rgb {
+    let blend = |i: usize| ((u16::from(a[i]) * part + u16::from(b[i]) * (whole - part)) / whole) as u8;
+    [blend(0), blend(1), blend(2)]
+}
+
+fn luma([r, g, b]: Rgb) -> u32 {
+    (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000
+}
+
+impl Theme {
+    /// Fill in what the theme leaves to the terminal. `ink` and `paper` are
+    /// the terminal's own text and background, when it told them. A panel is
+    /// always a shade off the background: the picture shows through cells
+    /// that have the terminal's own.
+    pub fn palette(&self, ink: Option<Rgb>, paper: Option<Rgb>) -> Palette {
+        let (ink, paper) = ink.zip(paper).unwrap_or(([0xd8; 3], [0x12; 3]));
+        let or = |c: Color, own: Rgb| match c {
+            Color::Rgb(r, g, b) => [r, g, b],
+            Color::Terminal => own,
+        };
+        let panel = or(self.panel, mix(ink, paper, 1, 16));
+        let light = luma(panel) > 127;
+        let pick = |on_light: Rgb, on_dark: Rgb| if light { on_light } else { on_dark };
+        // A theme that sets only its panel can clash with the terminal's text.
+        let readable = luma(ink).abs_diff(luma(panel)) > 90;
+        let text = or(self.text, if readable { ink } else { pick([0x1c; 3], [0xe4; 3]) });
+        Palette {
+            text,
+            muted: or(self.muted, mix(text, panel, 2, 3)),
+            accent: or(self.accent, pick([0x00, 0x5f, 0xaf], [0x87, 0xaf, 0xd7])),
+            panel,
+            row: mix(text, panel, 1, 10),
+            warning: or(self.warning, pick([0x87, 0x5f, 0x00], [0xd7, 0xaf, 0x5f])),
+            danger: or(self.danger, pick([0xaf, 0x1f, 0x1f], [0xe8, 0x8a, 0x80])),
+        }
+    }
 }
 
 pub static THEMES: std::sync::LazyLock<BTreeMap<String, toml::Table>> =
@@ -107,12 +163,13 @@ impl Default for Theme {
     fn default() -> Self {
         Theme {
             name: None,
-            text: Color::Rgb(0xec, 0xe8, 0xdf),
-            muted: Color::Rgb(0x9a, 0x9d, 0xa3),
-            accent: Color::Rgb(0xb9, 0xa7, 0xf5),
-            panel: Color::Rgb(0x1b, 0x1c, 0x20),
+            text: Color::Terminal,
+            muted: Color::Terminal,
+            accent: Color::Terminal,
+            panel: Color::Terminal,
             background: Color::Terminal,
-            danger: Color::Rgb(0xe8, 0x8a, 0x80),
+            warning: Color::Terminal,
+            danger: Color::Terminal,
         }
     }
 }
@@ -734,6 +791,7 @@ pub fn sample() -> String {
         ("accent", d.theme.accent),
         ("panel", d.theme.panel),
         ("background", d.theme.background),
+        ("warning", d.theme.warning),
         ("danger", d.theme.danger),
     ] {
         // Commented out: colours set here would cover any named theme.
@@ -827,8 +885,61 @@ mod tests {
             let layer = Layer::from_overrides(&[format!("theme.name={name}")]).unwrap();
             let theme = resolve(&[layer], None, &no_themes()).unwrap().theme;
             assert_eq!(theme.name.as_ref(), Some(name));
-            assert_ne!(theme.text, theme.panel);
+            let p = theme.palette(None, None);
+            // Solarized Light is the palest pair: 5.0 on the panel.
+            let (plain, row) = (contrast(p.text, p.panel), contrast(p.text, p.row));
+            assert!(plain > 4.5 && row > 4.2, "{name}: {plain:.1} and {row:.1}");
         }
+    }
+
+    #[test]
+    fn the_default_palette_follows_the_terminal_and_stays_readable() {
+        let theme = Theme::default();
+        for (ink, paper, accent) in [
+            ([0xd8, 0xd8, 0xdc], [0x10, 0x10, 0x14], [0x87, 0xaf, 0xd7]),
+            ([0x20, 0x20, 0x20], [0xfa, 0xf8, 0xf4], [0x00, 0x5f, 0xaf]),
+        ] {
+            let p = theme.palette(Some(ink), Some(paper));
+            assert_eq!((p.text, p.accent), (ink, accent));
+            assert_ne!(p.panel, paper, "the picture would show through the panel");
+            for (name, c, least) in [
+                ("text", p.text, 7.0),
+                ("muted", p.muted, 4.5),
+                ("accent", p.accent, 4.5),
+                ("warning", p.warning, 4.5),
+                ("danger", p.danger, 4.5),
+            ] {
+                for under in [p.panel, p.row] {
+                    // On the cursor row small print may be a little weaker.
+                    let least: f64 = if under == p.row { least - 1.2 } else { least };
+                    let got = contrast(c, under);
+                    assert!(got >= least, "{name} on {under:?}: {got:.1}");
+                }
+            }
+        }
+        // A panel alone never hides the words on it.
+        let half = Theme {
+            panel: Color::Rgb(0xff, 0xff, 0xff),
+            ..Theme::default()
+        };
+        let p = half.palette(Some([0xd8; 3]), Some([0x10; 3]));
+        assert!(contrast(p.text, p.panel) > 7.0);
+    }
+
+    fn contrast(a: Rgb, b: Rgb) -> f64 {
+        let light = |c: Rgb| {
+            let part = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(c[0]) + 0.7152 * part(c[1]) + 0.0722 * part(c[2]) + 0.05
+        };
+        let (a, b) = (light(a), light(b));
+        if a > b { a / b } else { b / a }
     }
 
     #[test]

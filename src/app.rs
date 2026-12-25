@@ -19,7 +19,7 @@ use crate::actions::ActionId;
 use crate::command::{self, ChapterPick, Command, Editor, Panel, SeekTarget, TrackPick};
 use crate::config::{self, Controls, Settings};
 use crate::engine::{Chapter, Engine, EngineEvent, Prop, Track, TrackKind};
-use crate::kitty::{self, Frame, FramePixels, Transport};
+use crate::kitty::{self, Frame, FramePixels};
 use crate::mpv::EndReason;
 use crate::navigation::Prefix;
 use crate::playlist::{self, Edit};
@@ -282,7 +282,8 @@ pub struct Ui {
     pub thumb_shown: Option<f64>,
     pub thumb_asked: Option<(f64, Instant)>,
     pub no_color: bool,
-    pub transport: Transport,
+    /// What the terminal can do and how it looks.
+    pub screen: kitty::Answers,
     pub themes: Vec<String>,
     pub last_click: Option<(Instant, u16, u16)>,
 }
@@ -345,7 +346,7 @@ pub fn run(
     // Declared after the session, so an early return can still say why.
     let quiet = term::QuietStderr::new();
     let mut probe_tty = tty.try_clone()?;
-    let transport = match kitty::probe(&mut probe_tty, kitty::allow_shm(), &signals.end) {
+    let screen = match kitty::probe(&mut probe_tty, kitty::allow_shm(), &signals.end) {
         Ok(t) => t,
         Err(kitty::ProbeError::Cancelled) => return Ok(Outcome::unplayed(EndKind::Cancelled, None)),
         Err(e) => {
@@ -398,7 +399,7 @@ pub fn run(
         mpv.command(&["change-list", "http-header-fields", "append", h])
             .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     }
-    let mut renderer = Renderer::spawn(mpv.clone(), transport, writer.frames())
+    let mut renderer = Renderer::spawn(mpv.clone(), screen, writer.frames())
         .map_err(|e| anyhow::anyhow!("video output could not start: {e}"))?;
     // Keep the shader available for mpv to reopen after a renderer reset.
     #[cfg(target_os = "linux")]
@@ -453,7 +454,7 @@ pub fn run(
         renderer.stats.clone(),
         size,
         no_color,
-        transport,
+        screen,
     );
     app.previews = Previews {
         worker: None,
@@ -744,7 +745,7 @@ impl App {
         renderer_stats: Arc<render::Stats>,
         size: term::Size,
         no_color: bool,
-        transport: Transport,
+        screen: kitty::Answers,
     ) -> Self {
         let full = settings.ui.full_terminal;
         let skipped = vec![false; ctx.skips.len()];
@@ -783,7 +784,7 @@ impl App {
                 thumb_shown: None,
                 thumb_asked: None,
                 no_color,
-                transport,
+                screen,
                 themes: list_themes(),
                 last_click: None,
             },
@@ -973,7 +974,7 @@ impl App {
                     &self.engine,
                     &self.renderer_stats,
                     io.writer,
-                    self.ui.transport,
+                    self.ui.screen.transport,
                     self.ctx.stream_bps,
                 );
             } else {
@@ -1679,12 +1680,10 @@ impl App {
         }
     }
 
-    pub fn display_theme(&self) -> &config::Theme {
-        self.ui
-            .menus
-            .last()
-            .and_then(|m| m.preview.as_ref())
-            .unwrap_or(&self.settings.theme)
+    pub fn palette(&self) -> config::Palette {
+        let preview = self.ui.menus.last().and_then(|m| m.preview.as_ref());
+        let theme = preview.unwrap_or(&self.settings.theme);
+        theme.palette(self.ui.screen.ink, self.ui.screen.paper)
     }
 
     /// Who decides `key` for this run when it is not the settings file: a
@@ -3138,6 +3137,7 @@ impl App {
             place,
             z: 10,
             image_id: render::THUMB_ID,
+            transient: self.ui.screen.transient,
         };
         io.writer.frames().put(frame);
     }

@@ -52,7 +52,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn spawn(mpv: Arc<Mpv>, transport: Transport, out: FrameSender) -> Result<Self, crate::mpv::Error> {
+    pub fn spawn(mpv: Arc<Mpv>, screen: kitty::Answers, out: FrameSender) -> Result<Self, crate::mpv::Error> {
         let target = Arc::new(Mutex::new((Target::default(), 0u64)));
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
@@ -72,7 +72,7 @@ impl Renderer {
                         }
                     };
                     let _ = ready_tx.send(Ok(ctx.signal()));
-                    render_loop(ctx, transport, out, target, stop, stats)
+                    render_loop(ctx, screen, out, target, stop, stats)
                 })
                 .map_err(|e| crate::mpv::Error {
                     context: "render thread".into(),
@@ -151,12 +151,13 @@ const FAILURES_BEFORE_REPORT: u32 = 12;
 
 fn render_loop(
     mut ctx: RenderContext,
-    mut transport: Transport,
+    screen: kitty::Answers,
     out: FrameSender,
     target: Arc<Mutex<(Target, u64)>>,
     stop: Arc<AtomicBool>,
     stats: Arc<Stats>,
 ) {
+    let mut transport = screen.transport;
     let mut signal = ctx.signal();
     let mut seen_gen = 0u64;
     let mut failures = 0u32;
@@ -264,6 +265,7 @@ fn render_loop(
             place: t.place,
             z: VIDEO_Z,
             image_id: VIDEO_IDS[0],
+            transient: screen.transient,
         };
         if !out.put(frame) {
             break;

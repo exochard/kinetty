@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::actions::{ACTIONS, ActionId};
 use crate::app::{App, MenuKind, Tone};
-use crate::config::{Color, Controls, Glyphs, TimeFormat};
+use crate::config::{Color, Controls, Glyphs, Palette, Rgb, TimeFormat, mix};
 use crate::engine::TrackKind;
 use crate::kitty::Placement;
 use crate::term::Size;
@@ -36,15 +36,19 @@ pub enum Role {
     Text,
     Muted,
     Accent,
-    /// Selected or focused: accent background in colour, reverse otherwise.
-    Selected,
+    /// The row under the cursor, and the edge and words that stand out on it.
+    Row,
+    RowAccent,
+    /// Waiting for data, or a doubtful state.
+    Warning,
     Danger,
-    /// The ruler: what has played, what is buffered, the rest, a loop, and
-    /// the play head.
+    /// The ruler: what has played, what is buffered, the rest, a loop, the
+    /// letter of a mark, and the play head.
     Played,
     Buffered,
     Rest,
     Loop,
+    Mark,
     Head,
 }
 
@@ -137,6 +141,8 @@ struct Glyph {
     head: char,
     line: char,
     split: &'static str,
+    /// Left edge of the row under the cursor.
+    edge: &'static str,
     ell: bool,
 }
 
@@ -145,6 +151,7 @@ const UNICODE: Glyph = Glyph {
     head: '┃',
     line: '·',
     split: "│",
+    edge: "▎",
     ell: false,
 };
 
@@ -153,6 +160,7 @@ const ASCII: Glyph = Glyph {
     head: '#',
     line: '.',
     split: "|",
+    edge: ">",
     ell: true,
 };
 
@@ -279,7 +287,9 @@ pub fn layout(app: &App, now: Instant) -> Layout {
     let mut l = Layout::default();
     let (cols, rows) = (s.cols, s.rows);
     let aspect = app.media.aspect().unwrap_or(16.0 / 9.0);
-    let whole = Rect::new(0, 0, cols, rows);
+    // Without colour the cells of the status rows cannot cover a picture.
+    let under = if app.ui.no_color && rows >= 6 { 2 } else { 0 };
+    let whole = Rect::new(0, 0, cols, rows - under);
     l.set_video(s, video_rect(s, whole, app.ui.full_terminal, aspect));
     if cols < 10 || rows < 2 {
         return l;
@@ -331,7 +341,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
                 &mut l.items,
                 x,
                 status_y,
-                vec![(text.clone(), Role::Selected)],
+                vec![(text.clone(), Role::RowAccent)],
                 Some(Hit::Skip),
                 true,
             );
@@ -388,22 +398,15 @@ fn layout_status(
     g: &Glyph,
 ) {
     let cols = app.ui.size.cols;
-    let state = if app.media.buffering || !app.media.ready() {
-        "WAIT"
+    let (state, tone) = if app.media.buffering || !app.media.ready() {
+        ("WAIT", Role::Warning)
     } else if app.media.paused {
-        "PAUSE"
+        ("PAUSE", Role::RowAccent)
     } else {
-        "PLAY"
+        ("PLAY", Role::RowAccent)
     };
     let pause = Some(Hit::Button(ActionId::TogglePause));
-    let mut x = push(
-        &mut l.items,
-        0,
-        y,
-        vec![(format!(" {state} "), Role::Selected)],
-        pause,
-        true,
-    );
+    let mut x = push(&mut l.items, 0, y, vec![(format!(" {state} "), tone)], pause, true);
     let time = match (app.media.can_seek(), app.media.duration) {
         (true, Some(d)) => {
             let (left, right) = time_label(app, t);
@@ -423,7 +426,7 @@ fn layout_status(
 
     let mut right: Vec<(String, Role, Option<Hit>)> = Vec::new();
     if let Some(text) = skip {
-        right.push((text, Role::Selected, Some(Hit::Skip)));
+        right.push((text, Role::RowAccent, Some(Hit::Skip)));
     }
     if app.nav.loop_start.is_some() {
         let text = if app.nav.loop_end.is_some() { "loop" } else { "loop A" };
@@ -524,9 +527,9 @@ fn layout_tip(app: &App, l: &mut Layout, bar: Rect) {
     };
     let at = app.ui.precision.map(|p| p.cursor);
     let at = at.or_else(|| app.ui.scrub.map(|s| s.target)).unwrap_or(under);
-    let mut spans = vec![(format!(" {} ", clock(at)), Role::Text)];
+    let mut spans = vec![(format!(" {} ", clock(at)), Role::RowAccent)];
     if let Some(ch) = app.current_chapter_title(at) {
-        spans.push((format!("{ch} "), Role::Muted));
+        spans.push((format!("{ch} "), Role::Row));
     }
     let w = (spans.iter().map(|(t, _)| width(t) as u16).sum::<u16>()).min(bar.width);
     let r = Rect::new(hc.saturating_sub(w / 2).min(bar.width - w), bar.y - 1, w, 1);
@@ -641,7 +644,7 @@ fn ruler_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Spans {
         if cells.get(i + 1).is_some_and(|c| c.0.is_empty()) {
             cells[i + 1].0 = " ".into();
         }
-        cells[i] = (name.into(), Role::Head);
+        cells[i] = (name.into(), if name == g.head { Role::Head } else { Role::Mark });
     }
     // Merge equal neighbours into spans.
     let mut out: Vec<(String, Role)> = Vec::new();
@@ -1137,16 +1140,17 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         for (i, lines) in shown.into_iter().enumerate().map(|(k, lines)| (first + k, lines)) {
             let Some(cue) = app.nav.cue(i) else { break };
             let at = clock((cue.start + app.subtitle_delay()).max(0.0));
-            let (time_role, role) = match i {
-                i if i == menu.cursor => (Role::Selected, Role::Selected),
-                i if i == spoken => (Role::Accent, Role::Accent),
-                _ => (Role::Muted, Role::Text),
+            let (edge, time_role, role) = match i {
+                i if i == menu.cursor && i == spoken => (g.edge, Role::RowAccent, Role::RowAccent),
+                i if i == menu.cursor => (g.edge, Role::RowAccent, Role::Row),
+                i if i == spoken => (" ", Role::Accent, Role::Accent),
+                _ => (" ", Role::Muted, Role::Text),
             };
             for (n, text) in lines.into_iter().enumerate().take_while(|(n, _)| line + n < body) {
                 let time = if n == 0 { at.as_str() } else { "" };
                 let pad = " ".repeat(text_w.saturating_sub(width(&text)));
                 let spans = vec![
-                    (format!(" {time:>clock_w$}  "), time_role),
+                    (format!("{edge}{time:>clock_w$}  "), time_role),
                     (format!("{text}{pad} "), role),
                 ];
                 push(
@@ -1206,10 +1210,11 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         let value = fit(&value, inner.saturating_sub(width(&r.label).min(inner / 2) + 1), g.ell);
         let label = fit(&r.label, inner.saturating_sub(width(&value) + 1), g.ell);
         let pad = " ".repeat(inner.saturating_sub(width(&label) + width(&value)));
-        let role = match (focused, r.active) {
-            (true, _) => Role::Selected,
-            (_, true) => Role::Accent,
-            _ => Role::Text,
+        let (edge, role) = match (focused, r.active) {
+            (true, true) => ((g.edge, Role::RowAccent), Role::RowAccent),
+            (true, false) => ((g.edge, Role::RowAccent), Role::Row),
+            (_, true) => ((" ", Role::Accent), Role::Accent),
+            _ => ((" ", Role::Text), Role::Text),
         };
         let mark = match swatch {
             Some(c) => (if g.ell { "* " } else { "■ " }.to_string(), Role::Swatch(c)),
@@ -1219,7 +1224,7 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         l.items.push(Item {
             rect: Rect::new(x, yy, w, 1),
             spans: vec![
-                (" ".into(), role),
+                (edge.0.into(), edge.1),
                 mark,
                 (format!("{label}{pad}"), role),
                 (format!("{value} "), if plain { Role::Accent } else { role }),
@@ -1250,63 +1255,48 @@ pub fn thumb_place(app: &App, w: u32, h: u32) -> Option<Placement> {
     Some(pixel_place(s, x, y))
 }
 
-fn color(c: Color, no_color: bool) -> TColor {
-    match (c, no_color) {
-        (_, true) | (Color::Terminal, _) => TColor::Reset,
-        (Color::Rgb(r, g, b), false) => TColor::Rgb(r, g, b),
+fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
+    if nc {
+        let plain = Style::default();
+        return match role {
+            Role::Row | Role::RowAccent | Role::Played => plain.add_modifier(Modifier::REVERSED),
+            Role::Loop => plain.add_modifier(Modifier::REVERSED | Modifier::UNDERLINED),
+            Role::Buffered => plain.add_modifier(Modifier::UNDERLINED),
+            Role::Accent | Role::Warning | Role::Danger | Role::Mark | Role::Head => plain.add_modifier(Modifier::BOLD),
+            Role::Text | Role::Muted | Role::Rest | Role::Swatch(_) => plain,
+        };
     }
-}
-
-fn style(app: &App, role: Role, panel: bool) -> Style {
-    let t = app.display_theme();
-    let nc = app.ui.no_color;
-    let bg = if panel { color(t.panel, nc) } else { TColor::Reset };
-    let fg = |c: Color| color(c, nc);
-    let base = Style::default().bg(bg);
+    let rgb = |[r, g, b]: Rgb| TColor::Rgb(r, g, b);
+    let on = |fg: Rgb, bg: Rgb| Style::default().fg(rgb(fg)).bg(rgb(bg));
+    let base = |fg: Rgb| {
+        if panel {
+            on(fg, p.panel)
+        } else {
+            Style::default().fg(rgb(fg))
+        }
+    };
     match role {
-        Role::Swatch(c) => base.fg(fg(c)),
-        Role::Text => base.fg(fg(t.text)),
-        Role::Muted => base.fg(fg(t.muted)),
-        Role::Accent => {
-            let s = base.fg(fg(t.accent));
-            if nc { s.add_modifier(Modifier::BOLD) } else { s }
-        }
-        Role::Played if nc => base.add_modifier(Modifier::REVERSED),
-        Role::Loop if nc => base.add_modifier(Modifier::REVERSED | Modifier::UNDERLINED),
-        Role::Head if nc => base.add_modifier(Modifier::BOLD),
-        Role::Buffered if nc => base.add_modifier(Modifier::UNDERLINED),
-        Role::Played => base.fg(fg(t.text)).bg(mix(t.accent, t.panel, 2)),
-        Role::Loop => base.fg(fg(t.panel)).bg(mix(t.accent, t.text, 2)),
-        Role::Buffered => base.fg(fg(t.text)).bg(mix(t.muted, t.panel, 4)),
-        Role::Rest => base.fg(fg(t.muted)).bg(mix(t.muted, t.panel, 9)),
-        Role::Head => base.fg(fg(t.panel)).bg(fg(t.accent)).add_modifier(Modifier::BOLD),
-        Role::Selected => {
-            if nc {
-                base.add_modifier(Modifier::REVERSED)
-            } else {
-                base.fg(fg(t.panel)).bg(fg(t.accent))
-            }
-        }
-        Role::Danger => {
-            let s = base.fg(fg(t.danger));
-            if nc { s.add_modifier(Modifier::BOLD) } else { s }
-        }
-    }
-}
-
-/// One part of `a` in `parts` parts, the rest `b`.
-fn mix(a: Color, b: Color, parts: u16) -> TColor {
-    match (a, b) {
-        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
-            let blend = |a: u8, b: u8| ((u16::from(a) + u16::from(b) * (parts - 1)) / parts) as u8;
-            TColor::Rgb(blend(r1, r2), blend(g1, g2), blend(b1, b2))
-        }
-        _ => color(b, false),
+        Role::Swatch(Color::Rgb(r, g, b)) => base([r, g, b]),
+        Role::Swatch(Color::Terminal) | Role::Text => base(p.text),
+        Role::Muted => base(p.muted),
+        Role::Accent => base(p.accent),
+        Role::Warning => base(p.warning),
+        Role::Danger => base(p.danger),
+        Role::Row => on(p.text, p.row),
+        Role::RowAccent => on(p.accent, p.row),
+        Role::Played => on(p.text, mix(p.accent, p.panel, 3, 8)),
+        Role::Loop => on(p.panel, mix(p.accent, p.text, 1, 2)),
+        Role::Buffered => on(p.text, mix(p.muted, p.panel, 1, 4)),
+        Role::Rest => on(p.muted, mix(p.muted, p.panel, 1, 9)),
+        Role::Mark => on(p.panel, p.accent).add_modifier(Modifier::BOLD),
+        Role::Head => on(p.accent, mix(p.muted, p.panel, 1, 9)),
     }
 }
 
 pub fn draw(f: &mut Frame, app: &App, l: &Layout) {
     let area = f.area();
+    let (palette, nc) = (app.palette(), app.ui.no_color);
+    let style = |role, panel| style(&palette, nc, role, panel);
     // Blank everything first: cells over the video must stay empty so the
     // picture shows through.
     f.render_widget(Clear, area);
@@ -1317,14 +1307,14 @@ pub fn draw(f: &mut Frame, app: &App, l: &Layout) {
         }
         if item.spans.is_empty() {
             if item.panel {
-                f.render_widget(Block::default().style(style(app, Role::Text, true)), r);
+                f.render_widget(Block::default().style(style(Role::Text, true)), r);
             }
             continue;
         }
         let spans: Vec<Span> = item
             .spans
             .iter()
-            .map(|(t, role)| Span::styled(t.clone(), style(app, *role, item.panel)))
+            .map(|(t, role)| Span::styled(t.clone(), style(*role, item.panel)))
             .collect();
         f.render_widget(Paragraph::new(Line::from(spans)), r);
     }

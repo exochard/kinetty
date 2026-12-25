@@ -280,7 +280,7 @@ fn check(report: bool) -> anyhow::Result<ExitCode> {
     );
     match probe {
         Ok(t) => {
-            println!("graphics: Kitty protocol, {t:?} transport");
+            println!("graphics: Kitty protocol, {:?} transport", t.transport);
             if size.px_w == 0 || size.px_h == 0 {
                 println!("warning: the terminal reports no pixel size; video cannot be scaled");
                 return Ok(ExitCode::from(1));

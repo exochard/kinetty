@@ -24,6 +24,17 @@ pub enum Transport {
     Direct,
 }
 
+/// What the terminal said about itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answers {
+    pub transport: Transport,
+    /// It takes the hint that a picture is short-lived and keeps it off the disk.
+    pub transient: bool,
+    /// Its own text and background colours.
+    pub ink: Option<[u8; 3]>,
+    pub paper: Option<[u8; 3]>,
+}
+
 #[derive(Debug)]
 pub enum ProbeError {
     NoAnswer,
@@ -48,6 +59,7 @@ impl std::error::Error for ProbeError {}
 
 const PROBE_DIRECT: u32 = 2_000_001;
 const PROBE_SHM: u32 = 2_000_002;
+const PROBE_TRANSIENT: u32 = 2_000_003;
 
 pub fn allow_shm() -> bool {
     std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("KINETTY_NO_SHM").is_none()
@@ -56,7 +68,7 @@ pub fn allow_shm() -> bool {
 /// Ask the terminal which transport works. The TTY must already be in raw
 /// mode so the answer is not echoed. A DA1 query bounds the wait: terminals
 /// that ignore graphics still answer it. `cancel` ends the wait early.
-pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Transport, ProbeError> {
+pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Answers, ProbeError> {
     let mut query = Vec::new();
     write!(
         query,
@@ -76,7 +88,15 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Tra
         )
         .map_err(ProbeError::Io)?;
     }
-    query.extend_from_slice(b"\x1b[c");
+    // Kitty 0.48 brought usage hints. Older versions and other terminals drop
+    // a command with a key they do not know, so ask on a picture of its own.
+    write!(
+        query,
+        "\x1b_Gi={PROBE_TRANSIENT},s=1,v=1,a=q,t=d,f=24,N=1;{}\x1b\\",
+        B64.encode([0u8; 3])
+    )
+    .map_err(ProbeError::Io)?;
+    query.extend_from_slice(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c");
     tty.write_all(&query).map_err(ProbeError::Io)?;
     tty.flush().map_err(ProbeError::Io)?;
 
@@ -101,10 +121,30 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Tra
         Some(err) => return Err(ProbeError::Refused(err)),
         None => return Err(ProbeError::Refused("no graphics reply".into())),
     }
-    Ok(match reply(PROBE_SHM) {
-        Some(ok) if ok == "OK" => Transport::SharedMemory,
-        _ => Transport::Direct,
+    let accepted = |id| reply(id).is_some_and(|r| r == "OK");
+    Ok(Answers {
+        transport: if accepted(PROBE_SHM) {
+            Transport::SharedMemory
+        } else {
+            Transport::Direct
+        },
+        transient: accepted(PROBE_TRANSIENT),
+        ink: colour_reply(&text, 10),
+        paper: colour_reply(&text, 11),
     })
+}
+
+/// The answer to a colour query, `ESC ] 11 ; rgb:RRRR/GGGG/BBBB`, with one to
+/// four digits a channel.
+fn colour_reply(text: &str, what: u8) -> Option<[u8; 3]> {
+    let body = text.split_once(&format!("\x1b]{what};rgb:"))?.1;
+    let body = &body[..body.find(['\x1b', '\x07'])?];
+    let mut channels = body.split('/').map(|c| {
+        let max = (1u32 << (4 * c.len().clamp(1, 4))) - 1;
+        Some((u32::from_str_radix(c, 16).ok().filter(|v| *v <= max)? * 255 / max) as u8)
+    });
+    let colour = [channels.next()??, channels.next()??, channels.next()??];
+    channels.next().is_none().then_some(colour)
 }
 
 fn read_until_da1(tty: &mut File, limit: Duration, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
@@ -269,6 +309,8 @@ pub struct Frame {
     /// Kitty z-index: video sits under text, thumbnails above it.
     pub z: i32,
     pub image_id: u32,
+    /// Tell the terminal the picture is soon replaced, see [`Answers`].
+    pub transient: bool,
 }
 
 impl Frame {
@@ -282,8 +324,12 @@ impl Frame {
             FramePixels::Bytes(_) => 24,
         };
         let head = format!(
-            "a=T,f={depth},s={},v={},i={},p=1,q=2,C=1,X={x_off},Y={y_off},z={}",
-            self.width, self.height, self.image_id, self.z
+            "a=T,f={depth},s={},v={},i={},p=1,q=2,C=1,X={x_off},Y={y_off},z={}{}",
+            self.width,
+            self.height,
+            self.image_id,
+            self.z,
+            if self.transient { ",N=1" } else { "" }
         );
         match &self.pixels {
             FramePixels::Shared(shm) => {
@@ -383,6 +429,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn colour_replies_read_in_every_width_and_refuse_nonsense() {
+        let text = "\x1b]10;rgb:d8d8/d8d8/dcdc\x1b\\\x1b]11;rgb:10/ff/0\x07\x1b[?62c";
+        assert_eq!(colour_reply(text, 10), Some([0xd8, 0xd8, 0xdc]));
+        assert_eq!(colour_reply(text, 11), Some([0x10, 0xff, 0]));
+        for bad in [
+            "rgb:12/34",
+            "rgb:1/2/3/4",
+            "rgb:xx/00/00",
+            "rgb:12345/0/0",
+            "rgb://",
+            "12/34/56",
+        ] {
+            assert_eq!(colour_reply(&format!("\x1b]11;{bad}\x1b\\"), 11), None, "{bad}");
+        }
+        assert_eq!(colour_reply("\x1b]11;rgb:10/10/10", 11), None);
+    }
+
+    #[test]
     fn a_terminal_that_stops_reading_holds_a_few_frames() {
         let present = |name: &str| std::path::Path::new("/dev/shm").join(&name[1..]).exists();
         let mut sent = VecDeque::new();
@@ -428,6 +492,7 @@ mod tests {
             place: Placement::default(),
             z: -1,
             image_id: 1,
+            transient: false,
         }
         .sent();
         // SAFETY: name is NUL-terminated. Simulate Kitty opening and unlinking it.
@@ -453,6 +518,7 @@ mod tests {
             },
             z: -1,
             image_id: 1,
+            transient: false,
         };
         let mut out = Vec::new();
         frame.encode(&mut out).unwrap();

@@ -147,6 +147,8 @@ The settings panel saves its choices the same way: glyphs, controls, previews, f
 
 A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bundled palette of the same name. `NO_COLOR` uses reverse video for focus.
 
+The default look asks the terminal for its text and background colours and builds the panels from them, with one blue accent. It follows a light terminal too. Amber marks waiting, red an error. A theme or a single colour under `[theme]` replaces any of them; `"terminal"` leaves that one to the terminal.
+
 `:reload` reads the file again and applies what changed to the playing item. Volume and captions you adjusted by hand stay unless the file asks for something new. Options under `[engine]` need a restart. A broken file keeps the working settings and names the key and line.
 
 ## Terminal compatibility
