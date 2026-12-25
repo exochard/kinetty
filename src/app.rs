@@ -1442,7 +1442,7 @@ impl App {
     }
 
     /// The playback time in the track's own clock.
-    fn cue_time(&self) -> f64 {
+    pub fn cue_time(&self) -> f64 {
         self.shown_time().unwrap_or_default() - self.subtitle_delay()
     }
 
@@ -3169,41 +3169,11 @@ impl App {
 
     fn update_target(&self, io: &mut Io<'_>) {
         let v = self.ui.layout.video_px;
-        let panel = if self.ui.no_color {
-            config::Theme::default().panel
-        } else {
-            self.display_theme().panel
-        };
         io.renderer.set_target(Target {
-            light: matches!(panel, config::Color::Rgb(r,g,b) if u16::from(r)+u16::from(g)+u16::from(b) > 3*127),
             width: v.2,
             height: v.3,
             place: ui::pixel_place(self.ui.size, v.0, v.1),
             visible: v.2 > 0 && v.3 > 0,
-            menu: self.ui.layout.menu.and_then(|rect| {
-                let config::Color::Rgb(r, g, b) = panel else {
-                    return None;
-                };
-                let size = self.ui.size;
-                let x = u32::from(rect.x) * size.cell_w();
-                let top = u32::from(rect.y) * size.cell_h();
-                let bottom = u32::from(rect.bottom()) * size.cell_h();
-                if x >= v.0 + v.2 || top >= v.1 + v.3 || bottom <= v.1 {
-                    return None;
-                }
-                Some(render::MenuShade {
-                    left: x.saturating_sub(v.0),
-                    top: top.saturating_sub(v.1),
-                    bottom: bottom.saturating_sub(v.1),
-                    feather: u32::from(rect.width) * size.cell_w() / 2,
-                    tint: [r, g, b],
-                })
-            }),
-            fade: self
-                .ui
-                .layout
-                .fade_y
-                .map(|y| (y.saturating_sub(v.1), self.ui.size.px_h.saturating_sub(y))),
         });
     }
 
