@@ -255,7 +255,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "stats",
         short: "st",
         usage: "st",
-        help: "Show playback statistics",
+        help: "Playback inspector",
     },
     CommandSpec {
         name: "help",

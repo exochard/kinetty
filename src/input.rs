@@ -48,6 +48,8 @@ pub struct Decoder {
     held: Vec<u8>,
     /// Bytes of an unfinished paste without its end in them.
     searched: usize,
+    /// An escape byte was handed over as the Escape key.
+    escaped: bool,
     /// A paste was handed over before its end came. What follows still belongs
     /// to it, until the end does, or a key that no paste holds.
     open: bool,
@@ -55,6 +57,14 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Input>) {
+        // A link can come to a stop right behind the escape byte. What nobody
+        // types so fast is the rest of that sequence, late.
+        let torn = [b"_G".as_slice(), b"[<", &PASTE[1..]]
+            .iter()
+            .any(|rest| bytes.starts_with(rest));
+        if std::mem::take(&mut self.escaped) && torn {
+            self.held.push(0x1b);
+        }
         // A Ctrl-C of its own gets through whatever has begun.
         if bytes == [3] && (self.open || !self.held.is_empty()) {
             self.give_up(out);
@@ -88,6 +98,7 @@ impl Decoder {
                 Some(pasted(&paste[PASTE.len()..]))
             }
             [0x1b] => {
+                self.escaped = true;
                 self.open = false;
                 Some(key(KeyCode::Esc, KeyModifiers::NONE))
             }
@@ -569,6 +580,26 @@ mod tests {
             keys(b"\x1b_q\x1b]q\x1bPq\x1b^q\x1bXq").concat(),
             "alt-_qalt-]qalt-Pqalt-^qalt-Xq"
         );
+    }
+
+    #[test]
+    fn what_a_link_delivers_late_is_no_row_of_keys() {
+        for (rest, then) in [
+            (b"_Gi=7;OK\x1b\\".as_slice(), Some(Input::Read(7))),
+            (b"[<35;42;39M", None),
+            (b"[200~qG\x1b[201~", Some(Input::Event(Event::Paste("qG".into())))),
+        ] {
+            let (mut decoder, mut out) = (Decoder::default(), Vec::new());
+            decoder.feed(b"\x1b", &mut out);
+            decoder.give_up(&mut out);
+            assert_eq!(out, [key(KeyCode::Esc, KeyModifiers::NONE)]);
+            decoder.feed(rest, &mut out);
+            assert_eq!(out.len(), 2, "{out:?}");
+            assert!(then.is_none_or(|then| out[1] == then), "{out:?}");
+            // The same bytes later on are keys.
+            decoder.feed(b"_G", &mut out);
+            assert_eq!(out.len(), 4);
+        }
     }
 
     #[test]

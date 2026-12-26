@@ -126,6 +126,8 @@ pub struct Track {
     /// What it plays or shows as now.
     pub slot: Option<Slot>,
     pub external: bool,
+    /// The name of its own file.
+    pub file: String,
     pub codec: String,
 }
 
@@ -174,6 +176,11 @@ struct RawTrack {
     codec: Option<String>,
 }
 
+/// A file may say that it never ends, or that it ends before it begins.
+pub fn lasting(seconds: &f64) -> bool {
+    seconds.is_finite() && *seconds > 0.0
+}
+
 /// mpv names an untitled external track after its file, less what the name
 /// shares with the video. The extension says nothing the codec column does not.
 fn track_title(title: &str, file: &str) -> String {
@@ -210,6 +217,11 @@ pub fn parse_tracks(json: &str) -> Vec<Track> {
                 lang: t.lang.unwrap_or_default(),
                 slot: slot.filter(|_| t.selected),
                 external: t.external,
+                file: if t.external {
+                    crate::text::address_name(&t.file)
+                } else {
+                    String::new()
+                },
                 codec: t.codec.unwrap_or_default(),
             })
         })
@@ -298,7 +310,7 @@ fn translate(which: Watched, value: PropValue) -> Option<Prop> {
         Watched::Pause => Prop::Pause(flag(&value)),
         // libmpv withdraws properties on unload. Keep the last clock for the caller.
         Watched::TimePos => Prop::Time(Some(double(&value)?)),
-        Watched::Duration => Prop::Duration(Some(double(&value).filter(|d| *d > 0.0)?)),
+        Watched::Duration => Prop::Duration(Some(double(&value).filter(lasting)?)),
         Watched::Seeking => Prop::Seeking(flag(&value)),
         Watched::Buffering => Prop::Buffering(flag(&value)),
         Watched::Seekable => Prop::Seekable(flag(&value)),
@@ -504,10 +516,13 @@ fn title(property: impl Fn(&str) -> Option<String>) -> Option<String> {
 }
 
 /// A line of mpv's log. The first error after an item starts is what stopped
-/// it; those that follow say it again in other words.
+/// it; those that follow say it again in other words. Only yt-dlp knows more,
+/// unless there is nothing at the address.
 fn noted(reason: &mut Option<(bool, String)>, prefix: &str, level: &str, text: &str) -> EngineEvent {
     let text = text.trim_end();
-    if matches!(level, "error" | "fatal") && reason.is_none() {
+    let site = prefix == "ytdl_hook" && text.starts_with("ERROR: ");
+    let better = |(page, why): &(bool, String)| site && !page && !why.ends_with(" 404");
+    if matches!(level, "error" | "fatal") && reason.as_ref().is_none_or(better) {
         let told = text.strip_prefix("error: ").unwrap_or(text);
         let told = told.strip_prefix("ERROR: ").unwrap_or(told);
         *reason = Some((prefix == "ytdl_hook", told.trim_end_matches('.').to_owned()));

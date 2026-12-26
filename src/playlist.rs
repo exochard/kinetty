@@ -45,7 +45,7 @@ pub fn read(engine: &Mpv) -> Result<Vec<Item>, &'static str> {
         .map(|e| Item {
             id: e.id,
             label: label(&e.filename),
-            title: e.title.map(|t| crate::text::clean(&t)),
+            title: e.title.map(|t| crate::text::media_name(&t, &e.filename)),
         })
         .collect())
 }

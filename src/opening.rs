@@ -153,7 +153,7 @@ impl Gate {
             .collect();
         // Those on the network follow while the film plays.
         if !extras.is_empty()
-            && let Err(e) = limit(mpv, Reach::Network, false)
+            && let Err(e) = limit(mpv, Reach::Served, false)
         {
             trace(&format!("cannot limit what follows: {e}"));
         }
@@ -272,6 +272,8 @@ enum Reach {
     Nothing,
     /// More of the network.
     Network,
+    /// The same, unless it is told where to wait for it.
+    Served,
 }
 
 /// The value of `demuxer-lavf-o` that holds FFmpeg to a reach. `pairs`: the
@@ -282,13 +284,14 @@ fn formats(mpv: &Mpv, reach: Reach, pairs: bool) -> String {
         _ if *name == TWO_FILES => pairs,
         Reach::Anything => true,
         Reach::Nothing => !REACHING.contains(name),
-        Reach::Network => !REACHING.contains(name) || STREAMS.contains(name),
+        Reach::Served if *name == "sdp" => false,
+        Reach::Network | Reach::Served => !REACHING.contains(name) || STREAMS.contains(name),
     };
     let kept = all.split(',').filter(kept).collect::<Vec<_>>().join(",");
     let limits = [("format_whitelist", kept.as_str()), ("protocol_whitelist", PROTOCOLS)];
     let count = match reach {
         Reach::Anything if pairs => 0,
-        Reach::Network => 2,
+        Reach::Network | Reach::Served => 2,
         _ => 1,
     };
     // As it was given: mpv drops the quoting from what it hands back.
@@ -365,7 +368,7 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
     let file = file.as_deref().map(to_path);
     let film = || file.as_deref().is_some_and(|f| f.is_file() && is_film(mpv, f));
     let reach = if network(path) {
-        Reach::Network
+        if typed { Reach::Network } else { Reach::Served }
     } else if !typed || film() {
         Reach::Nothing
     } else {
@@ -468,7 +471,7 @@ fn is_matroska(file: &Path) -> bool {
 /// by other names.
 fn openable(address: &str) -> bool {
     let Some(path) = local(address) else {
-        return network(address);
+        return network(address) && !waits(address);
     };
     match std::fs::metadata(&path) {
         Ok(m) => (m.is_file() || m.is_dir()) && !leads_away(&path),
@@ -492,7 +495,7 @@ pub fn source(address: &str, session: bool) -> String {
 /// no other meaning into, or an address on the network.
 pub fn track(address: &str) -> Option<String> {
     let Some(path) = local(address) else {
-        return network(address).then(|| address.into());
+        return (network(address) && !waits(address)).then(|| address.into());
     };
     let path = absolute(&path).ok()?;
     let file = to_path(&path);
@@ -534,6 +537,33 @@ pub fn network(address: &str) -> bool {
         "webdav", "webdavs", "ipfs", "ipns", "gopher",
     ];
     scheme(address).is_some_and(|(name, _)| NETWORK.contains(&name.to_ascii_lowercase().as_str()))
+}
+
+/// Whether an address opens a port of this machine and plays what somebody
+/// sends there. A multicast group is a sender with a name of its own.
+fn waits(address: &str) -> bool {
+    let Some((name, rest)) = scheme(address) else {
+        return false;
+    };
+    let (host, options) = rest.split_once(['?', '#']).unwrap_or((rest, ""));
+    let host = host.split('/').next().unwrap_or_default();
+    let asked = |option: &str| match option.split_once('=').unwrap_or((option, "")) {
+        ("mode", mode) => mode != "caller",
+        ("listen", _) => true,
+        _ => false,
+    };
+    let group = || {
+        let host = host.rsplit('@').next().unwrap_or_default();
+        let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_multicast())
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "udp" | "udplite" | "rtp" | "srtp" => !group(),
+        "rist" if host.starts_with('@') => true,
+        "srt" | "rist" | "tcp" | "rtmp" => options.split(['&', '?', '#']).any(asked),
+        _ => false,
+    }
 }
 
 /// The folders mpv looks through for what belongs to an item in `folder`.
@@ -848,6 +878,34 @@ mod tests {
             assert_eq!(own_pair(index), !want.starts_with("/v."), "{index}");
         }
         assert!(own_pair("https://x.org/v.1/a"));
+    }
+
+    #[test]
+    fn nobody_but_the_viewer_opens_a_port() {
+        for bad in [
+            "srt://127.0.0.1:47411?mode=listener",
+            "SRT://x.org:1?latency=2&mode=rendezvous",
+            "srt://x.org:1?mode=caller&mode=listener",
+            "rist://@127.0.0.1:47412",
+            "tcp://0.0.0.0:80?listen=1",
+            "rtmp://0.0.0.0/live?listen=1",
+            "udp://127.0.0.1:1234",
+            "udp://@:1234",
+            "rtp://[::1]:5004",
+            "rtp://x.org:5004",
+        ] {
+            assert!(!openable(bad) && track(bad).is_none(), "{bad}");
+        }
+        for good in [
+            "srt://x.org:1?mode=caller",
+            "srt://x.org:1",
+            "rist://x.org:1",
+            "udp://@239.1.1.1:1234",
+            "rtp://[ff02::1]:5004?ttl=2",
+            "https://x.org/a?mode=listener&listen=1",
+        ] {
+            assert!(openable(good) && track(good).is_some(), "{good}");
+        }
     }
 
     #[test]

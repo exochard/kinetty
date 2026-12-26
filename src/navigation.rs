@@ -1,5 +1,5 @@
 //! Per-file navigation. Read the selected text track only when a search runs.
-use crate::cues::{Cue, Transcript};
+use crate::cues::{Cue, Speech, Transcript};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -61,9 +61,8 @@ impl Navigation {
     /// The entry spoken at `now`. In a silence, the next one.
     pub fn nearest(&self, now: f64) -> usize {
         let after = self.starts_before(|t| t <= now);
-        let beside = |c: &Cue, j: usize| self.cue(j).is_some_and(|other| c.stands_beside(other, now));
-        let sign = |i: usize, c: &Cue| (0..after).any(|j| j != i && beside(c, j));
-        let spoken = |i: &usize| self.cue(*i).is_some_and(|c| c.end > now && !sign(*i, c));
+        let speech = Speech::until(now, (0..after).filter_map(|i| self.cue(i)));
+        let spoken = |i: &usize| self.cue(*i).is_some_and(|c| c.end > now && speech.has(*i, c));
         let Some(last) = (0..after).rev().find(spoken) else {
             return after.min(self.matches.len().saturating_sub(1));
         };

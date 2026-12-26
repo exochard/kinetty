@@ -4,7 +4,8 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// File names are bytes and need not be UTF-8. Such a byte stands in text as
 /// the private character this far above it, so a name survives the way from
@@ -65,52 +66,55 @@ pub fn clean(s: &str) -> String {
     out
 }
 
+/// The letters of a text, each with the columns it takes. Several characters can
+/// make one letter, and a text is as wide as its letters: that is how the
+/// screen is filled.
+pub fn letters(s: &str) -> impl DoubleEndedIterator<Item = (&str, usize)> {
+    s.graphemes(true).map(|letter| (letter, UnicodeWidthStr::width(letter)))
+}
+
 pub fn width(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
+    if s.is_ascii() {
+        return s.len();
+    }
+    letters(s).map(|(_, wide)| wide).sum()
+}
+
+/// The part of the letters that fits into `max` columns, in bytes, and the part
+/// that leaves room for `end` when they do not all fit.
+fn cut<'a>(letters: impl Iterator<Item = (&'a str, usize)>, max: usize, end: usize) -> Option<usize> {
+    let (mut used, mut at, mut kept) = (0, 0, 0);
+    // However long the text, no more of it is measured than can be shown.
+    for (letter, wide) in letters {
+        used += wide;
+        if used > max {
+            return Some(kept);
+        }
+        at += letter.len();
+        if used + end <= max {
+            kept = at;
+        }
+    }
+    None
 }
 
 /// Cut to at most `max` columns, ending with an ellipsis when cut.
 pub fn fit(s: &str, max: usize, ascii: bool) -> String {
-    if width(s) <= max {
-        return s.to_string();
-    }
     let ell = if ascii { "..." } else { "…" };
-    let budget = max.saturating_sub(width(ell));
-    let mut out = String::new();
-    let mut used = 0;
-    for c in s.chars() {
-        let w = c.width().unwrap_or(0);
-        if used + w > budget {
-            break;
-        }
-        used += w;
-        out.push(c);
+    match cut(letters(s), max, width(ell)) {
+        None => s.to_string(),
+        Some(_) if max < width(ell) => String::new(),
+        Some(at) => format!("{}{ell}", &s[..at]),
     }
-    if max >= width(ell) {
-        out.push_str(ell);
-    }
-    out
 }
 
 /// Cut to at most `max` columns from the front, so that the end stays.
 pub fn fit_end(s: &str, max: usize, ascii: bool) -> String {
-    if width(s) <= max {
-        return s.to_string();
-    }
     let ell = if ascii { "..." } else { "…" };
-    let mut used = width(ell);
-    let mut from = s.len();
-    for (i, c) in s.char_indices().rev() {
-        used += c.width().unwrap_or(0);
-        if used > max {
-            break;
-        }
-        from = i;
-    }
-    if max >= width(ell) {
-        format!("{ell}{}", &s[from..])
-    } else {
-        String::new()
+    match cut(letters(s).rev(), max, width(ell)) {
+        None => s.to_string(),
+        Some(_) if max < width(ell) => String::new(),
+        Some(at) => format!("{ell}{}", &s[s.len() - at..]),
     }
 }
 
@@ -239,46 +243,72 @@ pub fn redact(text: &str) -> String {
         .replace(|c| raw(c).is_some(), "\u{fffd}")
 }
 
+/// `find` for starts that only move forward, so a text is read once however
+/// often it is asked. Gives the length when there is none.
+fn ahead<'a>(text: &'a str, wanted: &'static [&'static str]) -> impl FnMut(usize) -> usize + 'a {
+    let mut found: Option<usize> = None;
+    move |from| {
+        let known = found.filter(|at| *at >= from);
+        let at = known.unwrap_or_else(|| {
+            let places = wanted.iter().filter_map(|w| text[from..].find(w));
+            places.min().map_or(text.len(), |at| from + at)
+        });
+        found = Some(at);
+        at
+    }
+}
+
 /// An address after its scheme, without user, password, query and fragment.
 fn redact_address(address: &str, out: &mut String) {
-    let slash = address.find('/').unwrap_or(address.len());
-    // `edl://https://…`: what looks like the host is another scheme.
-    if address[..slash].ends_with(':') && address[slash..].starts_with("//") {
-        out.push_str(&address[..slash + 2]);
-        return redact_address(&address[slash + 2..], out);
-    }
-    let head = &address[..slash];
-    let cut = head.find(['?', '#']).unwrap_or(slash);
-    let port = |text: &str| text.chars().all(|c| c.is_ascii_digit());
-    let past = head[cut..].matches('@').count();
-    if let Some((before, last)) = head[..cut].rsplit_once(':')
-        && past > 0
-    {
-        // A password may hold `?` or `#`, and a query may hold `@`. Unless
-        // only one reading is left, nothing of it is safe to show.
-        if past > 1 || port(last) || before.contains('@') || last.contains('@') {
-            out.push('…');
-            return;
+    let mut slash = ahead(address, &["/"]);
+    let mut query = ahead(address, &["?", "#"]);
+    let mut user = ahead(address, &["@"]);
+    let mut scheme = ahead(address, &["://"]);
+    let mut from = 0;
+    loop {
+        let slash = slash(from);
+        let head = &address[from..slash];
+        // `edl://https://…`: what looks like the host is another scheme.
+        if head.ends_with(':') && address[slash..].starts_with("//") {
+            out.push_str(&address[from..slash + 2]);
+            from = slash + 2;
+            continue;
         }
-    }
-    let host = if past > 0 && head[..cut].contains(':') || head[..cut].contains('@') {
-        head.rfind('@')
-    } else if !head.starts_with('[') && head.rsplit_once(':').is_some_and(|(_, p)| !port(p)) {
-        // What follows the colon is no port, so it is a password with a `/`.
-        address.find('@')
-    } else {
-        None
-    };
-    let shown = &address[host.map_or(0, |at| at + 1)..];
-    let end = shown.find(['?', '#']).unwrap_or(shown.len());
-    // Addresses inside the path carry their own credentials.
-    if let Some(at) = shown[..end].find("://") {
-        out.push_str(&shown[..at + 3]);
-        return redact_address(&shown[at + 3..], out);
-    }
-    out.push_str(&shown[..end]);
-    if end < shown.len() {
-        out.push_str("?…");
+        let cut = query(from).min(slash) - from;
+        let port = |text: &str| text.chars().all(|c| c.is_ascii_digit());
+        let past = head[cut..].matches('@').count();
+        if let Some((before, last)) = head[..cut].rsplit_once(':')
+            && past > 0
+        {
+            // A password may hold `?` or `#`, and a query may hold `@`. Unless
+            // only one reading is left, nothing of it is safe to show.
+            if past > 1 || port(last) || before.contains('@') || last.contains('@') {
+                out.push('…');
+                return;
+            }
+        }
+        let host = if past > 0 && head[..cut].contains(':') || head[..cut].contains('@') {
+            head.rfind('@').map(|at| from + at)
+        } else if !head.starts_with('[') && head.rsplit_once(':').is_some_and(|(_, p)| !port(p)) {
+            // What follows the colon is no port, so it is a password with a `/`.
+            Some(user(from)).filter(|at| *at < address.len())
+        } else {
+            None
+        };
+        let shown = host.map_or(from, |at| at + 1);
+        let end = query(shown);
+        // Addresses inside the path carry their own credentials.
+        let inner = scheme(shown);
+        if inner < end {
+            from = inner + 3;
+            out.push_str(&address[shown..from]);
+            continue;
+        }
+        out.push_str(&address[shown..end]);
+        if end < address.len() {
+            out.push_str("?…");
+        }
+        return;
     }
 }
 
@@ -361,6 +391,10 @@ pub fn media_name(title: &str, path: &str) -> String {
         }
         return clean(&redact(title));
     }
+    // A list may give a file the address it came from as its title.
+    if title.contains("://") {
+        return clean(&redact(title));
+    }
     clean(title)
 }
 
@@ -378,6 +412,33 @@ pub fn trace(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letters_of_several_characters_are_measured_and_cut_whole() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        for (text, wide) in [("لا", 2), ("👍🏽", 2), (family, 2), ("e\u{301}", 1), ("日本", 4)] {
+            assert_eq!(width(text), wide, "{text}");
+            let many = text.repeat(9);
+            for max in 1..9 * wide {
+                let (front, back) = (fit(&many, max, false), fit_end(&many, max, false));
+                assert!(width(&front) <= max && width(&back) <= max, "{text} in {max}");
+                let kept = front.strip_suffix('…').unwrap();
+                assert!(many.starts_with(kept) && letters(kept).all(|(l, _)| letters(&many).any(|(m, _)| l == m)));
+            }
+            assert_eq!(fit(&many, 9 * wide, false), many);
+        }
+    }
+
+    #[test]
+    fn an_address_of_many_addresses_is_read_once() {
+        for piece in ["x/://", "a://", "a:b/://", "x?/://", "u:p@h/://"] {
+            let long = format!("see https://{}end?key=secret", piece.repeat(200_000));
+            let start = std::time::Instant::now();
+            let shown = redact(&long);
+            assert!(start.elapsed() < std::time::Duration::from_secs(2), "{piece}");
+            assert!(!shown.contains("secret") && !shown.contains("u:p"), "{piece}");
+        }
+    }
 
     #[test]
     fn clean_strips_escapes_and_bidi() {

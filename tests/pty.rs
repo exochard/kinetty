@@ -2349,6 +2349,19 @@ fn a_page_that_ytdlp_cannot_read_says_why() {
     let told = t.stderr();
     let why = "Playback failed: [site] One: Video unavailable";
     assert!(told.contains(why), "{told}");
+    // The same where the page sends mpv away.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let page = format!("http://{}/watch", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let page = args(&[&page]);
+    let mut t = Term::spawn("page-shut-tty", true, &page, Stdio::null(), &[("PATH", &path)]);
+    assert_eq!(t.wait_exit(Duration::from_secs(10)), Some(1));
+    assert!(t.stderr().contains(why), "{}", t.stderr());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -3093,7 +3106,8 @@ fn captions_keep_their_limits_beside_a_film_of_any_name() {
     assert!(t.playing(wait));
     t.send(b" t");
     let screen = t.sees("* film.srt");
-    assert_eq!(screen.iter().filter(|r| r.ends_with(" file")).count(), 1, "{screen:?}");
+    let captions = |screen: &[String]| screen.iter().filter(|r| r.contains('│') && r.contains(".srt")).count();
+    assert_eq!(captions(&screen), 1, "{screen:?}");
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
     assert!(pipe.untouched(), "the captions read the pipe");
@@ -3720,6 +3734,11 @@ fn the_spoken_line_is_heard_again() {
     wait_for_trace(&t.trace, "say Reading dialogue", 1);
     wait_for_trace(&t.trace, "seek 8.250 absolute", 1);
     quit(t);
+    // Captions can be early by more than the film has run.
+    let early = ["--set", "engine.options.sub-delay=\"-5\""];
+    let t = replay("replay-early", "2", &early, "r");
+    wait_for_trace(&t.trace, "say Again from 0:00", 1);
+    quit(t);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -3769,6 +3788,18 @@ fn a_line_that_takes_long_to_find_counts_from_the_key() {
     let trace = std::fs::read_to_string(&t.trace).unwrap();
     assert!(trace.contains("seek 8.250 absolute"), "{trace}");
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    // A click means something else, as another key does.
+    let mut t = Term::spawn("replay-click-tty", true, &film, Stdio::null(), &[("PATH", &path)]);
+    assert!(t.playing(PATIENCE));
+    t.send(b"r");
+    t.sees("Reading dialogue");
+    t.send(b"\x1b[<0;60;10M\x1b[<0;60;10m");
+    wait_for_trace(&t.trace, "cycle pause", 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    let trace = std::fs::read_to_string(&t.trace).unwrap();
+    assert!(!trace.contains("seek ") && !trace.contains("set pause no"), "{trace}");
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
@@ -4449,31 +4480,70 @@ fn the_names_on_the_timeline_stay_whole() {
         assert!(t.playing(Duration::from_secs(5)));
         t.send(b" ");
         t.sees("PAUSE");
-        // The second part starts at 0:02, and its name covers the next second.
-        // The first is too short for all of its own.
+        // The second part starts at 0:02. The play head pushes its name ahead
+        // for as long as it would cover a letter.
+        let has = |s: &[String], what: &str| s.iter().any(|r| r.contains(what));
         for at in ["2.200", "2.500", "3.000"] {
             t.send(format!(":{at}\r").as_bytes());
             wait_for_trace(&t.trace, &format!("seek {at} absolute"), 1);
-            t.see("both names", |s| s.iter().any(|r| r.contains("Openi… ▏Part A")));
+            t.see("both names", |s| {
+                has(s, " Openi… ▏") && has(s, "Part A") && !has(s, "▏Part A")
+            });
         }
-        // Without colour lines stand for the film, and a block for the play head.
+        // Past it the name is back. Without colour lines stand for the film,
+        // and a block for the play head.
         t.send(b":15\r");
-        let has = |s: &[String], what: &str| s.iter().any(|r| r.contains(what));
-        t.see("the play head", |s| {
-            has(s, "Part A ━━━━━") == no_color && has(s, "━█") == no_color
+        t.see("the name in its place", |s| {
+            has(s, "▏Part A") && has(s, "Part A ━━━━━") == no_color && has(s, "━█") == no_color
         });
-        assert!(has(&t.screen(), "Part A"));
-        // A name goes beside a mark, not under it.
+        // It goes beside a mark as well, not under it.
         t.send(b":3\rMm:15\r");
-        t.see("both", |s| s.iter().any(|r| r.contains("m Part A")));
-        // A precise seek and the lines of a list need every cell.
-        t.send(b"p");
-        t.see("no names", |s| has(s, "zoom") && !has(s, "Part A"));
+        t.sees("m Part A");
+        // A precise seek says which part of the film it shows.
+        t.send(b"pkkkk");
+        t.see("the ends", |s| {
+            has(s, "SEEK") && has(s, "zoom 16×") && has(s, "0:14") && has(s, "0:15 ")
+        });
         t.send(b"\x1b");
-        t.sees("Part A");
+        t.sees("PAUSE");
         t.send(b"q");
         assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
     }
+}
+
+/// It looks at another place than the film, so it needs a picture of its own.
+/// The captions go above that instead of under it.
+#[test]
+fn a_precise_seek_shows_the_picture_it_looks_at() {
+    let (dir, film) = captioned("precise", STATION.as_bytes());
+    let mut t = paused("precise-tty", &[&film], 160, 45);
+    let from = t.output().len();
+    t.send(b"pll");
+    wait_for_trace(&t.trace, "thumbnail ", 1);
+    let preview = |t: &Term| t.output()[from..].contains("i=3,");
+    let start = Instant::now();
+    while !preview(&t) {
+        assert!(start.elapsed() < PATIENCE, "no picture\n{}", t.screen().join("\n"));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let raised = |t: &Term| {
+        let log = std::fs::read_to_string(&t.trace).unwrap();
+        last_set(&log, "sub-pos").and_then(|v| v.parse::<u32>().ok())
+    };
+    let stand = |t: &Term, done: fn(u32) -> bool| {
+        let start = Instant::now();
+        while !raised(t).is_some_and(done) {
+            assert!(start.elapsed() < PATIENCE, "the captions stand at {:?}", raised(t));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    stand(&t, |at| at < 80);
+    t.send(b"\x1b");
+    t.see("the film again", |s| s[44].contains("PAUSE"));
+    stand(&t, |at| at > 90);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The key that skips an opening shows for a while where one begins, on the
@@ -4493,6 +4563,12 @@ fn the_key_to_skip_comes_with_the_status_line() {
     t.see("nothing again", |s| s[39].is_empty());
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    // Without room for the offer it takes none from the others.
+    let mut t = paused("skip-narrow", &[&film], 32, 12);
+    t.send(b":0\rm");
+    t.see("the sound", |s| s[11].contains("muted") && !s[11].contains("Tab"));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
     // Where the status line never shows, a message has the same words.
     let options = ["--start", "5", "--set", "ui.controls=hidden", &film];
     let mut t = Term::spawn("skip-words", true, &args(&options), Stdio::null(), &[]);
@@ -4501,6 +4577,14 @@ fn the_key_to_skip_comes_with_the_status_line() {
     t.see("the offer", |s| s[39].trim() == "Tab skip opening");
     t.see("nothing again", |s| s[39].is_empty());
     assert_eq!(row(&t), "");
+    // It waits for the message there is.
+    t.send(b":15\r ");
+    wait_for_trace(&t.trace, "cycle pause", 1);
+    t.send(b":0\r:frobnicate\r");
+    t.sees("frobnicate");
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(row(&t).contains("frobnicate"), "{}", row(&t));
+    t.sees("Tab skip opening");
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
 }
@@ -4526,7 +4610,7 @@ fn every_setting_changes_both_ways() {
     t.send(b"ll");
     value(&t, "Show controls", "< always >");
     t.send(b"kh");
-    value(&t, "Characters", "< ascii >");
+    value(&t, "Drawing characters", "< ascii >");
     t.send(b"\x1b");
     t.see("the panel closed", |s| !s.iter().any(|r| r.contains("Show controls")));
     t.send(b"q");
@@ -4545,7 +4629,7 @@ fn the_status_line_keeps_the_title_as_long_as_it_can() {
     // The words of the offer go before a letter of the title does.
     t.resize(56, 12);
     t.see("a short offer", |s| {
-        has(s, &["Tab skip   the-long-way-home"]) && !has(s, &["opening"])
+        has(s, &["the-long-way-home.mkv   Tab skip"]) && !has(s, &["opening"])
     });
     t.resize(100, 30);
     t.send(b"s");
@@ -4579,6 +4663,68 @@ fn the_status_line_keeps_the_title_as_long_as_it_can() {
     t.send(b"e");
     let list = t.see("the list", |s| s.iter().any(|r| r.contains("did not play: ")));
     assert!(!has(&list, &["notes.mp4"]), "{}", list.join("\n"));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn small_captions_leave_less_room_below_themselves() {
+    let options = ["--set", "subtitles.scale=0.5", &clip(30)];
+    let mut t = paused("half-captions", &options, 100, 30);
+    wait_for_trace(&t.trace, "set sub-pos 98", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+}
+
+#[test]
+fn names_in_any_script_fit_the_timeline() {
+    let dir = scratch("scripts");
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    let names = ["لا".repeat(12), "👍🏽".repeat(3), family.repeat(3), String::new()];
+    for (i, name) in names.iter().enumerate() {
+        let (film, about) = (dir.join(format!("{i}.mkv")), dir.join(format!("{i}.txt")));
+        let part = |start: u32, end: u32, name: &str| {
+            format!("[CHAPTER]\nTIMEBASE=1/1\nSTART={start}\nEND={end}\ntitle={name}\n")
+        };
+        let parts = [part(0, 27, "One"), part(27, 30, name)].concat();
+        std::fs::write(&about, format!(";FFMETADATA1\n{parts}")).unwrap();
+        let mut ffmpeg = Command::new("ffmpeg");
+        ffmpeg.args(["-v", "error", "-i", &clip(30), "-i"]).arg(&about);
+        ffmpeg.args(["-map_chapters", "1", "-c", "copy"]).arg(&film);
+        assert!(ffmpeg.status().unwrap().success());
+        for no_color in ["", "1"] {
+            let env = [("NO_COLOR", no_color)];
+            let film = args(&[film.to_str().unwrap()]);
+            let mut t = Term::spawn(&format!("scripts-{i}-{no_color}"), true, &film, Stdio::null(), &env);
+            assert!(t.playing(PATIENCE), "{}", t.stderr());
+            t.send(b" ");
+            for cols in [60, 100, 101] {
+                t.resize(cols, 30);
+                t.see("the timeline", |s| s[29].contains("PAUSE") && s[28].contains("One"));
+            }
+            t.send(b"q");
+            assert_eq!(t.wait_exit(PATIENCE), Some(0), "{}", t.stderr());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_title_in_a_list_keeps_its_secrets() {
+    let dir = scratch("list-title");
+    let list = dir.join("list.m3u");
+    let secret = "http://u:hidden@h.io/film?key=hidden";
+    let body = format!(
+        "{}\n#EXTINF:-1,{secret}\n{}\n#EXTINF:-1,{secret}\n{secret}\n",
+        clip(6),
+        clip(30)
+    );
+    std::fs::write(&list, format!("#EXTM3U\n{body}")).unwrap();
+    let mut t = paused("list-title-tty", &[list.to_str().unwrap()], 120, 40);
+    t.send(b"e");
+    let screen = t.see("the list", |s| s.iter().filter(|r| r.contains("h.io")).count() > 1);
+    assert!(!screen.concat().contains("hidden"), "{}", screen.join("\n"));
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
@@ -4641,11 +4787,11 @@ fn the_wheel_reaches_both_ends_of_a_panel() {
         t.send(wheel(65).as_bytes());
         std::thread::sleep(Duration::from_millis(15));
     }
-    t.sees("Fill terminal");
+    t.sees("Fill the terminal");
     // The focus came along, so the keyboard goes on from what is visible.
-    t.send(b"k");
+    t.send(b"j");
     std::thread::sleep(Duration::from_millis(100));
-    t.sees("Fill terminal");
+    t.sees("Fill the terminal");
     t.send(wheel(64).repeat(30).as_bytes());
     let back = t.see("the first heading", |s| s.iter().any(|r| r.contains("Subtitles")));
     assert!(
@@ -4752,8 +4898,8 @@ fn captions_a_caller_supplies_are_listed_once() {
     let wait = Duration::from_secs(5);
     assert!(t.playing(wait));
     t.send(b" t");
-    let screen = t.sees("Primary");
-    assert_eq!(screen.iter().filter(|r| r.ends_with(" file")).count(), 1, "{screen:?}");
+    let screen = t.sees("Primary (EN).srt");
+    assert_eq!(screen.iter().filter(|r| r.ends_with(".srt")).count(), 1, "{screen:?}");
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
     // Without a caller's list, captions beside the file still load.
@@ -4836,6 +4982,79 @@ fn a_key_before_the_media_opens_says_so() {
     wait_for_trace(&t.trace, "say Waiting for media", 2);
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
+}
+
+#[test]
+fn a_film_without_an_end_plays_like_one_of_unknown_length() {
+    let dir = scratch("endless");
+    let film = dir.join("film.mkv");
+    let mut bytes = std::fs::read(clip(30)).unwrap();
+    // The Duration element of a Matroska file and its eight bytes.
+    let at = bytes.windows(3).position(|w| w == [0x44, 0x89, 0x88]).unwrap() + 3;
+    bytes[at..at + 8].copy_from_slice(&f64::INFINITY.to_be_bytes());
+    std::fs::write(&film, bytes).unwrap();
+    let mut t = Term::spawn(
+        "endless-tty",
+        true,
+        &args(&[film.to_str().unwrap()]),
+        Stdio::null(),
+        &[],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    t.send(b" p50%lGiv");
+    wait_for_trace(&t.trace, "say ", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0), "{}", t.output());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_stream_that_breaks_off_did_not_end() {
+    use std::io::BufRead;
+    let film = std::fs::read(clip(30)).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = format!("http://{}/film.mkv", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+            let head: Vec<String> = lines.map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+            let later = |l: &String| l.to_lowercase().starts_with("range:") && !l.contains("bytes=0-");
+            let _ = if head.iter().any(later) {
+                stream.write_all(b"HTTP/1.1 500 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", film.len());
+                stream.write_all(&[head.as_bytes(), &film[..film.len() / 10]].concat())
+            };
+        }
+    });
+    let dir = scratch("torn");
+    let (session, result) = manifest(&dir, &source, "", None);
+    let session = ["--session", session.to_str().unwrap()];
+    let mut t = Term::spawn("torn-tty", true, &session, Stdio::null(), &[]);
+    assert_eq!(t.wait_exit(Duration::from_secs(15)), Some(1));
+    let ended: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
+    assert_eq!(ended["reason"], "error", "{ended}");
+    assert!(ended["position"].as_f64().unwrap() > 1.0, "{ended}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_list_on_a_server_opens_no_port_here() {
+    let dir = scratch("ports");
+    let (base, _) = serve(dir.clone());
+    let port = |i: u16| 47600 + (std::process::id() % 100) as u16 * 10 + i;
+    let waiting = [
+        format!("srt://127.0.0.1:{}?mode=listener", port(0)),
+        format!("udp://127.0.0.1:{}", port(1)),
+        format!("rist://@127.0.0.1:{}", port(2)),
+    ];
+    std::fs::write(dir.join("list.m3u"), format!("#EXTM3U\n{}\n", waiting.join("\n"))).unwrap();
+    let list = format!("{base}/list.m3u");
+    let mut t = Term::spawn("ports-tty", true, &args(&[&list]), Stdio::null(), &[]);
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1), "{}", t.output());
+    wait_for_trace(&t.trace, "refused ", 3);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

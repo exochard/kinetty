@@ -437,6 +437,7 @@ dependencies = [
  "signal-hook 0.4.5",
  "toml",
  "toml_edit",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

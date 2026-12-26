@@ -73,7 +73,7 @@ pub const GROUPS: &[&str] = &[
     "Dialogue",
     "Marks and loops",
     "Chapters and playlist",
-    "Panels",
+    "Panels and window",
 ];
 
 /// The registry. Order is the order within each part of the help screen.
@@ -394,7 +394,7 @@ impl ActionId {
             Dialogue | Search | MatchNext | MatchPrev | Replay => "Dialogue",
             Mark | Jump | Loop | CopyTime | CopyRange => "Marks and loops",
             ChapterPrev | ChapterNext | Previous | Next | Skip | Episodes => "Chapters and playlist",
-            Tracks | Settings | Stats | Help | Command | Repeat | FullTerminal | Back | Quit => "Panels",
+            Tracks | Settings | Stats | Help | Command | Repeat | FullTerminal | Back | Quit => "Panels and window",
         }
     }
 

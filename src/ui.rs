@@ -16,7 +16,7 @@ use crate::config::{Color, Controls, Glyphs, Palette, Rgb, TimeFormat, mix};
 use crate::engine::{Slot, TrackKind};
 use crate::kitty::Placement;
 use crate::term::Size;
-use crate::text::{clock, fit, width};
+use crate::text::{clock, fit, letters, width};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
@@ -67,10 +67,12 @@ pub enum Role {
     Waits,
     /// The line between the picture and a panel.
     Edge,
-    /// The ruler: its cells, a line a search found, the letter of a mark or the
-    /// line under the cursor, and the play head.
+    /// The ruler: its cells, a line a search found, the same under a letter,
+    /// the line under the cursor, the letter of a mark, and the play head.
     Ruler(Part),
     Found(Part),
+    FoundUnder(Part),
+    Chosen(Part),
     Mark,
     Head,
 }
@@ -92,8 +94,11 @@ pub struct Layout {
     /// Video rectangle in pixels: x, y, width, height.
     pub video_px: (u32, u32, u32, u32),
     pub bar: Option<Rect>,
-    pub hover_tip: Option<Rect>,
+    /// The time over the ruler, and the column it is for.
+    pub hover_tip: Option<(Rect, u16)>,
     controls_top: Option<u32>,
+    /// Where the picture over that time begins.
+    preview_top: Option<u32>,
     pub menu: Option<Rect>,
     /// First visible row of the open panel, and how many it has room for.
     pub menu_first: usize,
@@ -108,7 +113,9 @@ impl Layout {
     /// `free` is what it leaves below the text by itself, in the same measure.
     pub fn subtitle_position(&self, free: u32) -> u32 {
         let (_, y, _, height) = self.video_px;
-        let Some(top) = self.controls_top else { return 100 };
+        let Some(top) = self.preview_top.or(self.controls_top) else {
+            return 100;
+        };
         if height == 0 {
             return 100;
         }
@@ -310,13 +317,12 @@ fn prompt_spans(ed: &crate::command::Editor, cols: usize, ascii: bool, searching
     // Keep the insertion point visible, including after double-width text.
     let mut room = cols.saturating_sub(2);
     let mut start = before.len();
-    for (i, c) in before.char_indices().rev() {
-        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if w > room {
+    for (letter, wide) in letters(before).rev() {
+        if wide > room {
             break;
         }
-        room -= w;
-        start = i;
+        room -= wide;
+        start -= letter.len();
     }
     vec![
         ((if searching { "/" } else { ":" }).into(), Role::Accent),
@@ -417,11 +423,6 @@ fn status_note(app: &App, g: &Glyph) -> Option<Note> {
         };
         return Some(Note::new(text, Role::Accent));
     }
-    if let Some(p) = app.ui.precision.filter(|_| app.ui.message.is_none()) {
-        let at = crate::timeline::timestamp(p.cursor);
-        let keys = "h l move  j k zoom  , . frame  Enter seek  Esc back";
-        return Some(Note::new(own(g, format!("{at}  {}×   {keys}", p.zoom)), Role::Accent));
-    }
     let m = app.ui.message.as_ref()?;
     let role = match m.tone {
         // Without its colour an error stands out like a row under the cursor.
@@ -459,6 +460,25 @@ pub fn skip_offer(app: &App) -> Option<[String; 2]> {
 /// One row: the state, the clock, what plays, and what differs from normal.
 fn layout_status(app: &App, l: &mut Layout, t: f64, y: u16, note: Option<Note>, g: &Glyph) {
     let cols = app.ui.size.cols;
+    if let Some(p) = app.ui.precision.filter(|_| note.is_none()) {
+        // The status line belongs to the place that is looked for.
+        let mut spans = vec![(" SEEK  ".into(), Role::Mark)];
+        let at = crate::timeline::timestamp(p.cursor);
+        let of = clock(app.media.duration.unwrap_or(0.0));
+        spans.push((
+            format!(" {at}/{of}  zoom {}  ", own(g, format!("{}×", p.zoom))),
+            Role::Text,
+        ));
+        let used: usize = spans.iter().map(|(text, _)| width(text)).sum();
+        let keys = "h l move  j k zoom  , . frame  Enter seek  Esc back";
+        spans.extend(hint_spans(&fit(
+            keys,
+            usize::from(cols).saturating_sub(used + 1),
+            g.ell,
+        )));
+        push(&mut l.items, 0, y, spans, None, true);
+        return;
+    }
     let (state, tone) = if app.ui.waiting {
         ("WAIT", Role::Waits)
     } else if app.media.paused {
@@ -467,7 +487,7 @@ fn layout_status(app: &App, l: &mut Layout, t: f64, y: u16, note: Option<Note>, 
         ("PLAY", Role::Plays)
     };
     let pause = Some(Hit::Button(ActionId::TogglePause));
-    let mut x = push(&mut l.items, 0, y, vec![(format!(" {state} "), tone)], pause, true);
+    let mut x = push(&mut l.items, 0, y, vec![(format!(" {state:<5} "), tone)], pause, true);
     let time = match (app.media.can_seek(), app.media.duration) {
         (true, Some(d)) => {
             let (left, right) = time_label(app, t);
@@ -512,15 +532,19 @@ fn layout_status(app: &App, l: &mut Layout, t: f64, y: u16, note: Option<Note>, 
     }
     if app.media.tracks.iter().any(|t| t.kind == TrackKind::Sub) {
         let shown: Vec<String> = [Slot::Subtitles, Slot::Second].into_iter().filter_map(name).collect();
-        let text = if shown.is_empty() {
+        let mut text = if shown.is_empty() {
             "off".into()
         } else {
             shown.join("+")
         };
+        let delay = app.subtitle_delay();
+        if delay != 0.0 {
+            text += &format!(" {}", crate::text::seconds(delay));
+        }
         right.push((format!("subs {text}"), Role::Muted, tracks));
     }
-    // The time comes first, then a message or the title. What does not fit
-    // beside them goes: the languages, words of the offer, and for a message
+    // The time comes first, then the title, a part to skip and a message. What
+    // does not fit goes: the languages, words of the offer, and for a message
     // the rest. A long title makes do with half of the row.
     let title = app.display_title();
     let want = match &note {
@@ -528,27 +552,67 @@ fn layout_status(app: &App, l: &mut Layout, t: f64, y: u16, note: Option<Note>, 
         None => width(&title).min(usize::from(cols / 2)),
     };
     let wide = |right: &[(String, Role, Option<Hit>)]| right.iter().map(|(t, ..)| width(t) + 2).sum::<usize>();
-    let left = |offer: &str| usize::from(x) + if offer.is_empty() { 0 } else { width(offer) + 2 };
+    let chip = |offer: &str| if offer.is_empty() { 0 } else { width(offer) + 2 };
     let [mut offer, short] = skip_offer(app).map_or([String::new(), String::new()], |words| {
         words.map(|text| format!(" {text} "))
     });
-    // Two cells between the title and what stands at the right.
+    // Two cells before what stands at the right.
     let apart = |right: &[_]| if right.is_empty() { 0 } else { 2 };
-    let fits =
-        |right: &[_], offer: &str, more: usize| left(offer) + more + apart(right) + wide(right) <= usize::from(cols);
+    let fits = |right: &[_], offer: &str, more: usize| {
+        usize::from(x) + more + chip(offer) + apart(right) + wide(right) <= usize::from(cols)
+    };
+    // One that has no room even alone takes none from the others.
+    if !fits(&[], &short, if note.is_some() { want } else { 0 }) {
+        offer.clear();
+    }
     while right.len() > states && !fits(&right, &offer, want) {
         right.pop();
     }
-    if !fits(&right, &offer, want) {
+    if !offer.is_empty() && !fits(&right, &offer, want) {
         offer = short;
     }
     let must = if note.is_some() { want } else { 0 };
     while !fits(&right, &offer, must) && right.pop().is_some() {}
-    if app.ui.precision.is_some() {
-        // The keys of the precise seek need the row.
-        right.clear();
+    let mut rx = cols - wide(&right) as u16;
+    let room = usize::from(rx.saturating_sub(x)).saturating_sub(apart(&right) + chip(&offer));
+    let waits = || Note {
+        short: Some(waits_for(app).into()),
+        ..Note::new(waits_for(app).into(), Role::Warning)
+    };
+    let note = note.or_else(|| app.ui.waiting.then(waits));
+    // The title keeps enough of itself to be known by.
+    const SOME: usize = 8;
+    let (name, note) = match note {
+        Some(note) => {
+            let beside = |text: &str| room.checked_sub(width(text) + 3).filter(|_| !title.is_empty());
+            let whole = beside(&note.text).filter(|left| *left >= width(&title));
+            let short = note.short.as_ref().and_then(|text| Some((text, beside(text)?)));
+            match (whole, short.filter(|(_, left)| *left >= SOME)) {
+                (Some(_), _) => (title, Some((note.text, note.role))),
+                (None, Some((text, left))) => (fit(&title, left, g.ell), Some((text.clone(), note.role))),
+                _ => (String::new(), Some((fit(&note.text, room, g.ell), note.role))),
+            }
+        }
+        None => {
+            let chapter = app.current_chapter_title(t);
+            let chapter = chapter.filter(|c| l.bar.is_none() && room > width(&title) + width(c) + 3);
+            let title = chapter.map_or(title.clone(), |c| format!("{title}  {c}"));
+            (
+                if room < 6 {
+                    String::new()
+                } else {
+                    fit(&title, room, g.ell)
+                },
+                None,
+            )
+        }
+    };
+    if !name.is_empty() {
+        let role = if note.is_some() { Role::Muted } else { Role::Text };
+        let gap = if note.is_some() && offer.is_empty() { 3 } else { 2 };
+        x = push(&mut l.items, x, y, vec![(name, role)], None, true) + gap;
     }
-    if !offer.is_empty() && fits(&right, &offer, must) && app.ui.precision.is_none() {
+    if !offer.is_empty() {
         x = push(
             &mut l.items,
             x,
@@ -558,37 +622,8 @@ fn layout_status(app: &App, l: &mut Layout, t: f64, y: u16, note: Option<Note>, 
             true,
         ) + 2;
     }
-    let mut rx = cols - wide(&right) as u16;
-    let room = usize::from(rx.saturating_sub(x)).saturating_sub(apart(&right));
-    if room >= 6 {
-        let waits = || Note::new(waits_for(app).into(), Role::Warning);
-        let note = note.or_else(|| app.ui.waiting.then(waits));
-        // The title keeps enough of itself to be known by.
-        const SOME: usize = 8;
-        let spans = match note {
-            Some(note) => {
-                let beside = |text: &str| room.checked_sub(width(text) + 3).filter(|_| !title.is_empty());
-                let whole = beside(&note.text).filter(|left| *left >= width(&title));
-                let short = note.short.as_ref().and_then(|text| Some((text, beside(text)?)));
-                let short = short.filter(|(_, left)| *left >= SOME);
-                match (whole, short) {
-                    _ if app.ui.precision.is_some() => vec![(fit(&note.text, room, g.ell), note.role)],
-                    (Some(_), _) => vec![(title + "   ", Role::Muted), (note.text, note.role)],
-                    (None, Some((text, left))) => vec![
-                        (fit(&title, left, g.ell) + "   ", Role::Muted),
-                        (text.clone(), note.role),
-                    ],
-                    _ => vec![(fit(&note.text, room, g.ell), note.role)],
-                }
-            }
-            None => {
-                let chapter = app.current_chapter_title(t);
-                let chapter = chapter.filter(|c| l.bar.is_none() && room > width(&title) + width(c) + 3);
-                let title = chapter.map_or(title.clone(), |c| format!("{title}  {c}"));
-                vec![(fit(&title, room, g.ell), Role::Text)]
-            }
-        };
-        push(&mut l.items, x, y, spans, None, true);
+    if let Some(note) = note.filter(|(text, _)| !text.is_empty()) {
+        push(&mut l.items, x, y, vec![note], None, true);
     }
     for (text, role, hit) in right {
         rx = push(&mut l.items, rx, y, vec![(text, role)], hit, true) + 2;
@@ -638,23 +673,34 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, y: u16,
     }
 }
 
-/// Time and chapter under the pointer, above the ruler.
+/// Time and chapter above the ruler, for the pointer or a precise seek.
 fn layout_tip(app: &App, l: &mut Layout, bar: Rect) {
-    let Some((hc, hr)) = app.ui.hover.filter(|(_, row)| *row == bar.y && bar.y > 0) else {
+    if bar.y == 0 {
         return;
+    }
+    let (col, at) = if let Some((p, d)) = app.ui.precision.zip(app.media.duration) {
+        let (start, span) = p.window(d);
+        let col = crate::timeline::column_at(p.cursor - start, bar.width.into(), span);
+        (col as u16, p.cursor)
+    } else {
+        let Some((col, _)) = app.ui.hover.filter(|(_, row)| *row == bar.y) else {
+            return;
+        };
+        let Some(under) = l.time_at(col, app.media.duration) else {
+            return;
+        };
+        (col, app.ui.scrub.map_or(under, |s| s.target))
     };
-    let Some(under) = l.time_at(hc, app.media.duration).filter(|_| hr == bar.y) else {
-        return;
-    };
-    let at = app.ui.precision.map(|p| p.cursor);
-    let at = at.or_else(|| app.ui.scrub.map(|s| s.target)).unwrap_or(under);
     let mut spans = vec![(format!(" {} ", clock(at)), Role::RowAccent)];
     if let Some(ch) = app.current_chapter_title(at) {
         spans.push((format!("{ch} "), Role::Row));
     }
     let w = (spans.iter().map(|(t, _)| width(t) as u16).sum::<u16>()).min(bar.width);
-    let r = Rect::new(hc.saturating_sub(w / 2).min(bar.width - w), bar.y - 1, w, 1);
-    l.hover_tip = Some(r);
+    let r = Rect::new(col.saturating_sub(w / 2).min(bar.width - w), bar.y - 1, w, 1);
+    l.hover_tip = Some((r, col));
+    if app.ui.thumb_asked.is_some() {
+        l.preview_top = preview_y(app.ui.size, r, thumb_size(app).1);
+    }
     l.items.push(Item {
         rect: r,
         spans,
@@ -742,70 +788,87 @@ fn ruler_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Spans {
     if parts.is_empty() {
         parts = app.skip_ranges().iter().map(|s| (s.start, s.kind.clone())).collect();
     }
-    // Where each cell counts, for the lines of a list or a precise seek, the
-    // names make way.
     let list = app.ui.menus.last().filter(|m| m.kind == MenuKind::Dialogue);
-    let named = list.is_none() && app.ui.precision.is_none();
-    let mut letters = vec![false; w];
+    let delay = app.subtitle_delay();
+    let line = |i: usize| Some(app.nav.cue(i)?.start + delay).filter(|at| inside(*at));
+    let chosen = list.and_then(|m| line(m.cursor)).map(col_of);
+    // What has a cell of its own: the play head pushes a name ahead of it.
+    let mut taken: Vec<usize> = marks.iter().map(|(at, _)| *at).chain([head]).chain(chosen).collect();
+    let mut named = vec![false; w];
+    // A precise seek shows a part of the film; its ends say which.
+    if app.ui.precision.is_some_and(|p| p.zoom > 1.0) {
+        let (from, to) = (clock(start), clock(start + d));
+        for (at, text) in [(1, &from), (w.saturating_sub(to.len() + 1), &to)] {
+            let own = at..at + text.len();
+            if own.end >= w || taken.iter().any(|i| own.contains(i)) {
+                continue;
+            }
+            for (i, c) in own.clone().zip(text.chars()) {
+                cells[i].0 = c.into();
+            }
+            named[own.clone()].fill(true);
+            taken.extend(own);
+        }
+    }
     for (i, (from, title)) in parts.iter().enumerate() {
         if !inside(*from) && parts.get(i + 1).is_none_or(|(next, _)| *next <= start) {
             continue;
         }
         let first = col_of(from.max(start));
         let end = parts.get(i + 1).map_or(w, |(next, _)| col_of(*next));
-        if first > 0 {
+        if first > 0 && !named[first] {
             cells[first].0 = g.chapter.into();
         }
         let title = crate::text::clean(title);
-        let gap = gap(first + 1, end, &marks, width(&title));
-        let Some((mut at, room)) = gap.filter(|(_, room)| named && *room >= 3) else {
+        // Less than a few letters says nothing.
+        let name = width(&title);
+        if name == 0 {
             continue;
-        };
+        }
+        let gap = gap(first + 1, end, &taken, name).filter(|(_, room)| *room >= name.clamp(1, 5));
+        let Some((mut at, room)) = gap else { continue };
         // A line comes no closer than a space.
         if at != first + 1 || first == 0 {
             cells[at - 1].0 = " ".into();
         }
-        for c in fit(&title, room, g.ell).chars() {
-            let wide = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-            if wide == 0 {
-                continue;
-            }
-            cells[at].0 = c.into();
-            // The second cell of a wide character belongs to the first.
+        for (letter, wide) in letters(&fit(&title, room, g.ell)).filter(|(_, wide)| *wide > 0) {
+            cells[at].0 = letter.into();
+            // The second cell of a wide letter belongs to the first.
             for cell in &mut cells[at + 1..at + wide] {
                 cell.0.clear();
             }
-            letters[at..at + wide].fill(true);
+            named[at..at + wide].fill(true);
             at += wide;
         }
-        if app.ui.no_color && letters[at - 1] {
+        if app.ui.no_color && named[at - 1] {
             cells[at].0 = " ".into();
         }
     }
-    let delay = app.subtitle_delay();
-    let line = |i: usize| Some(app.nav.cue(i)?.start + delay).filter(|at| inside(*at));
     if list.is_some() && !app.nav.query.is_empty() {
         for i in (0..app.nav.matches.len()).filter_map(line).map(col_of) {
-            if let Role::Ruler(part) = cells[i].1 {
-                cells[i] = (g.line.into(), Role::Found(part));
+            match cells[i].1 {
+                Role::Ruler(part) if named[i] => cells[i].1 = Role::FoundUnder(part),
+                Role::Ruler(part) => cells[i] = (g.line.into(), Role::Found(part)),
+                _ => {}
             }
         }
     }
-    let chosen = list.and_then(|m| line(m.cursor)).map(|at| (col_of(at), g.chosen));
-    for (i, sign) in marks.into_iter().chain(chosen) {
+    if let Some(i) = chosen
+        && let Role::Ruler(part) | Role::Found(part) = cells[i].1
+    {
+        cells[i] = (g.chosen.into(), Role::Chosen(part));
+    }
+    for (i, sign) in marks {
         cells[i] = (sign.into(), Role::Mark);
     }
-    // Within a name the end of the filled cells is the play head. A mark keeps
-    // its letter under it.
-    if !letters[head] {
-        let marked = cells[head].1 == Role::Mark;
-        cells[head] = match (marked, app.ui.no_color) {
-            (true, true) => cells[head].clone(),
-            (true, false) => (cells[head].0.clone(), Role::Head),
-            (false, true) => (g.head.into(), Role::Head),
-            (false, false) => (" ".into(), Role::Head),
-        };
-    }
+    // A mark keeps its letter under the play head.
+    let marked = cells[head].1 == Role::Mark;
+    cells[head] = match (marked, app.ui.no_color) {
+        (true, true) => cells[head].clone(),
+        (true, false) => (cells[head].0.clone(), Role::Head),
+        (false, true) => (g.head.into(), Role::Head),
+        (false, false) => (" ".into(), Role::Head),
+    };
     // Merge equal neighbours into spans.
     let mut out: Vec<(String, Role)> = Vec::new();
     for (text, role) in cells {
@@ -818,10 +881,10 @@ fn ruler_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Spans {
 }
 
 /// Where a name goes between two columns, and the room there: before, between
-/// or after the marks. The first place that holds all of it, or the widest.
-fn gap(first: usize, end: usize, marks: &[(usize, char)], name: usize) -> Option<(usize, usize)> {
-    let mut stops: Vec<usize> = marks.iter().map(|(at, _)| *at).collect();
-    stops.retain(|at| (first..end).contains(at));
+/// or after the cells already taken. The first place that holds all of it, or
+/// the widest.
+fn gap(first: usize, end: usize, taken: &[usize], name: usize) -> Option<(usize, usize)> {
+    let mut stops: Vec<usize> = taken.iter().copied().filter(|at| (first..end).contains(at)).collect();
     stops.sort_unstable();
     let mut from = first;
     let mut gaps: Vec<(usize, usize)> = Vec::new();
@@ -922,12 +985,11 @@ fn pressed(app: &App, id: ActionId) -> String {
 
 /// A track, and what tells it from another in the same language.
 fn from_where(t: &crate::engine::Track) -> String {
-    let kind = match (t.pictures(), t.external) {
-        (true, _) => " · pictures",
-        (_, true) => " · file",
-        _ => "",
-    };
-    t.label() + kind
+    match (t.pictures(), t.file.as_str()) {
+        (true, _) => t.label() + " · pictures",
+        (_, file) if file.is_empty() || file == t.title => t.label(),
+        (_, file) => format!("{} · {file}", t.label()),
+    }
 }
 
 pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
@@ -1056,6 +1118,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                     .unwrap_or_else(|| "auto".into());
                 rows.push(row("Quality", cur + " ›", RowAction::Quality, false));
             }
+            rows.push(row("Playback inspector", "›", RowAction::Stats, false));
             for kind in ["opening", "ending"] {
                 let label = if kind == "opening" {
                     "Skip openings"
@@ -1077,7 +1140,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 false,
             ));
             rows.push(row(
-                "Characters",
+                "Drawing characters",
                 if s.ui.glyphs == Glyphs::Unicode {
                     "unicode"
                 } else {
@@ -1103,12 +1166,11 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 true,
             ));
             rows.push(row(
-                "Fill terminal",
+                "Fill the terminal",
                 on(app.ui.full_terminal),
                 RowAction::FullTerminal,
                 true,
             ));
-            rows.push(row("Playback inspector", "›", RowAction::Stats, false));
             rows
         }
         MenuKind::Quality => app
@@ -1136,6 +1198,10 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 }
                 if *group == ActionId::Dialogue.group() {
                     rows.push(row("=", "Sync subtitles to the chosen line", RowAction::None, false));
+                }
+                if *group == ActionId::ChapterNext.group() {
+                    rows.push(row("J / K", "Reorder the open playlist", RowAction::None, false));
+                    rows.push(row("d", "Remove from the open playlist", RowAction::None, false));
                 }
                 if *group == ActionId::Command.group() {
                     rows.push(row("Ctrl-R", "Search command history", RowAction::None, false));
@@ -1186,14 +1252,14 @@ fn menu_words(app: &App, menu: &crate::app::Menu) -> (&'static str, String, &'st
     match menu.kind {
         MenuKind::Dialogue => {
             let count = match (menu.shift, app.nav.matches.len()) {
-                (Some(shift), _) => format!("delay {}", crate::text::seconds(shift)),
+                (Some(shift), _) => format!("sync {}?", crate::text::seconds(shift)),
                 (None, 0) => String::new(),
                 (None, n) => format!("{} of {n}", menu.cursor + 1),
             };
             let keys = if app.ui.searching && app.ui.prompt.is_some() {
                 "Enter keep  Esc back"
             } else if menu.shift.is_some() {
-                "= apply  j k cancel  h close"
+                "= apply  Esc cancel"
             } else {
                 "= sync subtitles  / search  l play  h close"
             };
@@ -1278,12 +1344,12 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
             lines.push(String::new());
         }
         // Languages without spaces, and long words, break anywhere.
-        for c in word.chars() {
+        for (letter, wide) in letters(word) {
             let line = lines.last_mut().expect("starts with one line");
-            if width(line) + unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) > w && !line.is_empty() {
-                lines.push(c.into());
+            if width(line) + wide > w && !line.is_empty() {
+                lines.push(letter.into());
             } else {
-                line.push(c);
+                line.push_str(letter);
             }
         }
     }
@@ -1382,7 +1448,7 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
     let (x, w) = (pane.x, pane.width);
     let (title, count, mut keys) = menu_words(app, menu);
     let title = fit(title, w.saturating_sub(2).into(), g.ell);
-    let hints = pane.height >= 6;
+    let hints = pane.height >= 6 || usize::from(pane.height) >= rows.len() + 3;
     let mut body = usize::from(pane.height) - 1 - usize::from(hints);
     // The keys at the foot keep a row apart from a list that goes on.
     if pane.height >= 12 && (dialogue || rows.len() > body) {
@@ -1559,17 +1625,18 @@ fn preview_size(width: u32, height: u32, aspect: f64) -> (u32, u32) {
     (w.max(4), h.round().max(2.0) as u32)
 }
 
-/// Where a preview goes: centred over the pointer, above the hover tip.
+/// Where a preview goes: centred over its place on the ruler, above the time.
 pub fn thumb_place(app: &App, w: u32, h: u32) -> Option<Placement> {
     let s = app.ui.size;
-    let tip = app.ui.layout.hover_tip?;
-    let (hc, _) = app.ui.hover?;
-    let (cw, ch) = (s.cell_w(), s.cell_h());
-    let center = u32::from(hc) * cw + cw / 2;
+    let (tip, col) = app.ui.layout.hover_tip?;
+    let cw = s.cell_w();
+    let center = u32::from(col) * cw + cw / 2;
     let x = center.saturating_sub(w / 2).min(s.px_w.saturating_sub(w));
-    let bottom = u32::from(tip.y) * ch;
-    let y = bottom.checked_sub(h + ch / 3)?;
-    Some(pixel_place(s, x, y))
+    Some(pixel_place(s, x, preview_y(s, tip, h)?))
+}
+
+fn preview_y(s: Size, tip: Rect, h: u32) -> Option<u32> {
+    (u32::from(tip.y) * s.cell_h()).checked_sub(h + s.cell_h() / 3)
 }
 
 fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
@@ -1587,7 +1654,9 @@ fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
             | Role::Heading
             | Role::Head
             | Role::Found(_)
+            | Role::Chosen(_)
             | Role::Ruler(Part::Played) => plain.add_modifier(Modifier::BOLD),
+            Role::FoundUnder(_) => plain.add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             Role::Text | Role::Muted | Role::Plays | Role::Edge | Role::Ruler(_) | Role::Swatch(_) | Role::Matte => {
                 plain
             }
@@ -1606,7 +1675,7 @@ fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
         Part::Played => mix(p.accent, p.panel, 3, 8),
         Part::Buffered => mix(p.muted, p.panel, 1, 4),
         Part::Rest => mix(p.muted, p.panel, 1, 9),
-        Part::Loop => mix(p.accent, p.text, 1, 2),
+        Part::Loop => mix(p.accent, p.panel, 5, 8),
     };
     match role {
         Role::Swatch(Color::Rgb(r, g, b)) => base([r, g, b]),
@@ -1626,8 +1695,9 @@ fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
         Role::RowDanger => on(p.danger, p.row),
         Role::RowMatch => on(p.accent, p.row).add_modifier(Modifier::UNDERLINED),
         Role::Ruler(Part::Rest) => on(p.muted, ruler(Part::Rest)),
-        Role::Ruler(Part::Loop) | Role::Found(Part::Loop) => on(p.panel, ruler(Part::Loop)),
         Role::Ruler(part) | Role::Found(part) => on(p.text, ruler(part)),
+        Role::FoundUnder(part) => on(p.text, ruler(part)).add_modifier(Modifier::UNDERLINED),
+        Role::Chosen(part) => on(p.accent, ruler(part)).add_modifier(Modifier::BOLD),
         Role::Mark => on(p.panel, p.accent).add_modifier(Modifier::BOLD),
         Role::Head => on(p.panel, p.text),
     }

@@ -20,7 +20,7 @@ use crate::command::{self, ChapterPick, Command, Editor, Panel, SeekTarget, Trac
 use crate::config::{self, Controls, Settings};
 use crate::cues::Transcript;
 use crate::dialogue::{Source, Then};
-use crate::engine::{Chapter, Engine, EngineEvent, Prop, Slot, Track, TrackKind};
+use crate::engine::{Chapter, Engine, EngineEvent, Prop, Slot, Track, TrackKind, lasting};
 use crate::input::{Heard, Input, Listener};
 use crate::kitty::{self, Frame, FramePixels};
 use crate::link::Link;
@@ -400,6 +400,8 @@ pub struct App {
     end: Option<(EndKind, Option<String>)>,
     last_progress: Option<Instant>,
     last_error: Option<String>,
+    /// What broke the transfer of the open item. mpv may go on without it.
+    torn: Option<String>,
     /// Why the item that is ending was never opened.
     refused: Option<String>,
     engine: Arc<crate::mpv::Mpv>,
@@ -506,6 +508,10 @@ struct Unconfirmed {
     id: u64,
     apply: Box<dyn FnOnce(&mut Settings)>,
 }
+
+/// How far from its end an item stops that lost its stream. Many end a little
+/// before the length they give.
+const EARLY: f64 = 10.0;
 
 /// How long an error stays, unless a key comes first.
 const ERROR_SECS: u64 = 6;
@@ -767,7 +773,7 @@ pub fn run(
     pictures.iter().for_each(Saving::give_up);
     let mut unsaved: Vec<String> = app.ctx.store.iter().map(|_| queue.into()).collect();
     unsaved.extend((!app.unconfirmed.is_empty()).then(|| setting.into()));
-    unsaved.extend(pictures.iter().map(|p| p.name.clone()));
+    unsaved.extend(pictures.iter().map(|p| p.whole.clone()));
     *last.lock().unwrap_or_else(|e| e.into_inner()) = Last {
         outcome: outcome.clone(),
         store: None,
@@ -808,7 +814,7 @@ pub fn run(
     renderer.shutdown();
     // One that waited for the renderer has its answer now.
     for picture in pictures {
-        let name = picture.name.clone();
+        let name = picture.whole.clone();
         settled(&name, picture.end().err().map(|_| format!("not saved: {name}")));
     }
     // The answers still to come are the player's, not the shell's.
@@ -1183,6 +1189,7 @@ impl App {
             end: None,
             last_progress: None,
             last_error: None,
+            torn: None,
             refused: None,
             engine,
             next_request: 1,
@@ -1489,7 +1496,12 @@ impl App {
                 self.skipped.resize(ranges.len(), false);
             }
             if entered != Some(active.index) && (!wanted || self.skipped[active.index]) {
-                dirty |= self.offer_skip();
+                // Without controls it is a message, and waits for the one there is.
+                if self.settings.ui.controls == Controls::Hidden && self.ui.message.is_some() {
+                    self.offered = entered;
+                } else {
+                    dirty |= self.offer_skip();
+                }
             }
             // A stream that cannot seek is left alone; the range stays open in case it can later.
             if wanted
@@ -1514,7 +1526,7 @@ impl App {
                 outcome: self.outcome(),
                 store: self.ctx.store.clone().map(|store| (store, self.nav.marks.clone())),
                 news: Vec::new(),
-                unsaved: self.saving.iter().map(|p| p.name.clone()).collect(),
+                unsaved: self.saving.iter().map(|p| p.whole.clone()).collect(),
                 parts: self.saving.iter().map(|p| p.part.clone()).collect(),
             };
             *self.last.lock().unwrap_or_else(|e| e.into_inner()) = last;
@@ -1769,6 +1781,7 @@ impl App {
                 false
             }
             EngineEvent::Starting => {
+                self.torn = None;
                 self.aside = None;
                 self.media.opening = Some(Instant::now());
                 self.replaying = None;
@@ -1813,7 +1826,7 @@ impl App {
                     // Cover art plays at one frame a second or less.
                     .filter(|frame| *frame <= 0.25);
                 if let Some(length) = self.engine.property("duration").and_then(|d| d.parse().ok()) {
-                    self.media.duration = Some(length).filter(|d| *d > 0.0);
+                    self.media.duration = Some(length).filter(lasting);
                 }
                 self.skipped.iter_mut().for_each(|s| *s = false);
                 // The film does not wait for a server that keeps them.
@@ -1843,6 +1856,13 @@ impl App {
                 true
             }
             EngineEvent::EndFile(reason, item) => {
+                // To mpv a stream that breaks off has come to its end.
+                let left = self.media.duration.zip(self.media.time).map(|(end, now)| end - now);
+                let early = matches!(reason, EndReason::Eof) && left.is_some_and(|left| left > EARLY);
+                let reason = match self.torn.take().filter(|_| early) {
+                    Some(why) => EndReason::Error(why),
+                    None => reason,
+                };
                 if let Some(store) = &mut self.ctx.store {
                     let pos = if matches!(reason, EndReason::Eof) {
                         None
@@ -1856,11 +1876,13 @@ impl App {
                 }
                 match reason {
                     EndReason::Error(e) | EndReason::NotOpened(e) => {
-                        self.media.failed.insert(item, e.clone());
+                        let refused = self.refused.take();
+                        let why = refused.as_ref().map_or(e.as_str(), |_| "not a media file");
+                        self.media.failed.insert(item, why.into());
                         // Among others the item needs its name: the next one is on the screen by now.
                         let items = playlist::read(&self.engine).unwrap_or_default();
                         let label = items.iter().find(|i| i.id == item).filter(|_| items.len() > 1);
-                        let msg = match (self.refused.take(), label) {
+                        let msg = match (refused, label) {
                             (Some(refused), _) => refused,
                             (_, Some(Item { label, .. })) => format!("{label} did not play: {e}"),
                             _ => format!("Playback failed: {e}"),
@@ -1911,6 +1933,10 @@ impl App {
                 let refused_seek = ["Cannot seek in this stream", "--force-seekable"];
                 if line.contains("error") && !refused_seek.iter().any(|s| line.contains(s)) {
                     self.last_error = Some(crate::text::redact(&line));
+                }
+                let broken = |from: &str| line.strip_prefix(from).filter(|_| opening::network(&self.media.path));
+                if let Some(why) = broken("[curl] error: ").or_else(|| broken("[ffmpeg] error: ")) {
+                    self.torn = Some(crate::text::redact(why));
                 }
                 false
             }
@@ -2284,7 +2310,7 @@ impl App {
         let from = if whole { f64::MIN } else { self.nav.heard.0 };
         let beginning = known.first().filter(|t| whole && *t <= now);
         if let Some(t) = known.back(now, lines, from).or(beginning) {
-            let t = t + self.subtitle_delay();
+            let t = (t + self.subtitle_delay()).max(0.0);
             if self.move_to(t, Motion::Automatic, None).is_some() {
                 self.play_again(t);
             }
@@ -2326,19 +2352,25 @@ impl App {
         let file = Some(&self.media.path).filter(|p| **p != "-" && !p.contains("://"));
         let stem = file.and_then(|p| Some(crate::text::to_path(p).file_stem()?.to_string_lossy().into_owned()));
         let film = self.ctx.title.clone().or(stem).unwrap_or_else(|| self.display_title());
-        crate::save::target(typed, &film, self.media.time.unwrap_or(0.0), over)
+        crate::save::target(typed, &film, self.media.time.unwrap_or(0.0), over, self.path_room())
+    }
+
+    /// How much of a path a message shows: there are words beside it.
+    fn path_room(&self) -> usize {
+        usize::from(self.ui.size.cols).saturating_sub(70).max(24)
     }
 
     fn save_picture(&mut self, typed: &str, over: bool, renderer: &Renderer) -> Result<(), String> {
         let file = self.picture_file(typed, over)?;
         let shown = |v: Option<f64>| v.unwrap_or_default();
+        let name = crate::save::shown(&file, self.path_room());
         let (mut width, mut height) = render::still_size(shown(self.media.width), shown(self.media.height));
         if self.media.turned {
             std::mem::swap(&mut width, &mut height);
         }
         let tx = self.previews.tx.clone();
         let wake = move || drop(tx.send(AppEvent::PictureSaved));
-        let picture = Saving::start(file, over, width, renderer.still((width, height)), wake);
+        let picture = Saving::start(file, name, over, width, renderer.still((width, height)), wake);
         let picture = picture.map_err(|e| e.to_string())?;
         self.say_on(format!("Saving {}", picture.name));
         self.saving.push(picture);
@@ -2530,7 +2562,8 @@ impl App {
             return;
         }
         self.ui.prompt = None;
-        self.ui.message.take_if(|m| m.tone == Tone::Error);
+        let soon = Instant::now() + Duration::from_secs(ERROR_SECS);
+        self.ui.message.take_if(|m| m.tone == Tone::Error && m.until <= soon);
         let cursor = ui::menu_rows(self, &kind)
             .iter()
             .position(|r| {
@@ -2883,7 +2916,7 @@ impl App {
             }
             Command::Write(name, over) => {
                 let file = self.picture_file(&name, over)?;
-                (format!("save {}", crate::save::shown(&file)), None)
+                (format!("save {}", crate::save::shown(&file, self.path_room())), None)
             }
             Command::Profile(name) => (format!("profile {name}"), None),
             Command::Episode(ep) if !self.ctx.is_session() => {
@@ -3175,7 +3208,7 @@ impl App {
         }
         if let Some(mut p) = self.ui.precision {
             let duration = self.media.duration.unwrap_or_default();
-            let cell = duration / p.zoom / f64::from(self.ui.size.cols.saturating_sub(3).max(1));
+            let cell = crate::timeline::time_at(1, self.ui.size.cols.into(), duration / p.zoom);
             self.ui.message = None;
             match k.code {
                 KeyCode::Esc => return self.close_precision(io),
@@ -3759,6 +3792,10 @@ impl App {
         }
         if !matches!(m.kind, MouseEventKind::Moved) {
             self.nav.prefix = None;
+            // Like a key it ends the wait for a line.
+            if !matches!(m.kind, MouseEventKind::Up(_)) && self.dialogue.take().is_some() {
+                self.ui.message = None;
+            }
         }
         let (col, row) = (m.column, m.row);
         let was_visible = self.controls_visible(Instant::now());
@@ -4050,38 +4087,34 @@ impl App {
             .as_ref()
             .filter(|_| !self.ui.searching)
             .and_then(|ed| Some((ed.text.clone(), self.preview(&ed.text).ok()?.1?)));
-        if let (Some(p), Some(d)) = (self.ui.precision, self.media.duration) {
-            let (start, span) = p.window(d);
-            self.ui.hover = Some((
-                1 + crate::timeline::column_at(p.cursor - start, self.ui.size.cols.saturating_sub(2).into(), span)
-                    as u16,
-                self.ui.size.rows.saturating_sub(3),
-            ));
-        }
         self.relayout(now);
-        if self.ui.precision.is_some()
-            && let Some((col, _)) = self.ui.hover
-        {
-            self.update_thumb(self.ui.layout.bar.map(|_| Hit::Timeline).as_ref(), col, io);
+        if self.ui.precision.is_some() {
+            self.update_thumb(self.ui.layout.bar.map(|_| Hit::Timeline).as_ref(), 0, io);
         }
+        self.fit_captions();
         // Respect explicit placement and authored ASS styling. Move only
         // default text captions, without changing the video viewport.
         if self.settings.subtitles.position.is_none()
             && !self.settings.engine.options.contains_key("sub-pos")
             && !self.ctx.options.iter().any(|(key, _)| key == "sub-pos")
         {
-            // Its lines keep off the lower edge, by about 6 percent of the
-            // height unless told otherwise.
+            // Its lines keep off the lower edge, by about 5 percent of the
+            // height at their usual size. Pictures of lines may go down to it.
             let margin = "sub-margin-y";
             let own = self.settings.engine.options.contains_key(margin)
                 || self.ctx.options.iter().any(|(key, _)| key == margin);
-            let position = self.ui.layout.subtitle_position(if own { 0 } else { 4 });
+            let pictures = self.media.track(Slot::Subtitles).is_some_and(Track::pictures);
+            let free = if own || pictures {
+                0.0
+            } else {
+                4.0 * self.ui.caption_scale.min(1.0)
+            };
+            let position = self.ui.layout.subtitle_position(free as u32);
             if position != self.ui.subtitle_position {
                 self.ui.subtitle_position = position;
                 self.set_prop("sub-pos", position.to_string());
             }
         }
-        self.fit_captions();
         self.update_target(io);
         let app = &*self;
         io.terminal.draw(|f| ui::draw(f, app, &app.ui.layout))?;
