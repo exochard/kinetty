@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use serde::Deserialize;
 
 use crate::mpv::{self, EndReason, Event, Mpv, PropKind, PropValue};
-use crate::opening::{Gate, Opening, Rules};
+use crate::opening::{Gate, Rules};
 use crate::text::{media_name, redact};
 
 /// A property the player watches.
@@ -263,8 +263,9 @@ pub enum EngineEvent {
     /// An item nobody typed names something other than a file or a network
     /// address. It ends without being opened.
     Refused(String),
-    /// A file is open and waits for `continue_hook` before it plays.
-    Opening(u64, Opening),
+    /// A file is open and waits for `continue_hook` before it plays. The names
+    /// are of captions that did not open.
+    Opening(u64, Vec<String>),
     FileLoaded,
     Restarted,
     EndFile(EndReason),
@@ -513,14 +514,14 @@ fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, mut gate: Gate, st
                 continue;
             }
             Event::Preloaded(id) => {
-                let opening = gate.opened(mpv);
+                let unopened = gate.opened(mpv);
                 if threads
                     && below_4k(|key| mpv.property(key)) == Some(true)
                     && mpv.command(&["set", "file-local-options/vd-lavc-threads", "4"]).is_ok()
                 {
                     crate::text::trace("decoder threads 4");
                 }
-                EngineEvent::Opening(id, opening)
+                EngineEvent::Opening(id, unopened)
             }
             Event::StartFile => EngineEvent::Starting,
             Event::Other | Event::Seek | Event::VideoReconfig => continue,

@@ -1230,7 +1230,12 @@ fn wait_for_trace(trace: &Path, event: &str, count: usize) {
         .count()
         < count
     {
-        assert!(start.elapsed() < PATIENCE, "missing {event} occurrence {count}");
+        let log = || std::fs::read_to_string(trace).unwrap_or_default();
+        assert!(
+            start.elapsed() < PATIENCE,
+            "missing {event} occurrence {count}\n{}",
+            log()
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -2503,6 +2508,21 @@ fn a_list_reaches_only_what_it_names_itself() {
         assert!(pipe.untouched(), "{run:?} read the pipe");
         pipe.fill();
     }
+    // Under a film's name nobody expects more than a film.
+    for file in &named[..2] {
+        let film = dir.join("disguised.mkv");
+        std::fs::copy(file, &film).unwrap();
+        let mut t = Term::spawn(
+            "reach-disguised",
+            true,
+            &args(&[film.to_str().unwrap()]),
+            Stdio::null(),
+            &[],
+        );
+        assert_eq!(t.wait_exit(wait), Some(1), "{file}");
+        assert!(pipe.untouched(), "{file} read the pipe under a film's name");
+        pipe.fill();
+    }
     // Typed by name each of them may do what it says.
     let mut t = Term::spawn("reach-typed", true, &args(&[&named[0]]), Stdio::null(), &[]);
     let start = Instant::now();
@@ -2664,6 +2684,80 @@ fn an_index_of_pictures_does_not_lead_to_a_pipe() {
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
     assert!(pipe.untouched(), "the caller's captions read the pipe");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_index_does_not_lead_out_of_its_folder() {
+    // mpv takes the dot in the folder's name for the one before an ending.
+    let dir = scratch("dotted");
+    std::fs::create_dir(dir.join("v.1")).unwrap();
+    let index = dir.join("v.1/a");
+    std::fs::write(&index, INDEX).unwrap();
+    let mut pipe = Marked::at(&dir.join("v.sub"));
+    let film = dir.join("film.mkv");
+    std::fs::copy(clip(30), &film).unwrap();
+    let list = dir.join("list.m3u");
+    std::fs::write(&list, "v.1/a\nfilm.mkv\n").unwrap();
+    let wait = Duration::from_secs(8);
+    let track = |kind: &str, file: serde_json::Value| format!(r#","{kind}":[{file}]"#);
+    let path = index.to_str().unwrap();
+    let (captions, sound) = (
+        track("sub_files", serde_json::json!({"path": path})),
+        track("audio_files", serde_json::json!(path)),
+    );
+    // Nothing beside this one gives the pipe away.
+    let far = scratch("dotted-film").join("film.mkv");
+    std::fs::copy(clip(30), &far).unwrap();
+    let film = far.to_str().unwrap();
+    for (name, source, extra, plays) in [
+        ("dotted-list", None, "", true),
+        ("dotted-source", Some(path), "", false),
+        ("dotted-captions", Some(film), &*captions, true),
+        ("dotted-sound", Some(film), &*sound, true),
+    ] {
+        let session = source.map(|source| manifest(&dir, source, extra, None).0);
+        let all = match &session {
+            Some(session) => vec!["--session", session.to_str().unwrap()],
+            None => args(&[list.to_str().unwrap()]),
+        };
+        let mut t = Term::spawn(name, true, &all, Stdio::null(), &[]);
+        if plays {
+            assert!(t.playing(wait), "{name}");
+            t.send(b"q");
+        }
+        assert_eq!(t.wait_exit(wait), Some(i32::from(!plays)), "{name}");
+        assert!(pipe.untouched(), "{name} read the pipe");
+        pipe.fill();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_caption_file_that_never_answers_does_not_hold_the_player() {
+    let dir = scratch("late-captions");
+    let captions = dir.join("late.srt");
+    std::fs::write(&captions, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+    let mut silent = Marked::at(&dir.join("silent"));
+    assert!(silent.untouched());
+    let subs = format!(r#","sub_files":[{{"path":"{}"}}]"#, captions.display());
+    let (session, result) = manifest(&dir, &clip(30), &subs, None);
+    let session = ["--session", session.to_str().unwrap()];
+    let slow = [(LINK, "100 800")];
+    let mut t = Term::spawn("late-captions-tty", true, &session, Stdio::null(), &slow);
+    // The file was checked. While the terminal takes its time to answer, a
+    // pipe that stays silent moves in, as a disk that hangs would.
+    assert!(t.wait_for("\x1b[c", PATIENCE));
+    std::fs::rename(dir.join("silent"), &captions).unwrap();
+    wait_for_trace(&t.trace, "sub-add", 1);
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(termios(&t.slave), t.found);
+    let log = std::fs::read_to_string(&t.trace).unwrap();
+    assert!(!log.contains("file loaded"), "the captions opened: {log}");
+    let ended = std::fs::read_to_string(result).unwrap();
+    assert!(ended.contains(r#""reason":"quit""#), "{ended}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2893,6 +2987,8 @@ fn a_queue_keeps_no_file_a_server_named() {
     let args = args(&[list, typed.to_str().unwrap()]);
     let mut t = Term::spawn("served-tty", true, &args, Stdio::null(), &env);
     wait_for_trace(&t.trace, "file loaded", 1);
+    // Not even the player has a look at it.
+    wait_for_trace(&t.trace, "refused named.mkv", 1);
     assert!(t.playing(Duration::from_secs(8)));
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));

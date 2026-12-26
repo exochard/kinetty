@@ -7,7 +7,8 @@
 //! to it, so the player never reads a file to judge what they would make of it.
 
 use std::collections::HashSet;
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,16 @@ pub struct Rules {
     pub listed: HashSet<String>,
     /// Sound a caller names. It opens together with the source.
     pub sound: Vec<String>,
+    pub captions: Vec<Captions>,
+}
+
+/// Captions a caller names.
+#[derive(Clone)]
+pub struct Captions {
+    pub name: String,
+    pub path: String,
+    /// The command that adds them.
+    pub add: Vec<String>,
 }
 
 impl Rules {
@@ -81,10 +92,12 @@ impl Gate {
         let origin = self.rules.origin(mpv, &at, &path);
         let list = mpv.property(&format!("playlist/{at}/playlist-path"));
         let only = self.rules.typed_pages && only_for_ytdlp(&path);
+        // Files on this machine are none of a server's business.
+        let far = list.as_deref().is_some_and(network) && !network(&path);
         let allowed = match origin {
             Origin::Typed => true,
             Origin::Caller => path == "-" || openable(&path),
-            Origin::Listed => openable(&path) || self.in_typed_archive(&path, list.as_deref()),
+            Origin::Listed => !far && openable(&path) || self.in_typed_archive(&path, list.as_deref()),
         };
         let followed = origin == Origin::Typed || list.is_some_and(|list| self.pages.contains(&list));
         if !allowed || only && !followed {
@@ -122,13 +135,26 @@ impl Gate {
     }
 
     /// The item is open and mpv has not chosen its tracks yet: time for what
-    /// had to wait beside it.
-    pub fn opened(&mut self, mpv: &Mpv) -> Opening {
+    /// had to wait beside it. Returns the names of a caller's captions that do
+    /// not open.
+    pub fn opened(&mut self, mpv: &Mpv) -> Vec<String> {
         let opening = self.current.take().unwrap_or_default();
         if let Err(e) = opening.beside(mpv) {
             trace(&format!("nothing is opened beside the item: {e}"));
         }
-        opening
+        let captions = &self.rules.captions;
+        let failed = captions
+            .iter()
+            .filter(|c| !network(&c.path) && add(mpv, c).is_err())
+            .map(|c| c.name.clone())
+            .collect();
+        // Those on the network follow while the film plays.
+        if !captions.is_empty()
+            && let Err(e) = limit(mpv, Reach::Network, false)
+        {
+            trace(&format!("cannot limit captions: {e}"));
+        }
+        failed
     }
 
     fn ask_ytdlp(&mut self, mpv: &Mpv, page: String) {
@@ -151,7 +177,9 @@ impl Gate {
 /// error, as any broken file does.
 fn refuse(mpv: &Mpv, path: &str) -> String {
     let _ = mpv.command(&["set", "stream-open-filename", "null://"]);
-    address_name(path)
+    let name = address_name(path);
+    trace(&format!("refused {name}"));
+    name
 }
 
 /// Set an option for the item that opens. It ends with the item.
@@ -239,12 +267,12 @@ enum Reach {
     Network,
 }
 
-/// The value of `demuxer-lavf-o` that holds FFmpeg to a reach. `pipes`: one
-/// lies where the second file of captions would be looked for.
-fn formats(mpv: &Mpv, reach: Reach, pipes: bool) -> String {
+/// The value of `demuxer-lavf-o` that holds FFmpeg to a reach. `pairs`: the
+/// second file of captions may open too.
+fn formats(mpv: &Mpv, reach: Reach, pairs: bool) -> String {
     let all = mpv.property("demuxer-lavf-list").unwrap_or_default();
     let kept = |name: &&str| match reach {
-        _ if *name == TWO_FILES => !pipes,
+        _ if *name == TWO_FILES => pairs,
         Reach::Anything => true,
         Reach::Nothing => !REACHING.contains(name),
         Reach::Network => !REACHING.contains(name) || STREAMS.contains(name),
@@ -252,12 +280,47 @@ fn formats(mpv: &Mpv, reach: Reach, pipes: bool) -> String {
     let kept = all.split(',').filter(kept).collect::<Vec<_>>().join(",");
     let limits = [("format_whitelist", kept.as_str()), ("protocol_whitelist", PROTOCOLS)];
     let count = match reach {
-        Reach::Anything if !pipes => 0,
+        Reach::Anything if pairs => 0,
         Reach::Network => 2,
         _ => 1,
     };
     // As it was given: mpv drops the quoting from what it hands back.
     extended(mpv.given("demuxer-lavf-o"), &limits[..count])
+}
+
+/// Hold what opens from here on to itself, or to the network.
+fn limit(mpv: &Mpv, reach: Reach, pairs: bool) -> Result<(), Error> {
+    put(mpv, "access-references", "no")?;
+    put(mpv, "demuxer-lavf-o", &formats(mpv, reach, pairs))
+}
+
+/// Open captions a caller names on this machine.
+fn add(mpv: &Mpv, captions: &Captions) -> Result<(), Error> {
+    limit(mpv, Reach::Nothing, own_pair(&captions.path))?;
+    let args: Vec<&str> = captions.add.iter().map(String::as_str).collect();
+    trace(&args.join(" "));
+    mpv.command(&args)
+}
+
+/// Where mpv takes the second file of captions from. It cuts the ending off
+/// the whole path, so the dot in a folder's name can lead out of that folder.
+fn second(index: &Path) -> PathBuf {
+    let name = index.as_os_str().as_bytes();
+    let (stem, ending) = match name.len().checked_sub(4) {
+        Some(dot) if name[dot] == b'.' && name.ends_with(b"IDX") => (&name[..dot], ".SUB"),
+        Some(dot) if name[dot] == b'.' => (&name[..dot], ".sub"),
+        _ => (name, ".sub"),
+    };
+    PathBuf::from(OsString::from_vec([stem, ending.as_bytes()].concat()))
+}
+
+/// Whether a file, should it be an index of captions, leads to a plain file
+/// in its own folder.
+fn own_pair(address: &str) -> bool {
+    local(address).is_none_or(|file| {
+        let second = second(&file);
+        second.parent() == file.parent() && !leads_away(&second)
+    })
 }
 
 /// What mpv looks for beside an item, by the option that says how.
@@ -286,9 +349,9 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
         mpv.command(&["set", "stream-open-filename", file])?;
     }
     let file = file.as_deref().map(to_path);
-    let network = network(path) || sound.iter().any(|s| self::network(s));
+    let far = network(path) || sound.iter().any(|s| network(s));
     let film = || file.as_deref().is_some_and(|f| f.is_file() && is_film(mpv, f));
-    let reach = if network {
+    let reach = if far {
         Reach::Network
     } else if !typed || film() {
         Reach::Nothing
@@ -302,9 +365,11 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
     let known = searched(mpv, beside.as_deref()).map(|f| folders.extend(f)).is_some();
     let pipes = !known || folders.iter().any(|f| holds_pipes(f));
 
+    let pairs = !pipes && sound.iter().map(String::as_str).chain([path]).all(own_pair);
+
     let mut references = option(mpv, "access-references");
     match file.as_deref() {
-        _ if typed || self::network(path) => {}
+        _ if reach == Reach::Anything || network(path) => {}
         Some(folder) if folder.is_dir() => {}
         Some(file) if is_list(file) => put(mpv, "demuxer", "playlist")?,
         // Linked chapters lie in other films of the same folder.
@@ -314,7 +379,7 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
             put(mpv, "access-references", "no")?;
         }
     }
-    let formats = formats(mpv, reach, pipes);
+    let formats = formats(mpv, reach, pairs);
     put(mpv, "demuxer-lavf-o", &formats)?;
 
     let mut later = Vec::new();
@@ -342,8 +407,7 @@ impl Opening {
         if self.later.is_empty() {
             return Ok(());
         }
-        put(mpv, "access-references", "no")?;
-        put(mpv, "demuxer-lavf-o", &formats(mpv, Reach::Nothing, false))?;
+        limit(mpv, Reach::Nothing, true)?;
         for name in BESIDE {
             let own = self.later.iter().find(|(later, _)| *later == name);
             put(mpv, name, own.map_or("no", |(_, own)| own))?;
@@ -352,25 +416,6 @@ impl Opening {
         // Parts of the item itself may open later on.
         put(mpv, "demuxer-lavf-o", &self.formats)?;
         put(mpv, "access-references", &self.references)
-    }
-
-    /// Open captions a caller names on this machine, with `args` for mpv's
-    /// `sub-add`.
-    pub fn captions(&self, mpv: &Mpv, args: &[&str]) -> Result<(), Error> {
-        let folder = args.get(1).and_then(|path| local(path)?.parent().map(holds_pipes));
-        put(mpv, "access-references", "no")?;
-        put(
-            mpv,
-            "demuxer-lavf-o",
-            &formats(mpv, Reach::Nothing, folder.unwrap_or(true)),
-        )?;
-        mpv.command(args)
-    }
-
-    /// What a caller adds from here on comes over the network.
-    pub fn network_captions(&self, mpv: &Mpv) -> Result<(), Error> {
-        put(mpv, "access-references", "no")?;
-        put(mpv, "demuxer-lavf-o", &formats(mpv, Reach::Network, true))
     }
 }
 
@@ -406,7 +451,7 @@ fn openable(address: &str) -> bool {
         return network(address);
     };
     match std::fs::metadata(&path) {
-        Ok(m) => m.is_file() || m.is_dir(),
+        Ok(m) => (m.is_file() || m.is_dir()) && !leads_away(&path),
         // What cannot be found or reached fails in mpv, which says so better.
         Err(e) => matches!(
             e.kind(),
@@ -430,7 +475,8 @@ pub fn track(address: &str) -> Option<String> {
         return network(address).then(|| address.into());
     };
     let path = absolute(&path).ok()?;
-    let plain = std::fs::metadata(to_path(&path)).is_ok_and(|m| m.is_file());
+    let file = to_path(&path);
+    let plain = std::fs::metadata(&file).is_ok_and(|m| m.is_file()) && !leads_away(&file);
     plain.then_some(path)
 }
 
@@ -484,10 +530,37 @@ fn searched(mpv: &Mpv, folder: Option<&Path>) -> Option<Vec<PathBuf>> {
     Some(folders)
 }
 
+fn is_pipe(t: std::fs::FileType) -> bool {
+    t.is_fifo() || t.is_char_device() || t.is_block_device()
+}
+
+/// Whether a name leads to a pipe or a device, or into `/proc`, where a name
+/// stands for whatever the player has open at the moment somebody looks.
+fn leads_away(path: &Path) -> bool {
+    if std::fs::metadata(path).is_ok_and(|m| is_pipe(m.file_type())) {
+        return true;
+    }
+    let mut path = path.to_path_buf();
+    // As many links as the system follows.
+    for _ in 0..40 {
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let Ok(folder) = folder.unwrap_or(Path::new(".")).canonicalize() else {
+            return false;
+        };
+        if folder.starts_with("/proc") {
+            return true;
+        }
+        match std::fs::read_link(&path) {
+            Ok(next) => path = folder.join(next),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// Whether a pipe or a device lies in a folder, by link or by itself. mpv looks
 /// for no name without an ending.
 fn holds_pipes(folder: &Path) -> bool {
-    let pipe = |t: std::fs::FileType| t.is_fifo() || t.is_char_device() || t.is_block_device();
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries.flatten(),
         // Its files may open all the same, by name.
@@ -495,8 +568,8 @@ fn holds_pipes(folder: &Path) -> bool {
     };
     entries
         .filter(|e| match e.file_type() {
-            Ok(t) if t.is_symlink() => std::fs::metadata(e.path()).is_ok_and(|m| pipe(m.file_type())),
-            Ok(t) => pipe(t),
+            Ok(t) if t.is_symlink() => leads_away(&e.path()),
+            Ok(t) => is_pipe(t),
             Err(_) => false,
         })
         .any(|e| e.path().extension().is_some())
@@ -504,6 +577,8 @@ fn holds_pipes(folder: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd;
+
     use super::*;
 
     #[test]
@@ -623,6 +698,46 @@ mod tests {
         assert!(!holds_pipes(&dir));
         std::os::unix::fs::symlink("/dev/null", dir.join("film.srt")).unwrap();
         assert!(holds_pipes(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_index_leads_to_a_file_beside_it() {
+        for (index, want) in [
+            ("/f/x.idx", "/f/x.sub"),
+            ("/f/X.IDX", "/f/X.SUB"),
+            ("/f/x", "/f/x.sub"),
+            ("/f/x.info", "/f/x.info.sub"),
+            ("/v.1/a", "/v.sub"),
+            ("/v./ab", "/v.sub"),
+            ("a", "a.sub"),
+        ] {
+            assert_eq!(second(Path::new(index)), Path::new(want), "{index}");
+            assert_eq!(own_pair(index), !want.starts_with("/v."), "{index}");
+        }
+        assert!(own_pair("https://x.org/v.1/a"));
+    }
+
+    #[test]
+    fn a_link_into_proc_is_not_a_file() {
+        let dir = folder("proc");
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let open = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let link = |name: &str, to: &str| {
+            std::os::unix::fs::symlink(to, dir.join(name)).unwrap();
+            dir.join(name).to_str().unwrap().to_owned()
+        };
+        // Each is a plain file at this moment.
+        let far = link("far.srt", &link("near.srt", &open));
+        let through = format!("{}/{}", link("fds", "/proc/self/fd"), file.as_raw_fd());
+        for bad in [&open, &far, &through] {
+            assert!(std::fs::metadata(bad).unwrap().is_file());
+            assert!(!openable(bad) && track(bad).is_none(), "{bad}");
+        }
+        let round = link("round", "round");
+        assert_eq!(track(&round), None);
+        let good = link("good.srt", std::env::current_exe().unwrap().to_str().unwrap());
+        assert!(openable(&good) && track(&good).is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

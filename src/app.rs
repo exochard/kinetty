@@ -25,7 +25,7 @@ use crate::kitty::{self, Frame, FramePixels};
 use crate::link::Link;
 use crate::mpv::EndReason;
 use crate::navigation::Prefix;
-use crate::opening::{self, Opening, Rules};
+use crate::opening::{self, Captions, Rules};
 use crate::playlist::{self, Edit};
 use crate::render::{self, Renderer, Target};
 use crate::session::{EndKind, Events, Manifest, Outcome, Skip};
@@ -546,6 +546,7 @@ pub fn run(
         typed_pages: pages && !settings.engine.options.contains_key("ytdl"),
         listed: std::mem::take(&mut ctx.listed),
         sound: ctx.audio_files.clone(),
+        captions: captions(&ctx, &settings),
     };
     if rules.typed_pages {
         let own = settings.engine.options.get("script-opts");
@@ -925,6 +926,27 @@ pub fn key_name(k: &KeyEvent) -> Option<String> {
         name = format!("ctrl-{name}");
     }
     Some(name)
+}
+
+/// The caller's captions. The first are shown when nothing else was chosen.
+fn captions(ctx: &Context, settings: &Settings) -> Vec<Captions> {
+    let own = ctx.options.iter().find(|(k, _)| k == "sid").map(|(_, v)| v);
+    let sid = own.or_else(|| settings.engine.options.get("sid"));
+    let primary = sid.is_none_or(|s| s == "auto");
+    let command = |(i, s): (usize, &crate::session::SubFile)| {
+        let mode = if primary && i == 0 { "select" } else { "auto" };
+        let mut add = vec!["sub-add".to_string(), s.path.clone(), mode.into()];
+        let title = if s.title.is_empty() { &s.lang } else { &s.title };
+        if !title.is_empty() {
+            add.extend([title.clone(), s.lang.clone()]);
+        }
+        Captions {
+            name: captions_name(s),
+            path: s.path.clone(),
+            add,
+        }
+    };
+    ctx.sub_files.iter().enumerate().map(command).collect()
 }
 
 fn captions_name(captions: &crate::session::SubFile) -> String {
@@ -1548,7 +1570,7 @@ impl App {
             }
             // Opening at the saved position, where a seek after loading would show
             // the beginning first and let an early key act on the wrong time.
-            EngineEvent::Opening(hook, opening) => {
+            EngineEvent::Opening(hook, unopened) => {
                 let fixed = self.ctx.start.is_some() || self.settings.engine.options.contains_key("start");
                 let saved = || {
                     let store = self.ctx.store.as_ref().filter(|_| !fixed)?;
@@ -1563,8 +1585,10 @@ impl App {
                 if !self.on_gpu {
                     crate::engine::turn_for_software(&self.engine, None);
                 }
-                self.open_captions(&opening);
                 self.engine.continue_hook(hook);
+                for name in unopened {
+                    self.captions_failed(name);
+                }
                 false
             }
             EngineEvent::Refused(name) => {
@@ -1613,10 +1637,11 @@ impl App {
                 }
                 self.skipped.iter_mut().for_each(|s| *s = false);
                 // The film does not wait for a server that keeps its captions.
-                for (name, args) in self.caption_commands(true) {
-                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let captions = self.rules.captions.clone();
+                for c in captions.into_iter().filter(|c| opening::network(&c.path)) {
+                    let args: Vec<&str> = c.add.iter().map(String::as_str).collect();
                     if let Some(id) = self.send_cmd(&args) {
-                        self.captions_asked.push((id, name));
+                        self.captions_asked.push((id, c.name));
                     }
                 }
                 true
@@ -1669,7 +1694,7 @@ impl App {
                 let captions = asked.map(|i| self.captions_asked.swap_remove(i).1);
                 match (error, skip) {
                     (Some(_), _) if captions.is_some() => {
-                        self.captions_failed(&captions.unwrap_or_default());
+                        self.captions_failed(captions.unwrap_or_default());
                     }
                     (Some(e), Some(kind)) => {
                         self.say(Tone::Error, format!("Could not skip {kind}: {e}"));
@@ -1704,49 +1729,9 @@ impl App {
         self.send_cmd(args);
     }
 
-    /// Queue a command; its id, or `None` when mpv refused it at once.
-    /// Open the captions a caller keeps on this machine, before mpv chooses
-    /// tracks.
-    fn open_captions(&mut self, opening: &Opening) {
-        if self.ctx.sub_files.is_empty() {
-            return;
-        }
-        for (name, args) in self.caption_commands(false) {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            crate::text::trace(&args.join(" "));
-            if opening.captions(&self.engine, &args).is_err() {
-                self.captions_failed(&name);
-            }
-        }
-        if let Err(e) = opening.network_captions(&self.engine) {
-            crate::text::trace(&format!("cannot limit captions: {e}"));
-        }
-    }
-
-    /// What to call each of the caller's captions, and the command that adds
-    /// them. The first are shown when nothing else was chosen.
-    fn caption_commands(&self, network: bool) -> Vec<(String, Vec<String>)> {
-        let own = self.ctx.options.iter().find(|(k, _)| k == "sid").map(|(_, v)| v);
-        let sid = own.or_else(|| self.settings.engine.options.get("sid"));
-        let primary = sid.is_none_or(|s| s == "auto");
-        let files = self.ctx.sub_files.iter().enumerate();
-        files
-            .filter(|(_, s)| opening::network(&s.path) == network)
-            .map(|(i, s)| {
-                let mode = if primary && i == 0 { "select" } else { "auto" };
-                let mut args = vec!["sub-add".to_string(), s.path.clone(), mode.into()];
-                let title = if s.title.is_empty() { &s.lang } else { &s.title };
-                if !title.is_empty() {
-                    args.extend([title.clone(), s.lang.clone()]);
-                }
-                (captions_name(s), args)
-            })
-            .collect()
-    }
-
-    fn captions_failed(&mut self, name: &str) {
-        if !self.ctx.unopened.iter().any(|n| n == name) {
-            self.ctx.unopened.push(name.into());
+    fn captions_failed(&mut self, name: String) {
+        if !self.ctx.unopened.contains(&name) {
+            self.ctx.unopened.push(name);
         }
         if let Some(names) = self.unused() {
             self.say(Tone::Error, names);
@@ -1764,6 +1749,7 @@ impl App {
         (!lists.is_empty()).then(|| lists.join(". "))
     }
 
+    /// Queue a command; its id, or `None` when mpv refused it at once.
     fn send_cmd(&mut self, args: &[&str]) -> Option<u64> {
         self.next_request += 1;
         crate::text::trace(&args.join(" "));
@@ -3620,7 +3606,8 @@ impl App {
     /// The decoder for the item playing now, started on demand.
     fn preview_worker(&mut self) -> Option<&Thumbnailer> {
         let path = self.media.path.clone();
-        if path.is_empty() || path == "-" || path.starts_with("fd://") {
+        // An item that is still opening may yet be refused.
+        if !self.media.ready() || path.is_empty() || path == "-" || path.starts_with("fd://") {
             return None;
         }
         if self.previews.worker.is_none() || self.previews.source != path {
