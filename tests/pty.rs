@@ -676,7 +676,7 @@ fn a_refused_save_still_applies_and_the_next_one_replaces_it() {
     assert_eq!(last_set(&log, "sub-scale"), Some("1.1"), "{log}");
     t.send(b":theme\r");
     t.see("tokyo-night is active", |s| {
-        s.iter().any(|r| r.contains("* tokyo-night"))
+        s.iter().any(|r| r.contains("* ■ tokyo-night"))
     });
     t.send(b"\x1b");
     t.see("the menu closed", |s| !s.iter().any(|r| r.contains("tokyo-night")));
@@ -690,7 +690,7 @@ fn a_refused_save_still_applies_and_the_next_one_replaces_it() {
     wait_for_trace(&t.trace, "say Settings reloaded", 2);
     t.send(b":theme\r");
     t.see("solarized-light is active", |s| {
-        s.iter().any(|r| r.contains("* solarized-light"))
+        s.iter().any(|r| r.contains("* ■ solarized-light"))
     });
     t.send(b"\x1b");
     t.see("the menu closed", |s| !s.iter().any(|r| r.contains("tokyo-night")));
@@ -1842,7 +1842,7 @@ fn signed_addresses_stay_out_of_every_output() {
         t.send(b"\x1b");
         std::thread::sleep(Duration::from_millis(60));
         t.send(panel);
-        assert!(t.wait_for(title, wait), "no {title}");
+        t.sees(title);
     }
     std::thread::sleep(Duration::from_millis(200));
     t.send(b"q");
@@ -2284,7 +2284,8 @@ fn a_seek_to_what_has_not_arrived_says_that_it_waits() {
     );
     assert!(t.playing(Duration::from_secs(8)), "{}", t.output());
     let state = |screen: &[String]| {
-        let waits = |row: &String| row.trim_start().starts_with("WAIT") && row.contains("seeking to 0:21");
+        let waits =
+            |row: &String| row.trim_start().starts_with("WAIT") && row.contains("0:21/") && row.contains("seeking");
         screen.iter().any(waits)
     };
     t.see("the end of the opening", |screen| !state(screen));
@@ -2317,7 +2318,7 @@ fn an_item_that_did_not_play_is_named_and_marked() {
     t.send(b"e");
     t.see("the mark", |rows| {
         rows.iter()
-            .any(|r| r.contains("notes.mp4") && r.contains("failed: unrec"))
+            .any(|r| r.contains("notes.mp4") && r.contains("did not play: unrec"))
     });
     // Once it plays the mark goes.
     std::fs::copy(&film, &notes).unwrap();
@@ -2327,7 +2328,7 @@ fn an_item_that_did_not_play_is_named_and_marked() {
     wait_for_trace(&t.trace, "file loaded", 3);
     t.send(b"e");
     let list = t.see("the list", |rows| rows.iter().any(|r| r.contains("  1  notes.mp4")));
-    assert!(!list.iter().any(|r| r.contains("failed")), "{}", list.join("\n"));
+    assert!(!list.iter().any(|r| r.contains("did not")), "{}", list.join("\n"));
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
@@ -3470,11 +3471,19 @@ fn the_picture_on_the_screen_is_saved_and_replaced_only_when_asked() {
     assert_eq!((&first[1..4], size(16), size(20)), (&b"PNG"[..], 320, 180));
     // A folder gets a file named after the film and the time.
     save(&mut t, &format!(":w {}/", dir.display()), "film-00.00.1");
+    wait_for_trace(&t.trace, "say Saved", 2);
     std::fs::write(&shot, "mine").unwrap();
-    save(&mut t, &format!(":w {}", shot.display()), "exists; w! replaces it");
+    save(&mut t, &format!(":w {}", shot.display()), "say Not saved: ");
     assert_eq!(std::fs::read(&shot).unwrap(), b"mine");
-    t.send(format!(":w! {}\r", shot.display()).as_bytes());
-    wait_for_trace(&t.trace, &format!("say Saved {}", shot.display()), 2);
+    // One way to name the file, before, in the refusal and after.
+    let short = format!("save-{}/shot.png", std::process::id());
+    t.sees(&format!("{short} exists (:w! replaces it)"));
+    t.send(format!(":w! {}/config/../shot", dir.display()).as_bytes());
+    t.see("the file", |s| {
+        s[44].contains(&short) && !s[44].contains("/../shot.png")
+    });
+    t.send(b"\r");
+    wait_for_trace(&t.trace, "say Saved", 3);
     // Not the same bytes: smoothing out bands leaves other grain each time.
     assert_eq!(std::fs::read(&shot).unwrap()[..24], first[..24]);
     save(&mut t, &format!(":w {}/loud.PNG", dir.display()), "loud.PNG  ");
@@ -3588,6 +3597,38 @@ fn two_tracks_of_subtitles_show_at_once() {
     status(&t, "de+en");
     t.send(b"\x1b");
     std::thread::sleep(Duration::from_millis(300));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The lines of a wide film leave black bars above and below the picture. The
+/// second subtitles belong in the upper one.
+#[test]
+fn a_second_line_stands_in_the_bar_above_a_wide_film() {
+    let dir = scratch("second-line");
+    let film = dir.join("film.mkv");
+    ffmpeg(
+        &["-f", "lavfi", "-i", "color=black:size=1280x720:rate=10:duration=5"],
+        &film,
+    );
+    let cue = "1\n00:00:00,000 --> 00:00:05,000\nHIGH\n";
+    std::fs::write(dir.join("film.en.srt"), cue).unwrap();
+    let mut t = paused("second-line-tty", &[film.to_str().unwrap()], 160, 45);
+    let still = dir.join("still.png");
+    t.send(format!(":sub off\r:sub2 en\r:w {}\r", still.display()).as_bytes());
+    wait_for_trace(&t.trace, "say Saved", 1);
+    let gray = dir.join("still.gray");
+    ffmpeg(
+        &["-i", still.to_str().unwrap(), "-f", "rawvideo", "-pix_fmt", "gray"],
+        &gray,
+    );
+    let gray = std::fs::read(gray).unwrap();
+    let lit: Vec<usize> = (0..720)
+        .filter(|y| gray[y * 1280..][..1280].iter().any(|p| *p > 128))
+        .collect();
+    // A film of 2.35 to 1 has bars of 87 rows.
+    assert!(lit.len() > 10 && lit[0] > 20 && *lit.last().unwrap() < 87, "{lit:?}");
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
@@ -4143,7 +4184,7 @@ fn paused_prompt_draws_the_last_key_without_another_event() {
     let mut t = Term::spawn("prompt-latency", true, &args(&[SOURCE]), Stdio::null(), &[]);
     assert!(t.playing(Duration::from_secs(10)));
     t.send(b" /");
-    t.sees("Search dialogue");
+    t.sees("/█");
     // A key right behind another falls between two draws. Without its own
     // wake-up it waits for the 250 ms idle tick, every time. A busy machine
     // can delay a pair, so most of them count.
@@ -4400,13 +4441,11 @@ fn paused(name: &str, extra: &[&str], cols: u16, rows: u16) -> Term {
 }
 
 #[test]
-fn the_play_head_leaves_the_names_on_the_timeline_whole() {
+fn the_names_on_the_timeline_stay_whole() {
     for no_color in [false, true] {
-        let name = format!("ruler-{no_color}");
         let env = [("NO_COLOR", "1")];
-        let film = clip(30);
-        let env = if no_color { &env[..] } else { &[] };
-        let mut t = Term::spawn(&name, true, &args(&[&film]), Stdio::null(), env);
+        let (film, env) = (clip(30), if no_color { &env[..] } else { &[] });
+        let mut t = Term::spawn(&format!("ruler-{no_color}"), true, &args(&[&film]), Stdio::null(), env);
         assert!(t.playing(Duration::from_secs(5)));
         t.send(b" ");
         t.sees("PAUSE");
@@ -4417,30 +4456,132 @@ fn the_play_head_leaves_the_names_on_the_timeline_whole() {
             wait_for_trace(&t.trace, &format!("seek {at} absolute"), 1);
             t.see("both names", |s| s.iter().any(|r| r.contains("Openi… ▏Part A")));
         }
-        // Without colour a line stands for what has not played.
-        let bare = t.screen().iter().any(|r| r.contains("Part A───"));
-        assert_eq!(bare, no_color);
+        // Without colour lines stand for the film, and a block for the play head.
+        t.send(b":15\r");
+        let has = |s: &[String], what: &str| s.iter().any(|r| r.contains(what));
+        t.see("the play head", |s| {
+            has(s, "Part A ━━━━━") == no_color && has(s, "━█") == no_color
+        });
+        assert!(has(&t.screen(), "Part A"));
+        // A name goes beside a mark, not under it.
+        t.send(b":3\rMm:15\r");
+        t.see("both", |s| s.iter().any(|r| r.contains("m Part A")));
+        // A precise seek and the lines of a list need every cell.
+        t.send(b"p");
+        t.see("no names", |s| has(s, "zoom") && !has(s, "Part A"));
+        t.send(b"\x1b");
+        t.sees("Part A");
         t.send(b"q");
         assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
     }
 }
 
+/// The key that skips an opening shows for a while where one begins, on the
+/// status line and never by itself.
 #[test]
-fn a_message_leaves_the_title_where_there_is_room() {
-    let mut t = paused("said", &[&clip(30)], 100, 30);
-    t.send(b"s");
-    t.see("both", |s| {
-        s.iter()
-            .any(|r| r.contains("fixture-30s") && r.contains("No subtitles"))
+fn the_key_to_skip_comes_with_the_status_line() {
+    let film = clip(30);
+    let row = |t: &Term| t.screen()[39].clone();
+    let options = ["--start", "5", "--set", "ui.hide_after=1", &film];
+    let mut t = Term::spawn("skip-line", true, &args(&options), Stdio::null(), &[]);
+    assert!(t.playing(PATIENCE));
+    t.see("nothing", |s| s[39].is_empty());
+    t.send(b":0\r");
+    t.see("the offer", |s| {
+        s[39].contains("Tab skip opening") && s[39].contains("0:0")
     });
+    t.see("nothing again", |s| s[39].is_empty());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    // Where the status line never shows, a message has the same words.
+    let options = ["--start", "5", "--set", "ui.controls=hidden", &film];
+    let mut t = Term::spawn("skip-words", true, &args(&options), Stdio::null(), &[]);
+    assert!(t.playing(PATIENCE));
+    t.send(b":0\r");
+    t.see("the offer", |s| s[39].trim() == "Tab skip opening");
+    t.see("nothing again", |s| s[39].is_empty());
+    assert_eq!(row(&t), "");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+}
+
+#[test]
+fn every_setting_changes_both_ways() {
+    let mut t = paused("both-ways", &[&clip(30)], 120, 40);
+    t.send(b"o");
+    let value = |t: &Term, name: &str, want: &str| {
+        t.see(want, |s| s.iter().any(|r| r.contains(name) && r.contains(want)));
+    };
+    t.sees("Show controls");
+    for _ in 0..30 {
+        if t.screen().iter().any(|r| r.contains("▎  Show controls")) {
+            break;
+        }
+        t.send(b"j");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    value(&t, "Show controls", "< on key or mouse >");
+    t.send(b"h");
+    value(&t, "Show controls", "< hidden >");
+    t.send(b"ll");
+    value(&t, "Show controls", "< always >");
+    t.send(b"kh");
+    value(&t, "Characters", "< ascii >");
+    t.send(b"\x1b");
+    t.see("the panel closed", |s| !s.iter().any(|r| r.contains("Show controls")));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+}
+
+#[test]
+fn the_status_line_keeps_the_title_as_long_as_it_can() {
+    let dir = scratch("title");
+    let film = dir.join("the-long-way-home.mkv");
+    std::fs::copy(clip(30), &film).unwrap();
+    let mut t = paused("title-tty", &[film.to_str().unwrap()], 100, 30);
+    t.send(b":0\r");
+    let has = |s: &[String], words: &[&str]| words.iter().all(|w| s.last().unwrap().contains(w));
+    t.see("all of it", |s| has(s, &["Tab skip opening", "the-long-way-home"]));
+    // The words of the offer go before a letter of the title does.
+    t.resize(56, 12);
+    t.see("a short offer", |s| {
+        has(s, &["Tab skip   the-long-way-home"]) && !has(s, &["opening"])
+    });
+    t.resize(100, 30);
+    t.send(b"s");
+    t.see("both", |s| has(s, &["the-long-way-home", "No subtitles"]));
     t.resize(44, 12);
     t.send(b"s");
     t.see("the message", |s| {
-        s.iter()
-            .any(|r| r.contains("No subtitles") && !r.contains("fixture-30s"))
+        has(s, &["No subtitles"]) && !has(s, &["the-long-way-home"])
     });
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+
+    // Of a failure the reason goes first; the playlist has it.
+    let notes = dir.join("notes.mp4");
+    std::fs::write(&notes, "not a film").unwrap();
+    let names = [notes.to_str().unwrap(), film.to_str().unwrap()];
+    let quick = ["--set", "ui.controls=always"];
+    let mut t = Term::spawn(
+        "title-failed",
+        true,
+        &args(&[&quick[..], &names].concat()),
+        Stdio::null(),
+        &[],
+    );
+    t.sees("notes.mp4 did not play: unrecognized file format");
+    t.resize(70, 12);
+    t.see("both", |s| {
+        has(s, &["the-lon", "notes.mp4 did not play"]) && !has(s, &["play:"])
+    });
+    // What a panel shows is not taken for its cause.
+    t.send(b"e");
+    let list = t.see("the list", |s| s.iter().any(|r| r.contains("did not play: ")));
+    assert!(!has(&list, &["notes.mp4"]), "{}", list.join("\n"));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -4448,6 +4589,8 @@ fn captions_stay_readable_in_a_small_window() {
     // 38 units high in a picture of 720: 17 pixels here, and a cell has 20.
     let mut t = paused("small-captions", &[&clip(30)], 57, 16);
     wait_for_trace(&t.trace, "set sub-scale 1.48", 1);
+    // Above the two rows of the controls, less what they leave free themselves.
+    wait_for_trace(&t.trace, "set sub-pos 91", 1);
     // Three times is the most, for the picture above a panel. What the settings
     // say counts from there, both ways.
     t.send(b"o");
@@ -4457,8 +4600,10 @@ fn captions_stay_readable_in_a_small_window() {
     t.send(b"hhhhhh");
     t.send(b"\x1b");
     wait_for_trace(&t.trace, "set sub-scale 0.74", 1);
+    // In a large window that space is enough, and they stay where they were.
     t.resize(200, 60);
     wait_for_trace(&t.trace, "set sub-scale 0.5", 1);
+    wait_for_trace(&t.trace, "set sub-pos 100", 1);
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
 

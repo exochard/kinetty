@@ -68,7 +68,7 @@ pub struct Spec {
 
 /// The parts of the help screen.
 pub const GROUPS: &[&str] = &[
-    "Move",
+    "Playback",
     "Sound and subtitles",
     "Dialogue",
     "Marks and loops",
@@ -387,7 +387,7 @@ impl ActionId {
         match self {
             TogglePause | Beginning | End | Percent | JumpBack | JumpForward | SeekBack | SeekForward
             | SeekBackLong | SeekForwardLong | Frame | BackFrame | Precision | SpeedDown | SpeedUp | SpeedReset => {
-                "Move"
+                "Playback"
             }
             VolumeUp | VolumeDown | Mute | CycleAudio | CycleSub | CycleSecond | SubDelayDown | SubDelayUp
             | UndoDelay => "Sound and subtitles",

@@ -291,7 +291,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "quit",
         short: "q",
         usage: "q",
-        help: "Leave playback",
+        help: "Quit",
     },
 ];
 

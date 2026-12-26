@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{ErrorKind, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::png;
-use crate::text::{clean, clock_name, to_path};
+use crate::text::{clean, clock_name, fit_end, from_home, to_path};
 
 const CLOSED: &str = "the player was closed";
 
@@ -27,7 +27,6 @@ pub fn target(typed: &str, film: &str, time: f64, over: bool) -> Result<PathBuf,
         }
         None => to_path(typed),
     };
-    let shown = |path: &Path| clean(&path.to_string_lossy());
     let picture = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
     if picture && path.is_symlink() && path.is_dir() {
         return Err(format!("{} leads to a folder", shown(&path)));
@@ -44,9 +43,22 @@ pub fn target(typed: &str, film: &str, time: f64, over: bool) -> Result<PathBuf,
     // A link may lead anywhere. It counts as the file, not as the way to one.
     match fs::symlink_metadata(&path) {
         Ok(found) if !found.is_file() && !found.is_symlink() => Err(format!("{} is not a file", shown(&path))),
-        Ok(_) if !over => Err(format!("{} exists; w! replaces it", shown(&path))),
+        Ok(_) if !over => Err(format!("{} exists (:w! replaces it)", shown(&path))),
         _ => Ok(path),
     }
+}
+
+/// A file as every message names it: from the home folder on, without steps
+/// back, and of a long way its end.
+pub fn shown(path: &Path) -> String {
+    let whole = std::path::absolute(path).unwrap_or(path.into());
+    let back = |p: &Path| p.components().any(|c| c == Component::ParentDir);
+    let straight = || Some(whole.parent()?.canonicalize().ok()?.join(whole.file_name()?));
+    let whole = Some(&whole)
+        .filter(|p| back(p))
+        .and_then(|_| straight())
+        .unwrap_or(whole);
+    fit_end(&from_home(&whole), 40, false)
 }
 
 /// PNG is the only format offered.
@@ -54,7 +66,7 @@ fn named(path: PathBuf) -> Result<PathBuf, String> {
     let ending = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
     match ending.as_deref() {
         Some("png") => Ok(path),
-        Some("jpg" | "jpeg" | "webp" | "avif" | "jxl" | "gif" | "bmp") => Err("only PNG is saved".into()),
+        Some("jpg" | "jpeg" | "webp" | "avif" | "jxl" | "gif" | "bmp") => Err("kinetty writes only PNG".into()),
         // The dot belongs to the name.
         _ => {
             let mut path = path.into_os_string();
@@ -97,7 +109,7 @@ impl Saving {
         picture: Receiver<Result<Vec<u8>, String>>,
         wake: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<Self> {
-        let name = clean(&file.to_string_lossy());
+        let name = shown(&file);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let part = format!(".kinetty-{}-{}.part", std::process::id(), now.as_nanos());
         let part = file.with_file_name(part);
@@ -236,10 +248,19 @@ mod tests {
         assert_eq!(to("scene 1.5"), Ok("scene 1.5.png".into()));
         assert_eq!(to("/tmp/kinetty-none.PNG"), Ok("/tmp/kinetty-none.PNG".into()));
         assert!(to("~").unwrap().ends_with("A-B: part 1-00.12.34.500.png"));
-        assert_eq!(to("x.jpg"), Err("only PNG is saved".into()));
+        assert_eq!(to("x.jpg"), Err("kinetty writes only PNG".into()));
         assert_eq!(to("/no/such/x"), Err("no folder /no/such".into()));
         assert_eq!(target("", &"é".repeat(300), 0.0, false).unwrap().as_os_str().len(), 217);
         assert_eq!(target("", "...", 0.0, false), Ok("picture-00.00.00.000.png".into()));
+    }
+
+    #[test]
+    fn every_message_names_a_file_alike() {
+        assert_eq!(shown(Path::new("/usr/share/../lib/x.png")), "/usr/lib/x.png");
+        assert_eq!(shown(Path::new("/tmp/x.png")), "/tmp/x.png");
+        assert!(shown(Path::new("x.png")).ends_with("/x.png"));
+        let long = shown(&Path::new("/tmp").join("folder/".repeat(9)).join("x.png"));
+        assert!(long.starts_with('…') && long.ends_with("/folder/x.png"), "{long}");
     }
 
     #[test]

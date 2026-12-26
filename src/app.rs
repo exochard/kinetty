@@ -307,6 +307,8 @@ pub enum Tone {
 
 pub struct Message {
     pub text: String,
+    /// What a narrow window shows of it.
+    pub short: Option<String>,
     pub tone: Tone,
     pub until: Instant,
 }
@@ -387,6 +389,8 @@ pub struct App {
     pub ui: Ui,
     pub ctx: Context,
     pub skipped: Vec<bool>,
+    /// The part under the play head when its key was last on offer.
+    offered: Option<usize>,
     /// The automatic skip waiting for mpv's answer: request id and label.
     auto_skip_seek: Option<(u64, String)>,
     pub renderer_stats: Arc<render::Stats>,
@@ -502,6 +506,9 @@ struct Unconfirmed {
     id: u64,
     apply: Box<dyn FnOnce(&mut Settings)>,
 }
+
+/// How long an error stays, unless a key comes first.
+const ERROR_SECS: u64 = 6;
 
 /// A track may hold more lines than mpv has seen.
 const UNREAD: &str = "No earlier line read yet";
@@ -1168,6 +1175,7 @@ impl App {
             },
             ctx,
             skipped,
+            offered: None,
             auto_skip_seek: None,
             renderer_stats,
             pictures: 0,
@@ -1386,7 +1394,7 @@ impl App {
             let name = picture.name.clone();
             match picture.end() {
                 Ok(size) => self.say(Tone::Info, format!("Saved {name}  {:.1} MB", size as f64 / 1e6)),
-                Err(e) => self.say(Tone::Error, format!("Could not save {name}: {e}")),
+                Err(e) => self.say(Tone::Error, format!("Not saved: {name}: {e}")),
             }
             dirty = true;
         }
@@ -1462,6 +1470,7 @@ impl App {
                 let msg = format!("The picture stopped ({f}). Press q to quit; audio keeps playing.");
                 self.ui.message = Some(Message {
                     text: msg,
+                    short: None,
                     tone: Tone::Error,
                     until: now + Duration::from_secs(3600),
                 });
@@ -1470,12 +1479,17 @@ impl App {
             self.reported_failure = failure;
         }
         // Automatic skips happen once per range and per session.
-        if let Some(active) = self.active_skip() {
+        let part = self.active_skip();
+        let entered = std::mem::replace(&mut self.offered, part.as_ref().map(|p| p.index));
+        if let Some(active) = part {
             let ranges = self.skip_ranges();
             let kind = ranges.get(active.index).map(|s| s.kind.clone()).unwrap_or_default();
             let wanted = self.auto_skips(&kind);
             if self.skipped.len() < ranges.len() {
                 self.skipped.resize(ranges.len(), false);
+            }
+            if entered != Some(active.index) && (!wanted || self.skipped[active.index]) {
+                dirty |= self.offer_skip();
             }
             // A stream that cannot seek is left alone; the range stays open in case it can later.
             if wanted
@@ -1583,9 +1597,10 @@ impl App {
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
         let text = crate::text::redact(&text.into());
         crate::text::trace(&format!("say {text}"));
-        let secs = if tone == Tone::Error { 6 } else { 2 };
+        let secs = if tone == Tone::Error { ERROR_SECS } else { 2 };
         self.ui.message = Some(Message {
             text,
+            short: None,
             tone,
             until: Instant::now() + Duration::from_secs(secs),
         });
@@ -1597,6 +1612,19 @@ impl App {
         if let Some(m) = &mut self.ui.message {
             m.until += Duration::from_secs(3600);
         }
+    }
+
+    /// Where a part begins that can be skipped, the status line comes up with
+    /// the key for it. Without one a message has the words.
+    fn offer_skip(&mut self) -> bool {
+        let Some([offer, _]) = ui::skip_offer(self) else {
+            return false;
+        };
+        self.reveal();
+        if self.settings.ui.controls == Controls::Hidden {
+            self.say(Tone::Info, offer);
+        }
+        true
     }
 
     fn reveal(&mut self) {
@@ -1760,6 +1788,7 @@ impl App {
                 };
                 self.ui.pending_seek = None;
                 self.ui.scrub = None;
+                self.offered = None;
                 if let Some(store) = &mut self.ctx.store {
                     let path = self.engine.property("path").unwrap_or_default();
                     match store.open(&path) {
@@ -1805,10 +1834,11 @@ impl App {
                     self.nav.lands(t);
                 }
                 // mpv stays in place when it knows of no line further back.
-                match self.replaying.take() {
-                    Some((_, from)) if now.is_some_and(|t| t < from - 0.1) => self.play_on(),
-                    Some(_) => self.say(Tone::Info, UNREAD),
-                    None => {}
+                if let Some((_, from)) = self.replaying.take() {
+                    match now.filter(|t| *t < from - 0.1) {
+                        Some(t) => self.play_again(t),
+                        None => self.say(Tone::Info, UNREAD),
+                    }
                 }
                 true
             }
@@ -1837,6 +1867,10 @@ impl App {
                         };
                         self.last_error = Some(msg.clone());
                         self.say(Tone::Error, msg.clone());
+                        // The playlist has the reason.
+                        if let (Some(m), Some(item)) = (&mut self.ui.message, label) {
+                            m.short = Some(format!("{} did not play", item.label));
+                        }
                         if self.ctx.is_session() || !self.has_next() {
                             self.end.get_or_insert((EndKind::Error, Some(msg)));
                         }
@@ -2250,8 +2284,10 @@ impl App {
         let from = if whole { f64::MIN } else { self.nav.heard.0 };
         let beginning = known.first().filter(|t| whole && *t <= now);
         if let Some(t) = known.back(now, lines, from).or(beginning) {
-            self.move_to(t + self.subtitle_delay(), Motion::Automatic, None);
-            self.play_on();
+            let t = t + self.subtitle_delay();
+            if self.move_to(t, Motion::Automatic, None).is_some() {
+                self.play_again(t);
+            }
         } else if whole {
             self.say(Tone::Info, "No line before this one");
         } else if let Some(source) = Source::of(&self.engine, slot) {
@@ -2275,7 +2311,8 @@ impl App {
         self.replaying = Some((Instant::now(), self.shown_time().unwrap_or_default()));
     }
 
-    fn play_on(&mut self) {
+    fn play_again(&mut self, from: f64) {
+        self.say(Tone::Info, format!("Again from {}", crate::text::clock(from)));
         if self.media.paused {
             self.set_prop("pause", "no".into());
         }
@@ -2302,7 +2339,7 @@ impl App {
         let tx = self.previews.tx.clone();
         let wake = move || drop(tx.send(AppEvent::PictureSaved));
         let picture = Saving::start(file, over, width, renderer.still((width, height)), wake);
-        let picture = picture.map_err(|e| format!("could not save: {e}"))?;
+        let picture = picture.map_err(|e| e.to_string())?;
         self.say_on(format!("Saving {}", picture.name));
         self.saving.push(picture);
         Ok(())
@@ -2493,6 +2530,7 @@ impl App {
             return;
         }
         self.ui.prompt = None;
+        self.ui.message.take_if(|m| m.tone == Tone::Error);
         let cursor = ui::menu_rows(self, &kind)
             .iter()
             .position(|r| {
@@ -2845,8 +2883,7 @@ impl App {
             }
             Command::Write(name, over) => {
                 let file = self.picture_file(&name, over)?;
-                let whole = std::path::absolute(&file).unwrap_or(file);
-                (format!("save {}", crate::text::from_home(&whole)), None)
+                (format!("save {}", crate::save::shown(&file)), None)
             }
             Command::Profile(name) => (format!("profile {name}"), None),
             Command::Episode(ep) if !self.ctx.is_session() => {
@@ -2916,10 +2953,12 @@ impl App {
     }
 
     fn execute(&mut self, cmd: Command, target: Option<f64>, io: &mut Io<'_>) {
+        let saves = matches!(cmd, Command::Write(..));
+        let wrong = |e: String| if saves { format!("Not saved: {e}") } else { e };
         let preview = match self.preview_command(cmd.clone()) {
             Ok((_, t)) => t,
             Err(e) => {
-                self.say(Tone::Error, e);
+                self.say(Tone::Error, wrong(e));
                 return;
             }
         };
@@ -3010,7 +3049,7 @@ impl App {
             }
         };
         if let Err(e) = result {
-            self.say(Tone::Error, e);
+            self.say(Tone::Error, wrong(e));
         } else if !matches!(repeat, Command::Quit) {
             self.ui.last_command = Some(repeat);
         }
@@ -3173,6 +3212,9 @@ impl App {
             self.ui.precision = Some(p);
             return;
         }
+        // Read by now: what the key brings must not look like the cause.
+        let read = Instant::now() + Duration::from_secs(ERROR_SECS - 1);
+        self.ui.message.take_if(|m| m.tone == Tone::Error && m.until < read);
         if let Some(job) = &self.dialogue {
             let action = key_name(&k).and_then(|name| self.settings.keys.get(&name));
             // The line is on its way.
@@ -3557,7 +3599,11 @@ impl App {
                     } else {
                         &mut self.settings.playback.sub_lang
                     };
-                    let pos = langs.iter().position(|l| l == field).map(|p| p + 1).unwrap_or(0) % langs.len();
+                    let next = if up { 1 } else { langs.len() - 1 };
+                    let pos = langs
+                        .iter()
+                        .position(|l| l == field)
+                        .map_or(0, |p| (p + next) % langs.len());
                     *field = langs[pos].clone();
                     let value = field.clone();
                     if !value.is_empty() {
@@ -3621,11 +3667,10 @@ impl App {
                 self.remember("ui.glyphs", |s| &mut s.ui.glyphs);
             }
             ui::RowAction::Controls => {
-                self.settings.ui.controls = match self.settings.ui.controls {
-                    Controls::OnInput => Controls::Always,
-                    Controls::Always => Controls::Hidden,
-                    Controls::Hidden => Controls::OnInput,
-                };
+                let all = [Controls::OnInput, Controls::Always, Controls::Hidden];
+                let next = if up { 1 } else { all.len() - 1 };
+                let at = all.iter().position(|c| *c == self.settings.ui.controls);
+                self.settings.ui.controls = all[(at.unwrap_or(0) + next) % all.len()];
                 self.remember("ui.controls", |s| &mut s.ui.controls);
             }
             ui::RowAction::Thumbnails => {
@@ -4025,7 +4070,12 @@ impl App {
             && !self.settings.engine.options.contains_key("sub-pos")
             && !self.ctx.options.iter().any(|(key, _)| key == "sub-pos")
         {
-            let position = self.ui.layout.subtitle_position();
+            // Its lines keep off the lower edge, by about 6 percent of the
+            // height unless told otherwise.
+            let margin = "sub-margin-y";
+            let own = self.settings.engine.options.contains_key(margin)
+                || self.ctx.options.iter().any(|(key, _)| key == margin);
+            let position = self.ui.layout.subtitle_position(if own { 0 } else { 4 });
             if position != self.ui.subtitle_position {
                 self.ui.subtitle_position = position;
                 self.set_prop("sub-pos", position.to_string());

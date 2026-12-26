@@ -31,7 +31,7 @@ Every key, command and setting. The [README](../README.md) covers building from 
 | u | undo a subtitle delay change |
 | [ ] | previous or next chapter |
 | < > | previous or next item |
-| Tab | skip the opening or ending under the play head |
+| Tab | skip the opening or ending under the play head; where one begins, the status line comes up with the key |
 | t o i | tracks, settings, playback inspector |
 | ? | keys and commands |
 | : | command line |
@@ -46,13 +46,13 @@ Prefix a step with a count. With the default bindings, `3l` seeks forward
 long seeks, speed and subtitle delay. Esc cancels a prefix. A digit bound
 in `[keys.playback]` keeps its assigned action.
 
-The row above the status line is the timeline. It fills as the file plays, names the chapters where they start and shows marks as their letter. Panels open beside the picture, or below it in a terminal narrower than 100 columns.
+The row above the status line is the timeline. It fills as the file plays, names the chapters where they start and shows marks as their letter. Within a name, the end of the filled part is the play head. Panels open beside the picture, or below it in a terminal narrower than 100 columns.
 
 Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
 
-Press `D` to open the dialogue at the line being spoken, or at the next one during a silence. Type `/` and a phrase to narrow the list as you type. The phrase is marked in every line, and dots on the timeline show where the matches are. Enter keeps the filter and Esc brings back the previous one. Move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Files in an older encoding use the text mpv decoded, which needs a libmpv with the `sub-lines` property. Image subtitles and text burned into the picture have no searchable cues.
+Press `D` to open the dialogue at the line being spoken, or at the next one during a silence. Type `/` and a phrase to narrow the list as you type. The phrase is marked in every line, and dots on the timeline, in place of the chapter names, show where the matches are. Enter keeps the filter and Esc brings back the previous one. Move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Files in an older encoding use the text mpv decoded, which needs a libmpv with the `sub-lines` property. Image subtitles and text burned into the picture have no searchable cues.
 
-If a matching track is out of sync, pause at the first voice after a silence. Press D, select the line that should start there and press =. The heading shows the resulting delay. Press = again to apply it to the whole track, or move the cursor to withdraw it. Press u to go back. Use z for earlier or x for later. The command :delay 0 restores the original timing. If the lines describe another scene throughout the episode, switch tracks or sources.
+If a matching track is out of sync, pause at the first voice after a silence. Press D, select the line that should start there and press = to sync the subtitles to it. The heading shows the resulting delay. Press = again to apply it to the whole track, or move the cursor to withdraw it. Press u to go back. Use z for earlier or x for later. The command :delay 0 restores the original timing. If the lines describe another scene throughout the episode, switch tracks or sources.
 
 Press `p` to preview. Move one timeline cell with `h` or `l`. Zoom in with `k` and out with `j`. Comma and period move by the nominal frame duration when available, so variable frame rates can give uneven steps. Enter seeks to the preview. Esc leaves playback alone. Pause first to keep the picture still while you look around.
 
