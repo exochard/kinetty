@@ -397,20 +397,35 @@ impl App {
                 });
             }
         }
-        if self.previews.fine.is_none() && !large.is_empty() {
+        // Finding a page takes seconds, so one decoder does it for both.
+        let page = !small_ones.is_empty() && page(self);
+        // Before the other decoder starts: a new one here ends both.
+        let mut strip = small_ones.is_empty();
+        if !strip
+            && !page
+            && let Some(worker) = self.preview_worker()
+        {
+            worker.look(std::mem::take(&mut small_ones));
+            strip = true;
+        }
+        if self.previews.fine.is_none() && (page || !large.is_empty()) {
             self.previews.fine = self.decoder(true);
         }
-        // Finding a page takes seconds, so one decoder does it for both.
-        let small_worker = match !small_ones.is_empty() && page(self) {
-            true => self.previews.fine.as_ref(),
-            false if small_ones.is_empty() => None,
-            false => self.preview_worker(),
-        };
-        if let Some(worker) = small_worker {
+        let fine = self.previews.fine.as_ref();
+        if let Some(worker) = fine.filter(|_| page) {
             worker.look(small_ones);
+            strip = true;
         }
-        if let Some(worker) = &self.previews.fine {
+        let ends = fine.is_some() || large.is_empty();
+        if let Some(worker) = fine {
             large.into_iter().for_each(|ask| worker.look(vec![ask]));
+        }
+        // What nobody took is asked for again.
+        if let Some(clip) = &mut self.ui.clip {
+            clip.pictures.strip_asked.take_if(|_| !strip);
+            if !ends {
+                clip.pictures.asked = Default::default();
+            }
         }
         self.draw_clip(&place, io);
         moved

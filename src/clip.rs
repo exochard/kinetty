@@ -281,12 +281,30 @@ const STUCK: Duration = Duration::from_secs(90);
 const LEAVING: Duration = Duration::from_secs(5);
 
 /// Encode into `part`. `news` is told of every further percent.
-pub fn write(job: Job, part: &Path, order: &Order, mut news: impl FnMut()) -> Result<(), String> {
+pub fn write(mut job: Job, part: &Path, order: &Order, mut news: impl FnMut()) -> Result<(), String> {
     yield_to_the_film();
+    if encode(&job, part, order, &mut news)? == Sound::Over {
+        for (_, value) in job.now.iter_mut().filter(|(name, _)| *name == "aid") {
+            *value = "no".into();
+        }
+        encode(&job, part, order, &mut news)?;
+    }
+    Ok(())
+}
+
+/// What came of the sound of a clip.
+#[derive(PartialEq)]
+enum Sound {
+    Written,
+    /// It ends before the clip begins. mpv's encoder would wait for it.
+    Over,
+}
+
+fn encode(job: &Job, part: &Path, order: &Order, news: &mut impl FnMut()) -> Result<Sound, String> {
     let failed = |e: crate::mpv::Error| e.message;
     let length = job.ends[1] - job.ends[0];
     let far = crate::opening::network(&job.source);
-    let mpv = Mpv::new(&options(&job, part)?).map_err(failed)?;
+    let mpv = Mpv::new(&options(job, part)?).map_err(failed)?;
     for h in &job.headers {
         mpv.command(&["change-list", "http-header-fields", "append", h])
             .map_err(failed)?;
@@ -295,11 +313,12 @@ pub fn write(job: Job, part: &Path, order: &Order, mut news: impl FnMut()) -> Re
         mpv.command(&["change-list", "audio-files", "append", sound])
             .map_err(failed)?;
     }
-    let extras = job.rules.extras.clone();
-    let mut door = Door::new(job.rules);
+    let extras = &job.rules.extras;
+    let mut door = Door::new(job.rules.clone());
     mpv.hook_opening().map_err(failed)?;
     mpv.command(&["loadfile", &job.source]).map_err(failed)?;
     let mut why: Option<String> = None;
+    let mut broken = false;
     // When it last came further, once the film is open.
     let mut moved: Option<(Instant, [Option<String>; 2])> = None;
     loop {
@@ -324,8 +343,9 @@ pub fn write(job: Job, part: &Path, order: &Order, mut news: impl FnMut()) -> Re
                 }
                 mpv.command(&["set", "pause", "no"]).map_err(failed)?;
             }
-            Event::Log { level, text, .. } if why.is_none() && matches!(level.as_str(), "error" | "fatal") => {
-                why = Some(text.trim_end().trim_end_matches('.').to_owned());
+            Event::Log { prefix, level, text } if matches!(level.as_str(), "error" | "fatal") => {
+                broken |= far && READERS.contains(&prefix.as_str());
+                why.get_or_insert_with(|| text.trim_end().trim_end_matches('.').to_owned());
             }
             Event::EndFile(EndReason::Eof, _) => break,
             Event::EndFile(EndReason::Redirect, _) => {}
@@ -338,6 +358,9 @@ pub fn write(job: Job, part: &Path, order: &Order, mut news: impl FnMut()) -> Re
         if let Some((since, last)) = &mut moved {
             if *last != now {
                 (*since, *last) = (Instant::now(), now);
+            } else if since.elapsed() > Duration::from_secs(1) && !broken && silent(&mpv, job, far) {
+                stop(mpv);
+                return Ok(Sound::Over);
             } else if since.elapsed() > STUCK {
                 stop(mpv);
                 return Err(why.unwrap_or("nothing more comes from the film".into()));
@@ -353,12 +376,29 @@ pub fn write(job: Job, part: &Path, order: &Order, mut news: impl FnMut()) -> Re
     // The end of the file is written when the core goes.
     drop(mpv);
     match playing_time(part) {
-        // A server that goes away looks like the end of the film.
-        Ok(Some(time)) if far && time < length - 1.0 => Err("the server broke off".into()),
-        Ok(Some(_)) => Ok(()),
+        // A server that goes away looks like the end of the film, but for what
+        // its reader says.
+        Ok(Some(time)) if broken && time < length - 1.0 => Err("the server broke off".into()),
+        Ok(Some(_)) => Ok(Sound::Written),
         Ok(None) => Err(why.unwrap_or("the encoder wrote no picture".into())),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Who tells of a server in mpv's log.
+const READERS: [&str; 5] = ["curl", "ffmpeg", "ffmpeg/demuxer", "lavf", "stream"];
+
+/// Whether an encoder waits for sound that the film no longer has: its reader
+/// is done and holds none.
+fn silent(mpv: &Mpv, job: &Job, far: bool) -> bool {
+    let own = !job.files.iter().any(|(name, _)| *name == "aid");
+    let wanted = own && mpv.property("aid").is_some_and(|id| id != "no");
+    if !wanted || mpv.property("audio-params").is_some() || mpv.property("time-pos").is_none() {
+        return false;
+    }
+    let state = mpv.property("demuxer-cache-state").unwrap_or_default();
+    let has = |what: &str| state.contains(what);
+    (has("\"eof\":true") || !far && has("\"idle\":true")) && !has("\"type\":\"audio\"")
 }
 
 /// End a core that is stuck. One that waits for a server lets go of its file.
@@ -512,13 +552,13 @@ fn encoder() -> Result<(&'static str, &'static str), String> {
     found.ok_or("this FFmpeg has no H.264 encoder".into())
 }
 
-/// How many seconds an MP4 plays, by its index, which is written last. None for
-/// a file without one.
+/// How many seconds the shortest track of an MP4 plays, by the index of the
+/// file, which is written last. None for a file without one.
 fn playing_time(file: &Path) -> std::io::Result<Option<f64>> {
     let mut file = std::fs::File::open(file)?;
     let length = file.metadata()?.len();
     let mut at = 0u64;
-    let mut time = None;
+    let mut index = None;
     while at + 8 <= length {
         let mut head = [0u8; 16];
         file.seek(SeekFrom::Start(at))?;
@@ -529,27 +569,49 @@ fn playing_time(file: &Path) -> std::io::Result<Option<f64>> {
             1 if read == 16 => u64::from_be_bytes(head[8..].try_into().expect("eight bytes")),
             size => u64::from(size),
         };
-        if size < 8 || at + size > length {
+        if size < 8 || size > length - at {
             return Ok(None);
         }
         if &head[4..8] == b"moov" {
-            // Its first box is the header, whose version 1 has longer numbers.
-            let mut about = [0u8; 40];
+            let mut body = Vec::new();
             file.seek(SeekFrom::Start(at + 8))?;
-            file.read_exact(&mut about)?;
-            let number = |i: usize| u32::from_be_bytes(about[i..i + 4].try_into().expect("four bytes"));
-            let (scale, length) = match about[8] {
-                1 => (
-                    number(28),
-                    f64::from(number(32)) * 2f64.powi(32) + f64::from(number(36)),
-                ),
-                _ => (number(20), number(24).into()),
-            };
-            time = Some(length / f64::from(scale.max(1)));
+            (&mut file).take(size - 8).read_to_end(&mut body)?;
+            index = Some(body);
         }
         at += size;
     }
-    Ok(time)
+    Ok(index.and_then(|index| {
+        let header = boxes(&index).find(|(name, _)| name == b"mvhd")?.1;
+        // Version 1 has longer times.
+        let long = header.first() == Some(&1);
+        let scale = number(header, if long { 20 } else { 12 }, false)?;
+        let track = |(_, track)| {
+            let (_, header) = boxes(track).find(|(name, _)| name == b"tkhd")?;
+            let long = header.first() == Some(&1);
+            number(header, if long { 28 } else { 20 }, long)
+        };
+        let shortest = boxes(&index)
+            .filter(|(name, _)| name == b"trak")
+            .filter_map(track)
+            .min()?;
+        Some(shortest as f64 / scale.max(1) as f64)
+    }))
+}
+
+/// The boxes in a box, by name.
+fn boxes(mut body: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let size = number(body, 0, false)? as usize;
+        let one = body.get(..size).filter(|one| one.len() >= 8)?;
+        body = &body[size..];
+        Some((&one[4..8], &one[8..]))
+    })
+}
+
+/// A number of four bytes, or of eight.
+fn number(body: &[u8], at: usize, long: bool) -> Option<u64> {
+    let bytes = body.get(at..at + if long { 8 } else { 4 })?;
+    Some(bytes.iter().fold(0, |sum, byte| sum << 8 | u64::from(*byte)))
 }
 
 #[cfg(test)]
@@ -628,17 +690,25 @@ mod tests {
             let size = (8 + body.len() as u32).to_be_bytes();
             [&size[..], name, body].concat()
         };
-        let header = |version: u32, numbers: &[u32]| {
+        let header = |name: &[u8; 4], version: u32, numbers: &[u32]| {
             let numbers = numbers.iter().flat_map(|n| n.to_be_bytes());
             let body = [
                 &(version << 24).to_be_bytes()[..],
                 &numbers.collect::<Vec<_>>(),
-                &[0; 80],
+                &[0; 60],
             ]
             .concat();
-            part(b"moov", &part(b"mvhd", &body))
+            part(name, &body)
         };
-        let (short, long) = (header(0, &[1, 2, 600, 1500]), header(1, &[0, 1, 0, 2, 1000, 0, 4000]));
+        let track = |version, numbers: &[u32]| part(b"trak", &header(b"tkhd", version, numbers));
+        // The film has the length of its longest track.
+        let film = header(b"mvhd", 0, &[1, 2, 600, 3000]);
+        let short = part(
+            b"moov",
+            &[film, track(0, &[1, 2, 1, 0, 3000]), track(0, &[1, 2, 2, 0, 1500])].concat(),
+        );
+        let film = header(b"mvhd", 1, &[0, 1, 0, 2, 1000, 0, 4000]);
+        let long = part(b"moov", &[film, track(1, &[0, 1, 0, 2, 1, 0, 0, 4000])].concat());
         let (start, film) = (part(b"ftyp", &[7; 4]), part(b"mdat", &[7; 9]));
         for (parts, time) in [
             ([&start[..], &short, &film], Some(2.5)),

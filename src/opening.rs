@@ -71,9 +71,9 @@ impl Rules {
         if self.origin(mpv, &at, &path) == Origin::Listed {
             rules.listed.insert(path.clone());
         }
-        // A page has another address once it is found.
+        // A page has another address once it is found, whoever let yt-dlp look.
         let found = mpv.property("stream-open-filename").is_some_and(|open| open != path);
-        let page = self.typed_pages && is_page(&path) && found;
+        let page = is_page(&path) && found;
         let still = now()? == (path.clone(), at);
         rules.again = Some(Again { path, page });
         still.then_some(rules)

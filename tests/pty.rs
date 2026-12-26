@@ -6232,6 +6232,35 @@ fn a_clip_of_one_channel_comes_to_an_end() {
 }
 
 #[test]
+fn a_clip_after_the_end_of_the_sound_has_its_pictures() {
+    let dir = scratch("clip-quiet");
+    let film = dir.join("quiet.mkv");
+    let picture = "color=gray:size=160x90:rate=25:duration=12";
+    let sound = "sine=duration=3";
+    ffmpeg(
+        &[
+            "-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", sound, "-c:v", "ffv1", "-c:a", "flac",
+        ],
+        &film,
+    );
+    let clip = cut(&dir, "quiet-clip", &film, &[], ["6", "9"], "");
+    assert_eq!(brightness(&clip).len(), 75);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_clip_from_a_server_may_have_few_pictures() {
+    let dir = scratch("clip-sparse");
+    let film = dir.join("sparse.mkv");
+    let picture = "color=gray:size=160x90:rate=1/3:duration=30";
+    ffmpeg(&["-f", "lavfi", "-i", picture, "-c:v", "ffv1"], &film);
+    let film = serve_film(film.to_str().unwrap(), Arrives::Whole);
+    let clip = cut(&dir, "sparse-clip", Path::new(&film), &[], ["1", "11"], "");
+    assert!(!brightness(&clip).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_clip_of_a_recording_without_an_index_begins_where_it_says() {
     let dir = scratch("clip-ts");
     let numbered = numbered(&dir);
@@ -6500,6 +6529,20 @@ fn a_clip_a_server_breaks_off_is_not_saved() {
 }
 
 #[test]
+fn a_clip_shows_both_ends_and_the_strip_at_once() {
+    let mut t = paused("clip-first", &["--set", "ui.hide_after=60", &clip(30)], 120, 40);
+    t.send(b":10\r");
+    t.sees("0:10");
+    t.send(b"c");
+    t.see("three pictures", |_| {
+        let out = t.output();
+        ["i=4,", "i=5,", "i=6,"].iter().all(|id| out.contains(id))
+    });
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+}
+
+#[test]
 fn a_film_ytdlp_found_in_a_list_can_be_cut() {
     let dir = scratch("clip-page");
     for page in ["watch", "episode"] {
@@ -6516,19 +6559,23 @@ fn a_film_ytdlp_found_in_a_list_can_be_cut() {
     let says =
         format!("#!/bin/sh\ncase \"$*\" in */watch*) echo '{list}';; */episode*) echo '{film}';; *) exit 1;; esac\n");
     std::fs::write(log.with_file_name("yt-dlp"), says).unwrap();
-    let trace = dir.join("trace");
-    let env = [("PATH", path.as_str()), ("KINETTY_TRACE", trace.to_str().unwrap())];
-    let mut t = Term::spawn("clip-page-tty", true, &args(&[&page]), Stdio::null(), &env);
-    assert!(t.playing(Duration::from_secs(20)), "{}", t.output());
-    t.send(format!(" :5\rv:7\rv:clip {}/page\r", dir.display()).as_bytes());
-    t.see("three pictures", |_| {
-        let out = t.output();
-        ["i=4,", "i=5,", "i=6,"].iter().all(|id| out.contains(id))
-    });
-    t.send(b"\r");
-    wait_for_trace(&trace, "say Saved", 1);
-    t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(10)), Some(0));
+    // With the limits of kinetty for yt-dlp, and with those of mpv.
+    for (name, own) in [("page", &[][..]), ("own", &["--set", "engine.options.ytdl=\"yes\""])] {
+        let trace = dir.join(format!("trace-{name}"));
+        let env = [("PATH", path.as_str()), ("KINETTY_TRACE", trace.to_str().unwrap())];
+        let given = [own, &[page.as_str()]].concat();
+        let mut t = Term::spawn(name, true, &args(&given), Stdio::null(), &env);
+        assert!(t.playing(Duration::from_secs(20)), "{}", t.output());
+        t.send(format!(" :5\rv:7\rv:clip {}/{name}\r", dir.display()).as_bytes());
+        t.see("three pictures", |_| {
+            let out = t.output();
+            ["i=4,", "i=5,", "i=6,"].iter().all(|id| out.contains(id))
+        });
+        t.send(b"\r");
+        wait_for_trace(&trace, "say Saved", 1);
+        t.send(b"q");
+        assert_eq!(t.wait_exit(Duration::from_secs(10)), Some(0));
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
