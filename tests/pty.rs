@@ -6124,6 +6124,13 @@ fn a_clip_plays_in_its_place_and_the_film_goes_on_where_it_was() {
         let has = |text: &str| s.iter().any(|r| r.contains(text));
         has("Start  0:10.000") && has("End  0:12.000") && has("Space play") && !has("╋")
     });
+    // A narrow window has all of the keys on two rows.
+    t.resize(66, 40);
+    t.see("every key", |s| {
+        let row = |text: &str| s.iter().position(|r| r.contains(text));
+        row("H L second").is_some() && row("Esc back") == row("H L second").map(|y| y + 1)
+    });
+    t.resize(120, 40);
     // Both large pictures and the strip.
     t.see("three pictures", |_| {
         let out = t.output();
@@ -6131,7 +6138,8 @@ fn a_clip_plays_in_its_place_and_the_film_goes_on_where_it_was() {
     });
     t.send(b" ");
     t.see("the head between the ends", |s| {
-        s.iter().any(|r| r.contains('╋')) && s.iter().any(|r| r.contains("Space stop"))
+        let has = |text: &str| s.iter().any(|r| r.contains(text));
+        has("━│") && has("Play  0:1") && has("Space stop")
     });
     t.send(b" ");
     t.sees("Space play");
@@ -6234,6 +6242,29 @@ fn words_beside_the_timeline_are_not_part_of_it() {
         s[37].contains(" 0:15 ") && !s[37].contains("| PAUSE  0:14")
     });
     assert!(t.screen()[37].contains("Part A"), "{}", t.screen()[37]);
+    // A mark shows the place on the line, which stays flat.
+    assert_eq!(t.screen()[38].chars().nth(61), Some('o'), "{}", t.screen()[38]);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+}
+
+#[test]
+fn a_wave_leaves_the_state_and_the_time_in_sight() {
+    let film = clip(30);
+    let options = ["--set", "ui.hide_after=60", &film];
+    let mut t = paused("aside", &options, 120, 40);
+    t.send(b":14\r");
+    t.see("the state over the line", |s| s[37].contains("PAUSE  0:14"));
+    // Right on the play head the wave takes the row over the line.
+    t.send(b"\x1b[<35;58;39M");
+    t.see("the state under it, and the chapter once", |s| {
+        let named = s.iter().filter(|r| r.contains("Part A")).count();
+        !s[37].contains("PAUSE") && s[39].contains("│ PAUSE  0:14") && named == 1
+    });
+    t.send(b"\x1b[<35;5;5M");
+    t.see("both back in their places", |s| {
+        s[37].contains("PAUSE  0:14") && s[39].contains("Part A") && !s[39].contains("PAUSE")
+    });
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
 }

@@ -1439,7 +1439,13 @@ impl App {
             let picture = self.saving.remove(i);
             let name = picture.name.clone();
             match picture.end() {
-                Ok(size) => self.say(Tone::Info, format!("Saved {name}  {:.1} MB", size as f64 / 1e6)),
+                Ok(size) => {
+                    self.say(Tone::Info, format!("Saved {name}  {:.1} MB", size as f64 / 1e6));
+                    // Whoever waited for it may be looking at the film.
+                    if let Some(m) = &mut self.ui.message {
+                        m.until = now + Duration::from_secs(ERROR_SECS);
+                    }
+                }
                 Err(e) => self.say(Tone::Error, format!("Not saved: {name}: {e}")),
             }
             dirty = true;

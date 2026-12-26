@@ -198,6 +198,8 @@ pub fn strip(clip: &Clip, size: (u32, u32), small: (u32, u32), paper: Rgb) -> Ve
         out.extend([paper[0], paper[1], paper[2], 255]);
     }
     let empty = mix([128; 3], paper, 14, 100);
+    // Darker than the clip is outside of it, also when the film is a dark one.
+    let dim = if paper.iter().all(|c| *c < 128) { [0; 3] } else { paper };
     for x in 0..width {
         let time = window.start + (x as f64 + 0.5) / width as f64 * window.span(fits);
         let place = time / window.step;
@@ -217,8 +219,8 @@ pub fn strip(clip: &Clip, size: (u32, u32), small: (u32, u32), paper: Rgb) -> Ve
             let shown = picture.and_then(|p| p.get(from..from + 3)).unwrap_or(&empty);
             let to = (y * width + x) * 4;
             for c in 0..3 {
-                let (ink, paper) = (u32::from(shown[c]), u32::from(paper[c]));
-                out[to + c] = ((ink * part + paper * (100 - part)) / 100) as u8;
+                let (ink, dim) = (u32::from(shown[c]), u32::from(dim[c]));
+                out[to + c] = ((ink * part + dim * (100 - part)) / 100) as u8;
             }
         }
     }

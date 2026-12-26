@@ -397,8 +397,8 @@ impl App {
     /// What is on its way to a file, and how far it is.
     fn saving_text(&self) -> String {
         let names = self.saving.iter().map(|saving| match saving.percent() {
-            Some(percent) => format!("{}  {percent}%", saving.name),
-            None => saving.name.clone(),
+            Some(percent) => format!("{percent}%  {}", saving.file_name()),
+            None => saving.file_name().into(),
         });
         let names = names.collect::<Vec<_>>().join(", ");
         let leave = if self.leaving { "; q leaves without it" } else { "" };

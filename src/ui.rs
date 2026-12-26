@@ -96,6 +96,8 @@ pub struct Layout {
     /// The cell of the timeline the pointer or a precise seek is at.
     pub cursor: Option<usize>,
     /// The time over the timeline, and the column it is for.
+    /// The state and the time, where a wave has their place over the line.
+    aside: Option<Spans>,
     pub hover_tip: Option<(Rect, u16)>,
     controls_top: Option<u32>,
     /// Where the picture over that time begins.
@@ -210,6 +212,8 @@ struct Glyph {
     edge: &'static str,
     /// An end of a clip.
     post: &'static str,
+    /// The cursor on a line without a wave.
+    here: &'static str,
     ell: bool,
 }
 
@@ -225,6 +229,7 @@ const UNICODE: Glyph = Glyph {
     rule: "─",
     edge: "┃",
     post: "┃",
+    here: "●",
     ell: false,
 };
 
@@ -240,6 +245,7 @@ const ASCII: Glyph = Glyph {
     rule: "-",
     edge: ">",
     post: "|",
+    here: "o",
     ell: true,
 };
 
@@ -542,10 +548,11 @@ fn layout_clip(app: &App, clip: &crate::clip::Clip, l: &mut Layout, aspect: f64,
             true => (Role::Title, Role::Heading),
             false => (Role::Muted, Role::Muted),
         };
-        let mut head = vec![
-            (format!("{}  ", ENDS[end]), name),
-            (crate::timeline::timestamp(clip.ends[end]), time),
-        ];
+        // An end the clip plays over gives its place to the time that runs.
+        let running = app.media.time.filter(|_| clip.playing && chosen);
+        let title = if running.is_some() { "Play" } else { ENDS[end] };
+        let shown = running.map_or(clip.ends[end], |now| now.clamp(clip.ends[0], clip.ends[1]));
+        let mut head = vec![(format!("{title}  "), name), (crate::timeline::timestamp(shown), time)];
         head.insert(0, (if chosen { g.edge } else { " " }.into(), Role::Accent));
         head.insert(1, (" ".into(), Role::Text));
         push(&mut l.items, at, top, head, Some(Hit::ClipEnd(end)), true);
@@ -616,7 +623,9 @@ fn layout_clip(app: &App, clip: &crate::clip::Clip, l: &mut Layout, aspect: f64,
     }
     if let Some(now) = app.media.time.filter(|_| clip.playing) {
         let at = column(now).clamp(a, b);
-        push(&mut l.items, at, line.y, vec![(g.head.into(), Role::Head)], None, true);
+        for row in y..=line.y {
+            push(&mut l.items, at, row, vec![(g.stem.into(), Role::Chosen)], None, false);
+        }
     }
     layout_clip_times(clip, l, line, [a, b], fits, g);
     layout_clip_foot(app, clip, l, Rect::new(x, line.y + 1 + more + air, w, 1), g);
@@ -706,7 +715,15 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
     if chosen.is_none() {
         keys.retain(|key| !key.starts_with("s "));
     }
-    // What a narrow window can best do without goes first.
+    // A tall window has a second row for them. In a low one, what it can best
+    // do without goes first.
+    let mut r = r;
+    if width(&keys.join("  ")) > whole && app.ui.size.rows >= 30 {
+        let first = (1..keys.len()).rev().find(|n| width(&keys[..*n].join("  ")) <= whole);
+        let rest = keys.split_off(first.unwrap_or(keys.len()));
+        push(&mut l.items, r.x, r.y, hint_spans(&keys.join("  ")), None, true);
+        (keys, r.y) = (rest, r.y + 1);
+    }
     for spare in ["s subtitles", "H L second", "Tab other end", "h l frame"] {
         if width(&keys.join("  ")) <= whole {
             break;
@@ -728,7 +745,9 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
     if room < used {
         return;
     }
-    if let Some(file) = app.clip_file().ok().filter(|_| room >= used + 16) {
+    // The name it gets by itself is told when it is saved.
+    let named = !clip.typed.0.is_empty() && room >= used + 16;
+    if let Some(file) = app.clip_file().ok().filter(|_| named) {
         let name = crate::save::shown(&file, room - used);
         facts.push((format!("   {name}"), Role::Muted));
     }
@@ -897,10 +916,14 @@ fn layout_state(app: &App, l: &mut Layout, c: Place, t: f64, g: &Glyph) {
     let first = places(w).next().unwrap_or(c.x);
     let place = places(w).find(|x| clear(*x, w));
     let place = place.or((l.cursor.is_none() && clear(first, w.min(c.w))).then_some(first));
+    if place.is_none() {
+        l.aside = Some(flag.clone());
+    }
     let (stem, end_clear) = (flat(head, 1), clear(c.right() - end.min(c.w), end));
+    let pole = pole(app, head - bar.x);
     let last = place.map_or(0, |x| x + w).max(head + 1);
     if stem {
-        push(&mut l.items, head, y, vec![(g.stem.into(), Role::Head)], None, true);
+        push(&mut l.items, head, y, vec![(g.stem.into(), pole)], None, true);
     }
     if let Some(x) = place {
         if l.cursor.is_none() {
@@ -922,15 +945,25 @@ fn layout_state(app: &App, l: &mut Layout, c: Place, t: f64, g: &Glyph) {
     }
 }
 
+/// The play head, which in the strip stands on the colours of the film.
+fn pole(app: &App, cell: u16) -> Role {
+    if app.ui.wave.height(cell.into()) < 1.0 {
+        Role::Head
+    } else {
+        Role::Chosen
+    }
+}
+
 /// How close to the cursor text over the timeline may come.
 const CLEAR: u16 = 12;
 
 /// What differs from normal, with what turns it back.
 fn differs(app: &App, g: &Glyph) -> Vec<(String, Role, Option<Hit>)> {
     let mut out: Vec<(String, Role, Option<Hit>)> = Vec::new();
-    if app.nav.loop_start.is_some() {
-        let text = if app.nav.loop_end.is_some() { "loop" } else { "loop A" };
-        out.push((text.into(), Role::Accent, Some(Hit::Button(ActionId::Loop))));
+    if let Some(start) = app.nav.loop_start {
+        let end = app.nav.loop_end.map(clock).unwrap_or_default();
+        let text = own(g, format!("loop {}–{end}", clock(start)));
+        out.push((text, Role::Accent, Some(Hit::Button(ActionId::Loop))));
     }
     if app.media.mute {
         out.push(("muted".into(), Role::Accent, Some(Hit::Button(ActionId::Mute))));
@@ -978,10 +1011,13 @@ fn layout_foot(app: &App, l: &mut Layout, c: Place, t: f64, note: Option<Note>, 
         });
         while wide(&right) > whole / 2 && right.pop().is_some() {}
         let limit = c.right() - wide(&right) as u16;
+        let aside = l.aside.take();
         let chapter = app.current_chapter_title(t).unwrap_or_default();
         let offers: Vec<String> = skip_offer(app).into_iter().flatten().collect();
         // An offer says itself what plays now.
         let name = match plate {
+            // The wave names the chapter it is in.
+            _ if aside.is_some() => aside.iter().flatten().map(|(text, _)| text.as_str()).collect(),
             true if offers.is_empty() => chapter,
             true => String::new(),
             false => app.display_title(),
@@ -1018,11 +1054,23 @@ fn layout_foot(app: &App, l: &mut Layout, c: Place, t: f64, note: Option<Note>, 
             };
         let x = if before { edge - 1 - all as u16 } else { after };
         if let Some(head) = head.filter(|head| head + 1 < limit || right.is_empty()) {
-            push(&mut l.items, head, y, vec![(g.stem.into(), Role::Head)], None, true);
+            push(
+                &mut l.items,
+                head,
+                y,
+                vec![(g.stem.into(), pole(app, head - c.x))],
+                None,
+                true,
+            );
         }
         let mut x = x;
         if !name.is_empty() {
-            x = push(&mut l.items, x, y, vec![(name, Role::Muted)], None, true) + 2;
+            let whole = |flag: &Spans| flag.iter().map(|(text, _)| width(text)).sum::<usize>() == width(&name);
+            let (spans, hit) = match aside.filter(whole) {
+                Some(flag) => (flag, PAUSE),
+                None => (vec![(name, Role::Muted)], None),
+            };
+            x = push(&mut l.items, x, y, spans, hit, true) + 2;
         }
         if !offer.is_empty() {
             let mut spans = hint_spans(&offer);
@@ -1415,7 +1463,8 @@ fn line_items(app: &App, l: &mut Layout, bar: Rect, t: f64, g: &Glyph) {
         for i in &gaps {
             cells[*i] = (' ', Role::Text);
         }
-        if let Some(i) = line(menu.cursor) {
+        // Beside the head it would look like a second one.
+        if let Some(i) = line(menu.cursor).filter(|i| head.is_none_or(|head| i.abs_diff(head) > 1)) {
             cells[i] = (g.chosen, Role::Chosen);
         }
     }
@@ -1492,7 +1541,19 @@ fn line_items(app: &App, l: &mut Layout, bar: Rect, t: f64, g: &Glyph) {
             &mut l.items,
             bar.x + head as u16,
             bar.y,
-            vec![(g.head.into(), role)],
+            vec![(if high < 1.0 { g.head.into() } else { g.post.into() }, role)],
+            None,
+            true,
+        );
+    }
+    // Where no wave rises, a mark says where the cursor is.
+    let flat = g.ell || app.ui.no_color;
+    if let Some(at) = l.cursor.filter(|at| flat && Some(*at) != head) {
+        push(
+            &mut l.items,
+            bar.x + at as u16,
+            bar.y,
+            vec![(g.here.into(), Role::Chosen)],
             None,
             true,
         );
@@ -2406,9 +2467,9 @@ fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
         Role::RowDanger => on(p.danger, p.row),
         Role::RowMatch => on(p.accent, p.row).add_modifier(Modifier::UNDERLINED),
         Role::Line(Part::Played | Part::Loop) | Role::Tick(Part::Played | Part::Loop) => base(p.accent),
-        Role::Line(Part::Buffered) => base(mix(p.accent, p.panel, 5, 9)),
-        Role::Line(Part::Rest) => base(mix(p.muted, p.panel, 2, 5)),
-        Role::Tick(_) => base(mix(p.muted, p.panel, 2, 3)),
+        Role::Line(Part::Buffered) => base(mix(p.accent, p.panel, 4, 5)),
+        Role::Line(Part::Rest) => base(mix(mix(p.accent, p.muted, 1, 2), p.panel, 5, 8)),
+        Role::Tick(_) => base(p.muted),
         Role::Mark => on(p.panel, p.accent).add_modifier(Modifier::BOLD),
         Role::Film(colour) => base(colour),
         Role::HeadIn(colour) => on(p.text, colour).add_modifier(Modifier::BOLD),

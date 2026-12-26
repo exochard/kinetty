@@ -169,6 +169,11 @@ pub struct Saving {
 }
 
 impl Saving {
+    /// The name without the way to it.
+    pub fn file_name(&self) -> &str {
+        self.name.rsplit('/').next().unwrap_or(&self.name)
+    }
+
     /// `picture` brings opaque RGBA rows of `width` pixels. `wake` runs on the
     /// thread that writes, once [`Saving::end`] no longer waits.
     pub fn picture(
