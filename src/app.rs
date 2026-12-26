@@ -1029,15 +1029,17 @@ fn extras(ctx: &mut Context, settings: &Settings) -> Vec<Extra> {
     let far = ctx.sources.iter().any(|s| opening::network(s));
     // Sound that waits for its sender would take a film's own parts from it.
     // What comes over the network with it could have such parts as well.
-    let late = ctx.audio_files.iter().any(|s| opening::needs_own_limits(s));
+    let given = |option: &str| {
+        let own = ctx.options.iter().rev().find(|(k, _)| k == option).map(|(_, v)| v);
+        own.or_else(|| settings.engine.options.get(option)).map(String::as_str)
+    };
+    let transport = given("rtsp-transport");
+    let late = ctx.audio_files.iter().any(|s| opening::may_listen(s, transport));
+    let free = |option: &str| given(option).is_none_or(|v| v == "auto");
+    let (sound_free, captions_free) = (free("aid"), free("sid"));
     let own = |s: &mut String| opening::network(s) == far && !(far && late) && !opening::needs_own_limits(s);
     let apart: Vec<String> = ctx.audio_files.extract_if(.., |s| !own(s)).collect();
-    let free = |option: &str| {
-        let own = ctx.options.iter().find(|(k, _)| k == option).map(|(_, v)| v);
-        own.or_else(|| settings.engine.options.get(option))
-            .is_none_or(|v| v == "auto")
-    };
-    let first = free("aid") && ctx.audio_files.is_empty();
+    let first = sound_free && ctx.audio_files.is_empty();
     let sound = apart.into_iter().enumerate().map(|(i, path)| Extra {
         name: crate::text::address_name(&path),
         add: vec![
@@ -1047,7 +1049,7 @@ fn extras(ctx: &mut Context, settings: &Settings) -> Vec<Extra> {
         ],
         path,
     });
-    let primary = free("sid");
+    let primary = captions_free;
     let command = |(i, s): (usize, &crate::session::SubFile)| {
         let mode = if primary && i == 0 { "select" } else { "auto" };
         let mut add = vec!["sub-add".to_string(), s.path.clone(), mode.into()];

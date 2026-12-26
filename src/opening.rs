@@ -556,6 +556,13 @@ fn is_rtsp(address: &str) -> bool {
     is(address, &["rtsp", "rtsps"])
 }
 
+/// Whether sound from here may listen on this machine for what it plays.
+/// `transport` is mpv's option for RTSP.
+pub fn may_listen(address: &str, transport: Option<&str>) -> bool {
+    let packets = transport.is_some_and(|by| !["tcp", "http"].contains(&by));
+    waits_by_nature(address) || is_rtsp(address) && packets
+}
+
 /// Whether sound from here cannot share the limits of the film beside it.
 pub fn needs_own_limits(address: &str) -> bool {
     waits_by_nature(address) || is_rtsp(address)
