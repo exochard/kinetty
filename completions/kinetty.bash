@@ -1,5 +1,12 @@
 # bash completion for kinetty
 
+# Whether a name begins with what was typed, in capitals or not. Beyond A to Z
+# bash and the player disagree on which letters are the same.
+_kinetty_begins() {
+    local LC_ALL=C
+    [[ ${1,,} == "${2,,}"* ]]
+}
+
 # Titles come out of film files, so nothing here may evaluate one.
 _kinetty_recent() {
     local kinetty=$1 typed=$2 cur=$3 quote= before name left word same=1 words=()
@@ -22,7 +29,7 @@ _kinetty_recent() {
         IFS= read typed <<< "$typed"
     fi
     while IFS=$'\t' read -r name left; do
-        [[ ${name,,} == "${typed,,}"* ]] || continue
+        _kinetty_begins "$name" "$typed" || continue
         words+=("${name:${#before}}")
     done < <("$kinetty" --complete-recent 2>/dev/null)
     # Bash keeps what all have in common, which must not be less than is there.

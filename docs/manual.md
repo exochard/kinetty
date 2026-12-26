@@ -205,9 +205,9 @@ A web page typed on the command line goes to `yt-dlp` when mpv cannot play it, a
 
 An entry of a playlist or a folder may be a file, a folder, another playlist or an address on the network. Devices, pipes and mpv's own schemes are skipped. A file that is played this way opens nothing else: edit lists, cue sheets, archives and stream lists saved to disk do not play from a list. Type the name of one yourself and it plays, unless it has a film's ending such as `.mkv`. Captions, sound and cover art beside a film are read as that and nothing else. In a folder with a pipe or a device in it they stay closed. A folder with the names of a disc in it, `VIDEO_TS` or `BDMV`, opens only when it holds nothing but files, also when you type its name. An index of picture captions opens the `.sub` beside it, and only there.
 
-Two things reach further. A Matroska film with linked chapters finds the parts in its own folder, unless that folder holds a pipe, a device, or a folder with the name of captions or sound, such as `film.srt`. A stream or a list from the network may name more addresses there, but no file on your machine.
+Two things reach further. A Matroska film with linked chapters finds the parts in its own folder, unless that folder holds a pipe, a device, or a folder with the name of captions or sound, such as `film.srt`. A stream or a list from the network may name more addresses there, but no file on your machine and none that waits for a sender.
 
-An address that waits for somebody to send, rather than asking for the film, plays only when you type it: `srt://` as a listener, every `rist://`, and every `udp://` and `rtp://` except a plain multicast group such as `udp://@239.1.1.1:1234`, without options.
+An address that waits for somebody to send, rather than asking for the film, plays only when you type it. That is `srt://` as a listener, every `rist://`, and every `udp://` and `rtp://`, except that a list may name a plain IPv4 multicast group such as `rtp://239.1.1.1:5004` and a caller one of either kind. An `.sdp` file on a server only says where to wait, so it has to be typed too, with that ending. `rtsp://` out of a list plays over TCP.
 
 After `--resume` or `-r`, whatever came out of a list or a folder keeps these limits.
 

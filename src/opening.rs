@@ -153,7 +153,7 @@ impl Gate {
             .collect();
         // Those on the network follow while the film plays.
         if !extras.is_empty()
-            && let Err(e) = limit(mpv, Reach::Served, false)
+            && let Err(e) = limit(mpv, Reach::Network, false)
         {
             trace(&format!("cannot limit what follows: {e}"));
         }
@@ -256,13 +256,17 @@ const REACHING: [&str; 15] = [
     "vapoursynth",
     "webm_dash_manifest",
 ];
-/// Those of them a stream on the network is made of.
-const STREAMS: [&str; 5] = ["dash", "hls", "rtp", "rtsp", "sdp"];
+/// Those of them a stream on the network is made of. `sdp` only tells where to
+/// wait for one.
+const STREAMS: [&str; 4] = ["dash", "hls", "rtp", "rtsp"];
 /// Pictures of captions in two files: an index, and one beside it that the
 /// index does not name.
 const TWO_FILES: &str = "vobsub";
-/// What a stream may name: more of the network, and nothing on this machine.
-const PROTOCOLS: &str = "http,https,httpproxy,tcp,tls,crypto,data,udp,udplite,rtp,srtp,rtmp,rtmpe,rtmps,rtmpt,rtmpte,rtmpts,ffrtmpcrypt,ffrtmphttp,mmsh,mmst,ftp,srt,rist";
+/// What a stream may name: more of the network, nothing on this machine, and
+/// nothing that opens a port here.
+const ASKING: &str = "http,https,httpproxy,tcp,tls,crypto,data,rtmp,rtmpe,rtmps,rtmpt,rtmpte,rtmpts,ffrtmpcrypt,ffrtmphttp,mmsh,mmst,ftp,ftps,sftp,smb,gopher,gophers,ipfs,ipns";
+/// Schemes that may open a port here and play what arrives at it.
+const WAITING: [&str; 6] = ["udp", "udplite", "rtp", "srtp", "srt", "rist"];
 
 /// What an item may open besides itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -270,10 +274,19 @@ enum Reach {
     /// Whatever it names.
     Anything,
     Nothing,
-    /// More of the network.
+    /// More of the network, by asking for it.
     Network,
-    /// The same, unless it is told where to wait for it.
-    Served,
+    /// The same, and it waits for what it plays.
+    Waiting,
+    /// The same again, where a description tells it to.
+    Described,
+}
+
+fn protocols(waiting: bool) -> String {
+    match waiting {
+        true => format!("{ASKING},{}", WAITING.join(",")),
+        false => ASKING.into(),
+    }
 }
 
 /// The value of `demuxer-lavf-o` that holds FFmpeg to a reach. `pairs`: the
@@ -284,14 +297,15 @@ fn formats(mpv: &Mpv, reach: Reach, pairs: bool) -> String {
         _ if *name == TWO_FILES => pairs,
         Reach::Anything => true,
         Reach::Nothing => !REACHING.contains(name),
-        Reach::Served if *name == "sdp" => false,
-        Reach::Network | Reach::Served => !REACHING.contains(name) || STREAMS.contains(name),
+        Reach::Described if *name == "sdp" => true,
+        Reach::Network | Reach::Waiting | Reach::Described => !REACHING.contains(name) || STREAMS.contains(name),
     };
     let kept = all.split(',').filter(kept).collect::<Vec<_>>().join(",");
-    let limits = [("format_whitelist", kept.as_str()), ("protocol_whitelist", PROTOCOLS)];
+    let protocols = protocols(matches!(reach, Reach::Waiting | Reach::Described));
+    let limits = [("format_whitelist", kept.as_str()), ("protocol_whitelist", &protocols)];
     let count = match reach {
         Reach::Anything if pairs => 0,
-        Reach::Network | Reach::Served => 2,
+        Reach::Network | Reach::Waiting | Reach::Described => 2,
         _ => 1,
     };
     // As it was given: mpv drops the quoting from what it hands back.
@@ -367,8 +381,13 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
     }
     let file = file.as_deref().map(to_path);
     let film = || file.as_deref().is_some_and(|f| f.is_file() && is_film(mpv, f));
-    let reach = if network(path) {
-        if typed { Reach::Network } else { Reach::Served }
+    let waiting = sound.iter().map(String::as_str).chain([path]).any(|a| is(a, &WAITING));
+    let reach = if waiting && network(path) || typed && is(path, &["rtsp", "rtsps"]) {
+        Reach::Waiting
+    } else if typed && is_sdp(path) {
+        Reach::Described
+    } else if network(path) {
+        Reach::Network
     } else if !typed || film() {
         Reach::Nothing
     } else {
@@ -383,8 +402,22 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
 
     let pairs = !pipes && sound.iter().map(String::as_str).chain([path]).all(own_pair);
 
+    // mpv follows what it finds behind an address by itself, with the protocols
+    // given here. An address that waits needs those that wait, one on top of
+    // another, so nothing that arrives there may name a further one.
+    let alone = network(path) && waiting || reach == Reach::Described;
+    let protocols = protocols(waiting);
+    if network(path) {
+        let own = extended(mpv.given("stream-lavf-o"), &[("protocol_whitelist", &protocols)]);
+        put(mpv, "stream-lavf-o", &own)?;
+    }
+
     let mut references = option(mpv, "access-references");
     match file.as_deref() {
+        _ if alone => {
+            references = "no".into();
+            put(mpv, "access-references", "no")?;
+        }
         _ if reach == Reach::Anything || network(path) => {}
         Some(folder) if folder.is_dir() => {}
         Some(file) if is_list(file) => put(mpv, "demuxer", "playlist")?,
@@ -448,6 +481,12 @@ fn is_film(mpv: &Mpv, file: &Path) -> bool {
 fn listed(mpv: &Mpv, lists: &[&str], ending: &str) -> bool {
     let has = |list: &&str| option(mpv, list).split(',').any(|e| e.eq_ignore_ascii_case(ending));
     lists.iter().any(has)
+}
+
+/// Whether an address names a description of a stream that arrives elsewhere.
+fn is_sdp(address: &str) -> bool {
+    let path = address.split(['?', '#']).next().unwrap_or_default();
+    network(address) && ending(Path::new(path)) == "sdp"
 }
 
 fn is_list(file: &Path) -> bool {
@@ -529,6 +568,10 @@ fn local(address: &str) -> Option<PathBuf> {
     }
 }
 
+fn is(address: &str, schemes: &[&str]) -> bool {
+    scheme(address).is_some_and(|(name, _)| schemes.contains(&name.to_ascii_lowercase().as_str()))
+}
+
 pub fn network(address: &str) -> bool {
     // Without `tls`, whose addresses can name files of keys to read.
     const NETWORK: [&str; 32] = [
@@ -536,20 +579,21 @@ pub fn network(address: &str) -> bool {
         "mmst", "srt", "rist", "udp", "udplite", "rtp", "srtp", "tcp", "ftp", "ftps", "sftp", "smb", "dav", "davs",
         "webdav", "webdavs", "ipfs", "ipns", "gopher",
     ];
-    scheme(address).is_some_and(|(name, _)| NETWORK.contains(&name.to_ascii_lowercase().as_str()))
+    is(address, &NETWORK)
 }
 
 /// Whether an address may open a port of this machine and play what somebody
-/// sends there. Every library reads an address in its own way, so one of these
-/// passes only in its plainest form.
+/// sends there. Every library splits an address in its own way, so what any of
+/// them could take for the word to wait counts.
 fn waits(address: &str) -> bool {
     let Some((name, rest)) = scheme(address) else {
         return false;
     };
-    let plain = |option: &str| {
+    let told = |option: &str| {
         let (name, value) = option.split_once('=').unwrap_or((option, ""));
-        let known = name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
-        known && !name.eq_ignore_ascii_case("listen") && (!name.eq_ignore_ascii_case("mode") || value == "caller")
+        // `m%6fde` is `mode` too.
+        let name = unescape(&unescape(name)).trim().to_ascii_lowercase();
+        name == "listen" || name == "mode" && value != "caller"
     };
     // A multicast group is a sender with a name of its own. Where the system
     // refuses the port, or the group needs an interface, FFmpeg listens to
@@ -566,7 +610,7 @@ fn waits(address: &str) -> bool {
         "udp" | "udplite" | "rtp" | "srtp" => !group(),
         // One address can name several ends, each of which may wait.
         "rist" => true,
-        "srt" | "tcp" | "rtmp" => !rest.split(['?', '#', '&', ';']).skip(1).all(plain),
+        "srt" | "tcp" | "rtmp" => rest.split(['?', '#', '&', ';']).skip(1).any(told),
         _ => false,
     }
 }
@@ -895,6 +939,7 @@ mod tests {
             "srt://127.0.0.1:47411?mode=caller&%6Dode=listener",
             "srt://x.org:1?a=b;mode=listener",
             "srt://x.org:1#?mode=listener",
+            "srt://x.org:1?m%256fde=listener",
             "rist://@127.0.0.1:47412",
             "rist:///@:47412",
             "rist://127.0.0.1:47411,rist://@:47412",
@@ -916,6 +961,8 @@ mod tests {
             "srt://x.org:1",
             "srt://x.org:1?streamid=%23!::r%3Dlive",
             "srt://x.org:1?mode=caller&latency=200#live",
+            "srt://x.org:1?streamid=#!::r=live,m=request",
+            "srt://x.org:1?streamid=a;b.c&passphrase=what?ever%21",
             "tcp://x.org:1",
             "udp://@239.1.1.1:1234",
             "rtp://239.1.1.1:5004/",

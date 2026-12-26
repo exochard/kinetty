@@ -5282,6 +5282,10 @@ fn every_option_can_be_completed() {
         "What!",
         "WHAT ELSE",
         "L\u{2028}S",
+        "İstanbul",
+        "Istanbul Nights",
+        "ΟΔΟΣ",
+        "Οδοσήμανση",
     ];
     let fake = format!("cat <<'END'\n{}\tseen\nEND", names.join("\tseen\n"));
     std::fs::write(dir.join("kinetty"), format!("#!/bin/sh\n{fake}\n")).unwrap();
@@ -5332,6 +5336,12 @@ fn every_option_can_be_completed() {
         (&["Ocean'"], "", String::new()),
         (&["\"Me@Home::Two \"x"], "x", String::new()),
         (&[r"Ocean\'"], r"Ocean\'", r"Ocean\'s\ 11".into()),
+        // `istanbul` and `οδοσ` are other films to the player.
+        (&["i"], "i", "Istanbul\\ Nights".into()),
+        (&["İ"], "İ", "İstanbul".into()),
+        (&["οδοσ"], "οδοσ", String::new()),
+        (&["οδ"], "οδ", String::new()),
+        (&["Οδ"], "Οδ", "Οδοσήμανση".into()),
     ] {
         assert_eq!(complete(&[&["-r"], words].concat(), text), want, "{words:?}");
     }
@@ -5419,6 +5429,82 @@ fn a_list_on_a_server_opens_no_port_here() {
     let mut t = Term::spawn("ports-tty", true, &args(&[&list]), Stdio::null(), &[]);
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1), "{}", t.output());
     wait_for_trace(&t.trace, "refused ", 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Ports of UDP a process holds.
+fn udp_ports(pid: u32) -> Vec<String> {
+    let links = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten();
+    let links = links.filter_map(|e| std::fs::read_link(e.path()).ok()?.to_str().map(str::to_owned));
+    let own: Vec<String> = links
+        .filter_map(|l| l.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_owned))
+        .collect();
+    let tables = ["udp", "udp6"].map(|t| std::fs::read_to_string(format!("/proc/{pid}/net/{t}")).unwrap_or_default());
+    let rows = tables.iter().flat_map(|t| t.lines().skip(1));
+    rows.map(|row| row.split_whitespace().collect::<Vec<_>>())
+        .filter(|row| own.iter().any(|inode| inode == row[9]))
+        .map(|row| row[1].to_owned())
+        .collect()
+}
+
+#[test]
+fn what_a_server_sends_opens_no_port_here() {
+    let dir = scratch("inner-ports");
+    let (base, _) = serve(dir.clone());
+    let port = |i: u16| 48600 + (std::process::id() % 100) as u16 * 10 + i;
+    let sdp = |name: &str, port: u16| {
+        let text =
+            format!("v=0\no=- 0 0 IN IP4 127.0.0.1\ns=x\nc=IN IP4 127.0.0.1\nt=0 0\nm=video {port} RTP/AVP 33\n");
+        std::fs::write(dir.join(name), text).unwrap();
+    };
+    sdp("film.mkv", port(0));
+    sdp("typed.sdp", port(2));
+    let part = |name: &str, address: String| {
+        let text = format!("# mpv EDL v0\n%{}%{address}\n", address.len());
+        std::fs::write(dir.join(name), text).unwrap();
+        format!("{base}/{name}")
+    };
+    let parts = [
+        format!("{base}/film.mkv"),
+        part("rtp.mkv", format!("rtp://127.0.0.1:{}", port(4))),
+        part("srt.mkv", format!("srt://127.0.0.1:{}?mode=listener", port(6))),
+        part("rist.mkv", format!("rist://@127.0.0.1:{}", port(7))),
+        part("sdp.mkv", format!("{base}/typed.sdp")),
+        part("list.sdp", format!("rtp://127.0.0.1:{}", port(8))),
+    ];
+    std::fs::write(dir.join("list.m3u"), format!("#EXTM3U\n{}\n", parts.join("\n"))).unwrap();
+    let list = format!("{base}/list.m3u");
+    let opens = |source: &str| {
+        let mut t = Term::spawn("inner-ports-tty", true, &args(&[source]), Stdio::null(), &[]);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            let ports = udp_ports(t.child.id());
+            if !ports.is_empty() {
+                return Some(ports);
+            }
+            if t.child.try_wait().unwrap().is_some() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{source} neither opened nor ended: {}", t.output());
+    };
+    for source in parts.iter().chain([&list]) {
+        assert_eq!(opens(source), None, "{source}");
+    }
+    // Somebody typed these, and they say where to wait.
+    for typed in [
+        format!("{base}/typed.sdp"),
+        format!("rtp://127.0.0.1:{}", port(4)),
+        format!("srt://127.0.0.1:{}?mode=listener", port(6)),
+        format!("rist://@127.0.0.1:{}", port(7)),
+        format!("udp://127.0.0.1:{}", port(8)),
+    ] {
+        assert!(opens(&typed).is_some(), "{typed}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
