@@ -22,7 +22,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 
 - `mpv.rs`: the libmpv FFI. Other `unsafe` calls stand beside what they need: `gl.rs`, `kitty.rs` (shared memory), `term.rs` (modes and signals) and a few descriptors in `app.rs` and `session.rs`.
 - `engine.rs`: options, observed properties, track and cache parsing.
-- `opening.rs`: which items may open and what each may open in turn. Its `Gate` answers mpv's hooks before, between and after.
+- `opening.rs`: which items may open and what each may open in turn. Its `Gate` answers mpv's hooks before, between and after. A `Door` does it for a second core.
 - `inspector.rs` samples mpv and process memory while the statistics menu is open. The writer counts flushed and replaced video images.
 - `render.rs`: render loop and target geometry. The terminal writer alternates image IDs after coalescing frames.
 - `kitty.rs`: the probe (transport, usage hints, PNG, the terminal's colours), shared-memory and direct frame transport.
@@ -59,8 +59,11 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - The stills of a clip lie one step below the film, and their markers are text over them. While a clip is cut the writer holds back pictures of the film, except where the clip plays in the place of an end.
 - A preview goes along with the cursor by its placement alone; the pixels are sent once. A picture under way is finished when another is wanted, for a quarter of a second at most. Otherwise a cursor on the move would never see one.
 - A preview decoder counts only what mpv tells after the answer to its own seek. A seek given up for a newer one still reports its end, and by that the old picture would pass for the new.
-- The core that encodes a clip opens the film with the same `Rules` and `Gate` as the player. It runs at a lower priority, and its file gets its name only when every box of the MP4 is there.
+- Previews and the clip encoder open the film through a `Door`, with the `Rules` of the player. A second core knows no list the item came out of and no page yt-dlp found, so `Rules::again` tells it. The item is judged once more all the same, since the file may be another one by now, and a pipe or a device is never read twice.
+- The core that encodes a clip runs at a lower priority, and its file gets its name only when every box of the MP4 is there. A film from a server also has to be as long as the clip, because a broken connection looks like the end.
 - mpv's encoder writes the last picture without a length, and players drop it. A filter therefore repeats that picture once, just behind the end: the repeat is lost and the clip has every frame.
+- The encoder core has no clock, so a sound delay is a filter there. FFmpeg's AAC encoder never comes to an end when a channel gets more bits than it can use, so `clip::bits` follows the channels and the sample rate.
+- MPEG-TS has no index, and an exact seek in it lands behind the wanted frame. `clip::early` makes previews and clips start reading 12 seconds ahead of it.
 - The shell keeps its screen until the first picture, which the writer sends in the same write that takes the screen. Text drawn before that waits in the writer. Without a picture the main loop asks for the screen after half a second.
 - The previous frame stays until its replacement is placed: frames alternate between image ids 1 and 2, and the old id is deleted after the new placement.
 - Shared memory is used again only after the terminal has reached a later picture: it reads in order and removes each name as it goes. A lock on every buffer lets the next start sweep what a killed player left.

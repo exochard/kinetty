@@ -114,13 +114,14 @@ Press `c` and the film gives way to the first and last pictures of a clip, side 
 | Space | play the clip, or stop |
 | s | subtitles in the clip or not |
 | Enter | save |
+| ! | save, and replace a file of that name |
 | Esc | back to the film, where it was |
 
 A click on a picture chooses that end, and the strip takes a click or a drag. The clip begins as the loop you set with `v`. Without a loop it is the line being spoken, and in a silence the next five seconds. The first frame is in the clip; the time of the end is where the film would go on, so a clip from 1:00 to 1:05 lasts five seconds.
 
-Enter saves an MP4 with H.264 video at the film's own size and AAC sound, in the audio track you hear and with the subtitles you see drawn into the picture. The film goes on meanwhile and the row under the timeline counts up. The file is named after the film and both times, as in `film-00.03.28.750-00.03.34.667.mp4`, in the folder you started in. `:clip NAME` opens the view with a name or a folder of your own, and `:clip! NAME` may replace a file. Quitting waits for a clip on its way; a second `q` leaves without it, and no half of it stays behind.
+Enter saves an MP4 with H.264 video at the film's own size and AAC sound, in the audio track you hear and with the subtitles you see, first and second, drawn into the picture. A sound delay you have set is kept. The film goes on meanwhile and the row under the timeline counts up. The file is named after the film and both times, as in `film-00.03.28.750-00.03.34.667.mp4`, in the folder you started in. `:clip NAME` opens the view with a name or a folder of your own, and `:clip! NAME` may replace a file, as `!` does in the view. Quitting waits for a clip on its way; a second `q` leaves without it, and no half of it stays behind.
 
-A clip needs a film with a length that can seek, and a window of at least 40 columns and 12 rows. An HDR film is saved as 10-bit H.264 in its own colours, which only an HDR player shows right.
+A clip needs a film with a length that can seek, and a window of at least 40 columns and 12 rows. Music with a cover has no film to cut. An HDR film is saved as 10-bit H.264 in its own colours, which only an HDR player shows right.
 
 ## Install from an archive
 
