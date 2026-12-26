@@ -38,7 +38,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `cues.rs` parses SRT, WebVTT and ASS into rows with a start and an end. A row's index identifies it until the track changes.
 - `navigation.rs` holds per-file marks, loop points and the filtered cue list. It finds the line spoken at a given time.
 - `timeline.rs` maps media time to terminal columns and tracks jumps and pending seeks.
-- `wave.rs`: the timeline under a cursor. `Wave` moves its swell on with time and draws it as a small picture with clear edges, `Swell`.
+- `wave.rs`: the timeline under a cursor. `Wave` moves its swell on with time and draws it as a small picture in steps of a cell, `Swell`.
 - `schedule.rs` chooses the next redraw and wake-up deadlines.
 - `watch.rs` saves standalone local playback under the XDG state directory. Caller sessions bypass this store.
 - `recent.rs` prints the films of that store for `kinetty -r`, picks one by number or name, and feeds the shell completions in `completions/`. Titles come out of film files: every reader treats them as text and never lets a shell evaluate one.
@@ -55,7 +55,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - One writer. No other code writes to the terminal while a session runs, so graphics escapes never interleave with text.
 - Text never blends into the picture. Beside it, text stands on the terminal's own background without any paint. Over it, whole rows are painted in that colour, one step off, because Kitty lets a picture show through cells of exactly the default background.
 - The controls never move or resize the picture. Only a panel does, a clip being cut, where the film gives way to stills, and `NO_COLOR`, where cells cannot cover it.
-- The swell under a cursor is a picture between the cells and their letters, in the colour of the line it stands on. It ends below the words over the timeline, so nothing makes room for it. It costs nothing at rest: it is sent again only when it looks different, and redraws at its pace end when it has arrived.
+- The swell under a cursor is a picture between the cells and their letters, in the colour of the line it stands on. It keeps to the upper half of its own row, where no block character could stand, so nothing makes room for it. It costs nothing at rest: it is sent again only when it looks different, and redraws at its pace end when it has arrived.
 - The stills of a clip lie one step below the film, and their markers are text over them. While a clip is cut the writer holds back pictures of the film, except where the clip plays in the place of an end.
 - A preview goes along with the cursor by its placement alone; the pixels are sent once. A picture under way is finished when another is wanted, for a quarter of a second at most. Otherwise a cursor on the move would never see one.
 - A preview decoder counts only what mpv tells after the answer to its own seek. A seek given up for a newer one still reports its end, and by that the old picture would pass for the new.

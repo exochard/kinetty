@@ -4251,7 +4251,7 @@ impl App {
         let cell = (self.ui.size.cell_w(), self.ui.size.cell_h());
         let mut moves = false;
         let mut swell = None;
-        match self.ui.layout.bar.filter(|bar| waves && bar.y > 0) {
+        match self.ui.layout.bar.filter(|_| waves) {
             Some(bar) => {
                 moves = self.ui.wave.step(self.ui.layout.cursor, now);
                 let line = ui::line_colours(self);
@@ -4273,7 +4273,7 @@ impl App {
             pixels: FramePixels::Clear(picture.rgba.clone()),
             place: kitty::Placement {
                 col: bar.x + picture.cell as u16,
-                row: bar.y - 1,
+                row: bar.y,
                 ..Default::default()
             },
             stretch: None,

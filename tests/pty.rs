@@ -4580,9 +4580,8 @@ fn a_wave_follows_the_pointer_and_sinks_when_it_leaves() {
     let line = t.screen()[38].clone();
     for col in [60, 90] {
         t.send(format!("\x1b[<35;{col};39M").as_bytes());
-        // It is in the row over the line and in that of the line.
         t.see("a swell at the pointer", |_| {
-            swell(&t).is_some_and(|(row, column)| row == 38 && column.abs_diff(col) <= 1)
+            swell(&t).is_some_and(|(row, column)| row == 39 && column.abs_diff(col) <= 1)
         });
         // The line under it stays what it is, and so does the time over it.
         assert_eq!(t.screen()[38], line);

@@ -1,13 +1,16 @@
 //! The swell of the timeline under a cursor. The line rises a little where the
-//! cursor is, in its own colour, glides after it and sinks when it leaves. It is
-//! a small picture, since characters could only climb in steps.
+//! cursor is, cell by cell and in steps like block characters, in its own
+//! colour. It glides after the cursor and sinks when it leaves. It is a small
+//! picture, since block characters stand on the edge of a cell and the line
+//! lies in the middle.
 
 use std::time::Instant;
 
 use crate::config::Rgb;
 
-/// Its height over the line, in rows. It ends below the words over the timeline.
-const HIGH: f32 = 0.55;
+/// How many steps it climbs. The last one ends with the cell, below the words
+/// over the timeline.
+const STEPS: u32 = 4;
 /// How far it spreads to each side, in cells: the distance at which it has
 /// three fifths of its height.
 const SPREAD: f32 = 3.4;
@@ -49,8 +52,7 @@ pub struct Wave {
     last: Option<Instant>,
 }
 
-/// A picture of the swell, clear around it. Its first row of pixels is that of
-/// the row of cells over the timeline.
+/// A picture of the swell, clear around it, in the row of the timeline.
 #[derive(Clone, PartialEq)]
 pub struct Swell {
     /// The first cell it is in.
@@ -100,26 +102,21 @@ impl Wave {
 
     /// Draw it on a line whose cells have these colours.
     pub fn picture(&self, line: &[Rgb], (cw, ch): (u32, u32)) -> Option<Swell> {
-        if self.at_rest() || line.is_empty() {
-            return None;
-        }
-        let reach = SPREAD * (1.0 + WAKE) * 3.0;
-        let first = (self.at.now - reach).max(0.0) as usize;
-        let end = ((self.at.now + reach).ceil().max(0.0) as usize).min(line.len());
-        let cells = line.get(first..end).filter(|cells| !cells.is_empty())?;
-        // The line lies in the middle of its cell, and the swell stands on it.
-        let floor = ch + ch / 2 + 1;
-        let (width, height) = (cells.len() as u32 * cw, floor);
+        let step = |cell: usize| (self.height(cell as f32 + 0.5) * STEPS as f32).round() as u32;
+        let first = (0..line.len()).find(|cell| step(*cell) > 0)?;
+        let end = (first..line.len()).find(|cell| step(*cell) == 0).unwrap_or(line.len());
+        // The line lies in the middle of its cell, and the steps stand on it.
+        let floor = (ch / 2).max(1);
+        let (width, height) = ((end - first) as u32 * cw, floor);
+        // A thin gap after each keeps the cells apart.
+        let filled = (cw - (cw / 8).max(1).min(cw - 1)) as usize * 4;
         let mut rgba = vec![0; (width * height * 4) as usize];
-        for x in 0..width {
-            let at = first as f32 + (x as f32 + 0.5) / cw as f32;
-            let top = floor as f32 - self.height(at) * HIGH * ch as f32;
-            // What has played ends in the middle of the play head.
-            let [r, g, b] = cells[(x.saturating_sub(cw / 2) / cw) as usize];
-            for y in top.max(0.0) as u32..height {
-                let covered = (y as f32 + 1.0 - top).clamp(0.0, 1.0);
-                let i = ((y * width + x) * 4) as usize;
-                rgba[i..i + 4].copy_from_slice(&[r, g, b, (covered * 255.0).round() as u8]);
+        for (i, cell) in (first..end).enumerate() {
+            let top = floor - (step(cell) * floor + STEPS / 2) / STEPS;
+            let [r, g, b] = line[cell];
+            for y in top..height {
+                let from = ((y * width + i as u32 * cw) * 4) as usize;
+                rgba[from..from + filled].as_chunks_mut::<4>().0.fill([r, g, b, 255]);
             }
         }
         Some(Swell {
@@ -170,35 +167,42 @@ mod tests {
     }
 
     #[test]
-    fn its_picture_has_the_colours_of_the_line_and_no_steps() {
+    fn its_picture_climbs_cell_by_cell_in_the_colours_of_the_line() {
         let (mut wave, mut now) = (Wave::default(), Instant::now());
-        let (played, rest_of_it) = ([185, 167, 245], [90, 88, 100]);
-        let line: Vec<Rgb> = (0..100).map(|i| if i < 30 { played } else { rest_of_it }).collect();
+        let (played, to_come) = ([185, 167, 245], [90, 88, 100]);
+        let line: Vec<Rgb> = (0..100).map(|i| if i < 30 { played } else { to_come }).collect();
         assert!(wave.picture(&line, (10, 20)).is_none());
         rest(&mut wave, Some(30), &mut now);
         let Swell { cell, size, rgba } = wave.picture(&line, (10, 20)).unwrap();
-        assert_eq!((size.1, rgba.len()), (31, (size.0 * size.1 * 4) as usize));
-        // How much of each column is filled.
-        let filled = |x: u32| -> f32 {
-            let column = (0..size.1).map(|y| rgba[((y * size.0 + x) * 4 + 3) as usize]);
-            column.map(|a| f32::from(a) / 255.0).sum()
-        };
-        let middle = (30 - cell as u32) * 10 + 5;
-        assert!((filled(middle) - HIGH * 20.0).abs() < 0.1, "{}", filled(middle));
-        assert!(filled(0) < 0.1 && filled(size.0 - 1) < 0.1);
-        for x in 1..size.0 {
-            assert!((filled(x) - filled(x - 1)).abs() < 0.5, "a step at {x}");
+        // It stays in the upper half of its cell.
+        assert_eq!((size.1, rgba.len()), (10, (size.0 * size.1 * 4) as usize));
+        let pixel = |x: u32, y: u32| &rgba[((y * size.0 + x) * 4) as usize..][..4];
+        let filled = |x: u32| (0..size.1).filter(|y| pixel(x, *y)[3] == 255).count();
+        let cells: Vec<usize> = (0..size.0 / 10).map(|i| filled(i * 10)).collect();
+        let mirrored: Vec<usize> = cells.iter().rev().copied().collect();
+        assert_eq!(cells, mirrored);
+        assert_eq!((cells[0], cells[30 - cell], cells.len()), (3, 10, 13));
+        let half = &cells[..=30 - cell];
+        assert!(
+            half.windows(2).all(|two| two[0] <= two[1] && two[1] - two[0] <= 3),
+            "{half:?}"
+        );
+        for x in 0..size.0 {
+            let expected = if x % 10 == 9 { 0 } else { cells[x as usize / 10] };
+            assert_eq!(filled(x), expected, "column {x}");
         }
-        let colour = |x: u32| {
-            let i = (((size.1 - 1) * size.0 + x) * 4) as usize;
-            [rgba[i], rgba[i + 1], rgba[i + 2]]
-        };
-        assert_eq!((colour(middle - 1), colour(middle)), (played, rest_of_it));
-        // At the ends of the timeline it is cut off.
+        let middle = (30 - cell as u32) * 10;
+        assert_eq!(
+            (&pixel(middle - 10, 9)[..3], &pixel(middle, 9)[..3]),
+            (&played[..], &to_come[..])
+        );
+        // At the ends of the timeline it is cut off, and cells may be tiny.
         for at in [0, 99] {
             rest(&mut wave, Some(at), &mut now);
-            let swell = wave.picture(&line, (10, 20)).unwrap();
-            assert!(swell.cell + swell.size.0 as usize / 10 <= 100);
+            for size in [(10, 20), (1, 1), (1, 2)] {
+                let swell = wave.picture(&line, size).unwrap();
+                assert!(swell.cell + (swell.size.0 / size.0) as usize <= 100);
+            }
         }
     }
 }
