@@ -2,9 +2,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use crate::text::{from_bytes, to_path};
 use crate::{mpv::Mpv, playlist, session::write_json};
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +31,7 @@ pub struct Store {
 }
 
 fn local(path: &str) -> bool {
-    path != "-" && !path.contains("://") && Path::new(path).is_file()
+    path != "-" && !path.contains("://") && to_path(path).is_file()
 }
 
 fn directory() -> Option<PathBuf> {
@@ -53,7 +55,7 @@ impl Queue {
         let mut files = Vec::new();
         let mut index = 0;
         for (i, path) in self.files.into_iter().enumerate() {
-            if Path::new(&path).is_absolute() && local(&path) {
+            if to_path(&path).is_absolute() && local(&path) {
                 if i < self.index {
                     index += 1;
                 }
@@ -118,7 +120,7 @@ impl Store {
         if !local(path) {
             return Ok(None);
         }
-        let m = fs::metadata(path)?;
+        let m = fs::metadata(to_path(path))?;
         // A replaced file at the same path should not inherit the previous cut's clock.
         // The device number stays out: btrfs hands out another at each mount.
         let name = format!("{}-{}-{}-{}.json", m.ino(), m.len(), m.mtime(), m.mtime_nsec());
@@ -170,8 +172,8 @@ impl Store {
         self.queue = (|| {
             let index = playlist::position(engine).unwrap_or_default();
             let keep = |s: &String| {
-                let path = std::path::absolute(s).ok().filter(|_| local(s))?;
-                path.into_os_string().into_string().ok()
+                let path = std::path::absolute(to_path(s)).ok().filter(|_| local(s))?;
+                Some(from_bytes(path.as_os_str().as_bytes()))
             };
             let kept: Vec<Option<String>> = playlist::filenames(engine)?.iter().map(keep).collect();
             // A stream or a deleted file leaves the list; the rest stays.

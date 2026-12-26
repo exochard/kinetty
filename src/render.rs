@@ -1,7 +1,7 @@
 //! The render thread. It owns libmpv's render context, renders a frame when
 //! mpv signals one (or the target rectangle changes), and hands the pixels to
-//! the writer. It never calls the ordinary client API, so a slow command on
-//! the main thread cannot stall video.
+//! the writer. Of the ordinary client API it only asks for mpv's clock, so a
+//! slow command on the main thread cannot stall video.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,9 @@ pub struct Stats {
     pub failure: Mutex<Option<String>>,
     /// Rendering on the GPU through OpenGL.
     pub gpu: AtomicBool,
+    /// The GPU renderer cannot draw and waits for `released` before it goes.
+    pub gpu_failed: AtomicBool,
+    pub released: AtomicBool,
     /// Why the GPU renderer could not start, when it could not.
     pub gpu_failure: Mutex<Option<String>>,
 }
@@ -230,6 +233,15 @@ fn render_loop(
             // software renderer takes over for the rest of the session.
             Err(e) if ctx.is_gpu() => {
                 crate::text::trace(&format!("GPU rendering failed ({e}); rendering in software"));
+                // Without a renderer mpv drops the video track, and with it a
+                // film that has no sound. The player puts it aside first.
+                stats.gpu_failed.store(true, Ordering::SeqCst);
+                while !stats.released.load(Ordering::SeqCst) {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 let mpv = ctx.mpv();
                 drop(ctx);
                 ctx = match RenderContext::new_sw(mpv) {

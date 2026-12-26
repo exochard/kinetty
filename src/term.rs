@@ -225,6 +225,15 @@ impl Session {
         self.restore()
     }
 
+    /// A second hold on the same terminal, for [`Rescue`].
+    fn copy(&self) -> io::Result<Self> {
+        Ok(Session {
+            tty: self.tty.try_clone()?,
+            saved: self.saved,
+            active: self.active,
+        })
+    }
+
     /// The exact modes saved at entry.
     fn restore(&self) -> io::Result<()> {
         // SAFETY: valid fd and termios.
@@ -232,6 +241,39 @@ impl Session {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+/// How long everything may take to close. A file that never answers keeps mpv
+/// waiting inside a call that nothing can end. A terminal that takes no output
+/// needs up to two and a half seconds of this.
+const CLOSING: Duration = Duration::from_secs(4);
+
+/// Ends the process when closing takes too long. The terminal comes back
+/// first, and `last` runs, which returns the exit code.
+pub struct Rescue {
+    _closing: Sender<()>,
+}
+
+impl Rescue {
+    pub fn start(session: &Session, writer: &Writer, last: impl FnOnce() -> i32 + Send + 'static) -> io::Result<Self> {
+        // Dropped after a normal end it would clear the screen the shell has back.
+        let mut session = std::mem::ManuallyDrop::new(session.copy()?);
+        let slots = writer.slots.clone();
+        let (tx, rx) = mpsc::channel::<()>();
+        std::thread::Builder::new().name("rescue".into()).spawn(move || {
+            if rx.recv_timeout(CLOSING) != Err(mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+            crate::text::trace("mpv did not let go; leaving without it");
+            slots.held.store(true, Ordering::SeqCst);
+            // Ends a picture that was cut short.
+            let _ = write_within(&session.tty, b"\x1b\\", Duration::from_millis(200));
+            let _ = session.suspend();
+            kitty::release();
+            std::process::exit(last());
+        })?;
+        Ok(Rescue { _closing: tx })
     }
 }
 
@@ -444,6 +486,15 @@ impl Writer {
         }
     }
 
+    /// Take the preview off the screen, and one still waiting to be drawn with
+    /// it: the text path overtakes the pictures.
+    pub fn remove_preview(&self) {
+        *self.slots.thumb.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut out = Vec::new();
+        kitty::delete_image(&mut out, crate::render::THUMB_ID);
+        let _ = self.tx.send(Out::Text(out));
+    }
+
     /// Drop output instead of writing it while the shell has the screen. True
     /// once nothing is on its way; a terminal that takes none says false.
     pub fn hold(&self, on: bool) -> bool {
@@ -615,6 +666,27 @@ mod tests {
             image_id: 1,
             transient: false,
         }
+    }
+
+    #[test]
+    fn a_preview_still_waiting_goes_with_the_one_on_screen() {
+        let (tx, rx) = mpsc::channel();
+        let slots = Arc::new(Slots::default());
+        let writer = Writer {
+            cancel: UnixStream::pair().unwrap().0,
+            tx,
+            slots: slots.clone(),
+            handle: None,
+        };
+        assert!(writer.frames().put(frame(-5, 1)));
+        assert!(writer.frames().put(frame(10, 2)));
+        writer.remove_preview();
+        // The writer puts text first, so a preview left here would come back.
+        let left = slots.take();
+        assert_eq!(left.iter().map(|f| f.z).collect::<Vec<_>>(), [-5]);
+        let sent: Vec<Out> = rx.try_iter().collect();
+        assert!(matches!(&sent[1], Out::Text(t) if t.starts_with(b"\x1b_Ga=d")));
+        drop(rx);
     }
 
     #[test]

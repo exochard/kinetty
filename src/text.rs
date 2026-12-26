@@ -1,6 +1,52 @@
 //! Display text: untrusted strings cleaned for the terminal, widths and times.
 
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
+
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// File names are bytes and need not be UTF-8. Such a byte stands in text as
+/// the private character this far above it, so a name survives the way from
+/// the command line through mpv and the history to the disk.
+const RAW: u32 = 0x10_F700;
+
+fn raw(c: char) -> Option<u8> {
+    let byte = u8::try_from((c as u32).checked_sub(RAW)?).ok()?;
+    (!byte.is_ascii()).then_some(byte)
+}
+
+pub fn from_bytes(bytes: &[u8]) -> String {
+    let stand_in = |b: &u8| char::from_u32(RAW + u32::from(*b)).expect("within Unicode");
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match raw(c) {
+                // A name that uses these characters itself must come back too.
+                Some(_) => out.extend(c.encode_utf8(&mut [0; 4]).as_bytes().iter().map(stand_in)),
+                None => out.push(c),
+            }
+        }
+        out.extend(chunk.invalid().iter().map(stand_in));
+    }
+    out
+}
+
+/// The bytes [`from_bytes`] was given.
+pub fn to_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match raw(c) {
+            Some(byte) => out.push(byte),
+            None => out.extend(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    out
+}
+
+pub fn to_path(text: &str) -> PathBuf {
+    OsString::from_vec(to_bytes(text)).into()
+}
 
 /// Remove control characters (including ESC) so metadata cannot drive the
 /// terminal. Tabs and newlines become spaces.
@@ -12,6 +58,7 @@ pub fn clean(s: &str) -> String {
             c if c.is_control() => {}
             // Bidi overrides and isolates can reorder surrounding UI text.
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
+            c if raw(c).is_some() => out.push(char::REPLACEMENT_CHARACTER),
             c => out.push(c),
         }
     }
@@ -121,7 +168,8 @@ pub fn redact(text: &str) -> String {
                 _ => word.to_string(),
             }
         })
-        .collect()
+        .collect::<String>()
+        .replace(|c| raw(c).is_some(), "\u{fffd}")
 }
 
 /// An address after its scheme, without user, password, query and fragment.
@@ -192,7 +240,7 @@ pub fn unescape(s: &str) -> String {
             rest = tail;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    from_bytes(&out)
 }
 
 /// A short name for an address: the file when it names one, else the host.
@@ -263,6 +311,24 @@ mod tests {
     #[test]
     fn clean_strips_escapes_and_bidi() {
         assert_eq!(clean("a\x1b[31mb\u{202e}c\td"), "a[31mbc d");
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_comes_back_whole_and_shows_a_mark() {
+        let names: [&[u8]; 4] = [
+            b"caf\xe9.mkv",
+            b"\xff\x80\xc3",
+            "é\u{10f7e9}\u{10f77f}.mkv".as_bytes(),
+            "葬送.mkv".as_bytes(),
+        ];
+        for name in names {
+            assert_eq!(to_bytes(&from_bytes(name)), name, "{name:?}");
+        }
+        assert_eq!(from_bytes("葬送.mkv".as_bytes()), "葬送.mkv");
+        let text = from_bytes(b"caf\xe9.mkv");
+        assert_eq!(clean(&text), "caf\u{fffd}.mkv");
+        assert_eq!(redact(&text), "caf\u{fffd}.mkv");
+        assert_eq!(unescape("caf%E9.mkv"), text);
     }
 
     #[test]

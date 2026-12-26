@@ -8,20 +8,22 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 | --- | --- | --- |
 | main (`app.rs`) | all state: media observations, layers, layout, settings | sends mpv commands, draws text through the writer |
 | `mpv-events` (`engine.rs`) | the only caller of `mpv_wait_event` | typed `EngineEvent`s to main |
-| `render` (`render.rs`) | libmpv's render context | frames to the writer; never calls the client API |
+| `render` (`render.rs`) | libmpv's render context | frames to the writer; of the client API it calls only the clock |
 | `tty-writer` (`term.rs`) | every byte written to the terminal | nothing; coalesces frames |
 | `input` | crossterm's reader on `/dev/tty` | key, mouse, paste and resize events to main |
 | `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures to main |
+| `settings` (`config.rs`) | writes to the settings file | failures to main |
+| `rescue` (`term.rs`) | nothing until closing takes too long | restores the terminal, writes the result and ends the process |
 
 ## Codemap
 
 - `mpv.rs`: the libmpv FFI. Other `unsafe` calls stand beside what they need: `gl.rs`, `kitty.rs` (shared memory), `term.rs` (modes and signals) and a few descriptors in `app.rs` and `session.rs`.
-- `engine.rs`: options, observed properties, track and cache parsing.
+- `engine.rs`: options, observed properties, track and cache parsing. `admit` decides about every item before mpv opens it.
 - `inspector.rs` samples mpv and process memory while the statistics menu is open. The writer counts flushed and replaced video images.
 - `render.rs`: render loop and target geometry. The terminal writer alternates image IDs after coalescing frames.
 - `kitty.rs`: the probe (transport, usage hints, the terminal's colours), shared-memory and direct frame transport.
 - `term.rs`: process signals, terminal modes (`Session`), job control, size, the writer.
-- `text.rs`: display text. It cleans metadata, names streams and cuts credentials out of addresses.
+- `text.rs`: display text. It cleans metadata, names streams and cuts credentials out of addresses. `from_bytes` and `to_path` carry file names that are not UTF-8.
 - `dialogue.rs` reads local subtitles on a worker and owns the optional FFmpeg extraction process.
 - `cues.rs` parses SRT, WebVTT and ASS into rows with a start and an end. A row's index identifies it until the track changes.
 - `navigation.rs` holds per-file marks, loop points and the filtered cue list. It finds the line spoken at a given time.
@@ -43,10 +45,14 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - The previous frame stays until its replacement is placed: frames alternate between image ids 1 and 2, and the old id is deleted after the new placement.
 - Shared memory is used again only after the terminal has reached a later picture: it reads in order and removes each name as it goes. A lock on every buffer lets the next start sweep what a killed player left.
 - A finished picture waits for the time mpv gave it. A new target or a new frame ends the wait.
-- When the GPU renderer fails, the software one takes over and the main loop selects the video track again, because mpv drops it with the old renderer.
+- When the GPU renderer fails, the software one takes over. The main loop first deselects the video track, or stops a film without sound, because mpv ends an item that loses its only output. Afterwards it brings the track or the item back.
+- The software renderer cannot turn a picture. `engine::turn_for_software` adds a filter that does, for the player and for previews.
+- An item counts as typed when mpv knows no list or folder it came out of. Any other item has to be a file or a network address, and yt-dlp sees only typed pages and what it found on them.
+- A caller's options are accepted by exact name. mpv has options under the same prefixes that run commands, load libraries and write files.
+- The check of a local track or list entry and the open that follows use the same absolute path.
 - Teardown order: thumbnails, input, render context, event thread, mpv core, then the screen. The render context holds an `Arc<Mpv>`, so it can never outlive the core.
 - mpv owns the clock. The UI shows the last observed time, or a pending seek target that is cleared when mpv confirms or rejects the seek.
 - Paste and typed text in the command line never reach key bindings.
-- Settings and themes are data. Nothing in them is executed; mpv options that would take the screen, input or scripting are refused.
+- Settings and themes are data. Nothing in them is executed; mpv options that would take the screen, input or scripting are refused. They are written on their own thread, the newest value of each key.
 - Metadata is cleaned of control characters before display. Headers, credentials and URL query strings never reach the screen or a trace: `text::trace`, `say` and the error paths redact what they are given, and stream titles come from `text::media_name`.
-- `Session::enter` takes the installed `Signals`, so a signal during the graphics probe still restores the terminal.
+- `Session::enter` takes the installed `Signals`, so a signal during the graphics probe still restores the terminal. `main` installs them before it reads a manifest, so an early signal still leaves a result.

@@ -136,7 +136,7 @@ With a GPU renderer, decoded frames stay on the GPU when mpv supports it. Set `h
 
 Software decoding uses four threads below 4K. UHD and tracks with unknown dimensions use mpv’s automatic thread selection. Set `vd-lavc-threads` under `[engine.options]` to override this per-file choice.
 
-Playback fits the entire picture by default, keeping its aspect ratio as you resize. Controls overlay the terminal without reserving any video space. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
+Playback fits the entire picture by default, keeping its aspect ratio as you resize. Controls lie over the picture without taking space from it; with `NO_COLOR` set, two rows are kept free for them. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
 
 Open `:theme` or choose Theme in settings. Preview palettes with `j` and `k`. Enter applies the highlighted theme and saves it to `config.toml`, so the next launch opens with it. Esc restores the previous one.
 
@@ -168,13 +168,17 @@ The default look asks the terminal for its text and background colours and build
 
 An untitled stream shows its file name, or its host when the address names no media file. User names, passwords and query strings stay off the screen and out of messages, traces and results. Like any command-line argument, an address you type is still visible in the process list. A session manifest keeps it out.
 
-A web page typed on the command line goes to `yt-dlp` when mpv cannot play it. Addresses inside a playlist do not, nor does anything a caller sends. Set `ytdl = "yes"` under `[engine.options]` if your own playlists hold video pages. A playlist entry that names a device, a pipe or one of mpv's own schemes is skipped.
+A web page typed on the command line goes to `yt-dlp` when mpv cannot play it, and so do the videos `yt-dlp` finds there. Addresses in your own playlists do not, nor does anything a caller sends. Set `ytdl = "yes"` under `[engine.options]` if your playlists hold video pages.
+
+An entry of a playlist or a folder is skipped when it is a device, a pipe or one of mpv's own schemes. So is an mpv edit list (EDL), and a cue sheet that names a device. Each of these plays when you type its name yourself. In a folder that holds a pipe or a device, the player looks for no captions beside the film. Stream lists and ordered chapters can still open files in other folders.
 
 ## Callers
 
 Programs that browse media can hand playback to this player through a versioned contract: `--capabilities` prints it, `--session MANIFEST` plays a private JSON manifest, events stream to the caller's Unix socket, and a result file appears atomically when playback ends. See [`src/session.rs`](../src/session.rs) for the fields.
 
-Once the manifest is read, every end leaves a result, including a setting or an option that stops the player before it starts. A manifest that others can read, or that speaks another contract, gets none. Video and audio filters (`vf`, `af`) in `options` are left out, and the player says so.
+Once the manifest is read, every end leaves a result, including a setting that stops the player before it starts and a file that never answers. A manifest that others can read, or that speaks another contract, gets none.
+
+`options` takes the mpv options listed in [`src/session.rs`](../src/session.rs), such as `hwdec`, `cache`, `sid` and the caption style. Others are left out, and the player names them on the screen. Filters (`vf`, `af`) are among those, because they can load plug-ins and run scripts. Tracks in `audio_files` and `sub_files` must be files or network addresses.
 
 When the manifest lists captions in `sub_files`, the player opens those and looks for no others beside the file.
 

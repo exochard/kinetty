@@ -24,7 +24,9 @@ mod timeline;
 mod ui;
 mod watch;
 
+use std::ffi::OsString;
 use std::io::IsTerminal;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -34,7 +36,7 @@ use clap::Parser;
 #[command(name = "kinetty", version, about = "Play video inside the terminal")]
 struct Cli {
     /// Files, URLs or playlists to play; `-` reads standard input.
-    media: Vec<String>,
+    media: Vec<OsString>,
     /// Reopen the last local queue at the playing item.
     #[arg(long, conflicts_with_all = ["session","media","no_history"])]
     resume: bool,
@@ -49,7 +51,7 @@ struct Cli {
     capabilities: bool,
     /// Print saved marks for a local file as JSON without starting playback.
     #[arg(long, exclusive = true, value_name = "FILE")]
-    list_marks: Option<String>,
+    list_marks: Option<OsString>,
     /// Settings profile to use.
     #[arg(long)]
     profile: Option<String>,
@@ -91,8 +93,15 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
-    if let Some(path) = cli.list_marks {
-        anyhow::ensure!(std::path::Path::new(&path).is_file(), "expected a local file");
+    let prints = cli.report || cli.check || cli.capabilities || cli.sample_config || cli.print_config;
+    if prints || cli.list_marks.is_some() {
+        // `kinetty --print-config | head` ends as quietly as `cat` does.
+        // SAFETY: no other thread runs yet, and the default action is valid.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    if let Some(path) = &cli.list_marks {
+        let path = text::from_bytes(path.as_bytes());
+        anyhow::ensure!(text::to_path(&path).is_file(), "expected a local file");
         let mut store = watch::Store::new().ok_or_else(|| anyhow::anyhow!("no state directory"))?;
         let saved = store.open(&path)?;
         println!(
@@ -130,7 +139,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         return check(false);
     }
 
-    // The caller waits for a result file, so from here on every end writes one.
+    // The caller waits for a result file, so from here on every end writes one,
+    // and a signal must not end the player before it could.
+    let signals = term::Signals::install()?;
     let (manifest, result_path) = match &cli.session {
         None => (None, None),
         Some(path) => match session::Manifest::load(path) {
@@ -148,24 +159,26 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let play = || {
         let settings = settings()?;
         let ctx = context(&cli, manifest)?;
-        app::run(settings, ctx, cli.config.clone(), cli.profile.clone(), cli.set.clone())
+        app::run(
+            settings,
+            ctx,
+            &signals,
+            cli.config.clone(),
+            cli.profile.clone(),
+            cli.set.clone(),
+        )
     };
     let outcome = caught(play).inspect_err(|e| report_failure(result_path.as_deref(), e))?;
     if let Some(p) = &result_path {
         session::write_result(p, &outcome).map_err(|e| anyhow::anyhow!("could not write the result: {e}"))?;
     }
-    Ok(match outcome.reason {
-        session::EndKind::Error => {
-            if result_path.is_none()
-                && let Some(e) = &outcome.error
-            {
-                text::complain(e);
-            }
-            ExitCode::from(1)
-        }
-        session::EndKind::Cancelled => ExitCode::from(130),
-        _ => ExitCode::SUCCESS,
-    })
+    if outcome.reason == session::EndKind::Error
+        && result_path.is_none()
+        && let Some(e) = &outcome.error
+    {
+        text::complain(e);
+    }
+    Ok(ExitCode::from(outcome.exit_code()))
 }
 
 /// Tell the caller why nothing was played.
@@ -194,13 +207,14 @@ fn context(cli: &Cli, manifest: Option<session::Manifest>) -> anyhow::Result<app
             if cli.media.iter().any(|m| m == "-") && std::io::stdin().is_terminal() {
                 anyhow::bail!("`-` reads media from standard input, but standard input is the terminal.");
             }
-            for m in &cli.media {
+            let media: Vec<String> = cli.media.iter().map(|m| text::from_bytes(m.as_bytes())).collect();
+            for m in &media {
                 let looks_remote = m.contains("://");
-                if m != "-" && !looks_remote && !std::path::Path::new(m).exists() {
+                if m != "-" && !looks_remote && !text::to_path(m).exists() {
                     anyhow::bail!("{m}: no such file");
                 }
             }
-            app::Context::standalone(cli.media.clone())
+            app::Context::standalone(media)
         }
     };
     if !cli.no_history && cli.session.is_none() && ctx.sources.iter().all(|s| s != "-" && !s.contains("://")) {

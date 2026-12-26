@@ -211,7 +211,11 @@ unsafe impl Send for Buffer {}
 fn shm_name() -> String {
     use std::sync::atomic::AtomicU64;
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    format!("/tp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "/kinetty-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 impl Buffer {
@@ -307,7 +311,9 @@ impl Pool {
         // gets there. It may still be copying the newest one whose name is
         // gone; it has finished with all before that.
         let reached = self.given.iter().rposition(|(name, _)| !shm_path(name).exists());
-        for (_, buffer) in self.given.drain(..reached.unwrap_or(0)) {
+        for (name, buffer) in self.given.drain(..reached.unwrap_or(0)) {
+            // One the terminal passed over still has its name.
+            unlink_name(&name);
             self.free.push(buffer);
         }
         self.free.retain(|b| b.len == len);
@@ -389,12 +395,16 @@ impl Sharing {
 
 impl Drop for Sharing {
     fn drop(&mut self) {
-        let mut pool = pool();
-        for (name, _) in pool.given.drain(..) {
-            unlink_name(&name);
-        }
-        pool.free.clear();
+        release();
     }
+}
+
+pub fn release() {
+    let mut pool = pool();
+    for (name, _) in pool.given.drain(..) {
+        unlink_name(&name);
+    }
+    pool.free.clear();
 }
 
 /// Remove what a killed player left in shared memory. The lock says whether
@@ -404,7 +414,7 @@ fn sweep() {
     for entry in std::fs::read_dir("/dev/shm").into_iter().flatten().flatten() {
         let name = entry.file_name();
         let owner = name.to_str().and_then(|n| {
-            let (pid, number) = n.strip_prefix("tp-")?.split_once('-')?;
+            let (pid, number) = n.strip_prefix("kinetty-")?.split_once('-')?;
             number.parse::<u64>().ok()?;
             pid.parse::<i32>().ok()
         });
@@ -575,9 +585,10 @@ mod tests {
 
     static ALONE: Mutex<()> = Mutex::new(());
 
-    fn alone() -> (std::sync::MutexGuard<'static, ()>, Sharing) {
+    /// Declared first, `Sharing` empties the pool before the next test starts.
+    fn alone() -> (Sharing, std::sync::MutexGuard<'static, ()>) {
         let guard = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-        (guard, Sharing::start())
+        (Sharing::start(), guard)
     }
 
     #[test]
@@ -623,6 +634,21 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_the_terminal_passed_over_leaves_nothing_behind() {
+        let _alone = alone();
+        let send = || {
+            let frame = SharedFrame::create(8000).unwrap();
+            let name = frame.name.clone();
+            picture(frame).sent();
+            name
+        };
+        let (passed, read) = (send(), send());
+        unlink_name(&read);
+        send();
+        assert!(!shm_path(&passed).exists());
+    }
+
+    #[test]
     fn unsent_shared_memory_is_used_again_and_its_name_goes() {
         let _alone = alone();
         let frame = SharedFrame::create(6000).unwrap();
@@ -637,12 +663,13 @@ mod tests {
 
     #[test]
     fn a_killed_players_memory_is_swept_and_a_live_ones_is_not() {
+        let _alone = alone();
         let mut child = std::process::Command::new("true").spawn().unwrap();
         child.wait().unwrap();
-        let dead = shm_path(&format!("/tp-{}-7", child.id()));
-        let held = shm_path(&format!("/tp-{}-8", child.id()));
-        let ours = shm_path(&format!("/tp-{}-900000000", std::process::id()));
-        let other = shm_path(&format!("/tp-{}-notes", child.id()));
+        let dead = shm_path(&format!("/kinetty-{}-7", child.id()));
+        let held = shm_path(&format!("/kinetty-{}-8", child.id()));
+        let ours = shm_path(&format!("/kinetty-{}-900000000", std::process::id()));
+        let other = shm_path(&format!("/kinetty-{}-notes", child.id()));
         for path in [&dead, &held, &ours, &other] {
             std::fs::write(path, b"x").unwrap();
         }

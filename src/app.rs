@@ -18,7 +18,7 @@ use ratatui::backend::CrosstermBackend;
 use crate::actions::ActionId;
 use crate::command::{self, ChapterPick, Command, Editor, Panel, SeekTarget, TrackPick};
 use crate::config::{self, Controls, Settings};
-use crate::engine::{Chapter, Engine, EngineEvent, Prop, Track, TrackKind};
+use crate::engine::{Chapter, Engine, EngineEvent, Prop, Rules, Track, TrackKind};
 use crate::kitty::{self, Frame, FramePixels};
 use crate::mpv::EndReason;
 use crate::navigation::Prefix;
@@ -37,6 +37,8 @@ pub enum AppEvent {
     Thumb(Thumb),
     /// The dialogue reader finished; the next tick collects its rows.
     DialogueRead,
+    /// A setting could not be written; the next tick says why.
+    NotSaved,
 }
 
 impl From<EngineEvent> for AppEvent {
@@ -77,6 +79,8 @@ pub struct Media {
     pub cached: Vec<(f64, f64)>,
     pub width: Option<f64>,
     pub height: Option<f64>,
+    /// Both are the size before the renderer turns the picture on its side.
+    pub turned: bool,
     pub idle: bool,
     pub playlist_pos: Option<usize>,
     pub playlist_count: usize,
@@ -86,7 +90,7 @@ pub struct Media {
 impl Media {
     pub fn aspect(&self) -> Option<f64> {
         match (self.width, self.height) {
-            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(if self.turned { h / w } else { w / h }),
             _ => None,
         }
     }
@@ -168,8 +172,9 @@ impl Context {
     pub fn from_manifest(mut m: Manifest) -> Result<Self, String> {
         // These open beside the video, past the check its own address gets.
         let count = m.audio_files.len() + m.sub_files.len();
-        m.audio_files.retain(|a| crate::engine::openable(a));
-        m.sub_files.retain(|s| crate::engine::openable(&s.path));
+        m.audio_files = m.audio_files.iter().filter_map(|a| crate::engine::track(a)).collect();
+        m.sub_files
+            .retain_mut(|s| crate::engine::track(&s.path).map(|path| s.path = path).is_some());
         if m.audio_files.len() + m.sub_files.len() < count {
             m.ignored.push("a track that is not a file".into());
         }
@@ -302,6 +307,8 @@ pub struct Ui {
 pub struct App {
     /// As last read, before anything the viewer changed in the player.
     file_settings: Settings,
+    /// A caller's session keeps no settings and has none.
+    saver: Option<config::Saver>,
     pub settings: Settings,
     pub config_file: Option<PathBuf>,
     pub profile_arg: Option<String>,
@@ -330,7 +337,13 @@ pub struct App {
     reported_failure: Option<String>,
     /// The picture is drawn by the GPU, as last seen, and the video track.
     on_gpu: bool,
+    /// The player chose to decode on the GPU, and may take that back.
+    decodes_on_gpu: bool,
     video_track: Option<i64>,
+    /// A track or an item is set aside until the software renderer is there.
+    aside: bool,
+    /// The item to open again after that, and where it was.
+    reopen: Option<(usize, Option<f64>)>,
     dialogue: Option<crate::dialogue::Load>,
 }
 
@@ -351,6 +364,7 @@ pub const PANICKED: &str = "internal error";
 pub fn run(
     settings: Settings,
     mut ctx: Context,
+    signals: &term::Signals,
     config_file: Option<PathBuf>,
     profile_arg: Option<String>,
     overrides: Vec<String>,
@@ -358,8 +372,7 @@ pub fn run(
     use anyhow::Context as _;
     let tty = term::open_tty().context("this player needs a terminal (/dev/tty)")?;
     let _sharing = kitty::Sharing::start();
-    let signals = term::Signals::install()?;
-    let mut session = term::Session::enter(&signals).context("cannot set up the terminal")?;
+    let mut session = term::Session::enter(signals).context("cannot set up the terminal")?;
     // Declared after the session, so an early return can still say why.
     let quiet = term::QuietStderr::new();
     let mut probe_tty = tty.try_clone()?;
@@ -388,12 +401,7 @@ pub fn run(
     let mut options = crate::engine::base_options();
     // yt-dlp reads pages a person asked for. An address from a caller, or from
     // a list, was checked by nobody who expects a program to follow it.
-    let page = |s: &String| {
-        ["http://", "https://", "ytdl://"]
-            .iter()
-            .any(|scheme| s.starts_with(scheme))
-    };
-    let pages = !ctx.is_session() && ctx.sources.iter().any(page);
+    let pages = !ctx.is_session() && ctx.sources.iter().any(|s| crate::engine::is_page(s));
     options.push(("ytdl".into(), if pages { "yes" } else { "no" }.into()));
     if settings.ui.full_terminal {
         options.push(("panscan".into(), "1".into()));
@@ -422,13 +430,12 @@ pub fn run(
         options.push(("sub-delay".into(), format!("{d:.3}")));
     }
 
-    // `-` is the caller's own pipe.
-    let typed = match ctx.is_session() {
-        true => vec!["-".into()],
-        false => ctx.sources.clone(),
+    let rules = Rules {
+        session: ctx.is_session(),
+        typed_pages: pages && !settings.engine.options.contains_key("ytdl"),
     };
     let mut engine =
-        Engine::start(&options, typed, tx.clone()).map_err(|e| anyhow::anyhow!("mpv could not start: {e}"))?;
+        Engine::start(&options, rules, tx.clone()).map_err(|e| anyhow::anyhow!("mpv could not start: {e}"))?;
     let mpv = engine.mpv.clone();
     for h in &ctx.headers {
         mpv.command(&["change-list", "http-header-fields", "append", h])
@@ -442,9 +449,10 @@ pub fn run(
         options
             .iter()
             .skip(crate::engine::base_options().len())
-            .any(|(k, _)| k == name)
+            .any(|(k, _)| k == name || name == "vf" && k.starts_with("vf-"))
     };
-    if renderer.stats.gpu.load(Ordering::SeqCst) && !chosen("hwdec") && !chosen("vf") {
+    let decodes_on_gpu = renderer.stats.gpu.load(Ordering::SeqCst) && !chosen("hwdec") && !chosen("vf");
+    if decodes_on_gpu {
         let _ = mpv.command(&["set", "hwdec", "auto-safe,auto-copy"]);
     }
     // Keep the shader available for mpv to reopen after a renderer reset.
@@ -508,11 +516,25 @@ pub fn run(
         options: options.clone(),
         tx,
     };
+    app.decodes_on_gpu = decodes_on_gpu;
     app.config_file = config_file;
     app.profile_arg = profile_arg;
     app.launch_overrides = overrides.clone();
     app.overrides = overrides;
 
+    if !app.ctx.is_session() {
+        let (file, tx) = (app.config_file.clone(), app.previews.tx.clone());
+        app.saver = Some(config::Saver::spawn(
+            move |key, value| config::save(file.as_deref(), key, value),
+            move || {
+                let _ = tx.send(AppEvent::NotSaved);
+            },
+        )?);
+    }
+
+    if let Some(missing) = app.no_theme() {
+        app.say(Tone::Info, missing);
+    }
     if !app.ctx.ignored.is_empty() {
         app.say(
             Tone::Info,
@@ -525,7 +547,7 @@ pub fn run(
         terminal: &mut terminal,
         renderer: &renderer,
         writer: &writer,
-        signals: &signals,
+        signals,
         tty: &tty,
         session: &mut session,
     };
@@ -543,26 +565,41 @@ pub fn run(
         // `main` adds what the panic said.
         Err(_) => app.end = Some((EndKind::Error, Some(PANICKED.into()))),
     }
+    let outcome = app.outcome();
+    let rescue = {
+        let (result, outcome) = (app.ctx.result.clone(), outcome.clone());
+        term::Rescue::start(&session, &writer, move || {
+            if let Some(path) = result {
+                let _ = crate::session::write_result(&path, &outcome);
+            }
+            outcome.exit_code().into()
+        })
+    };
+    // Silent at once, while what was watched is written down.
+    app.set_prop("pause", "yes".into());
     // mpv discards the active index on stop, so the queue is copied first.
     if app.media.loaded
         && let Some(store) = &mut app.ctx.store
     {
         store.snapshot(&app.engine);
     }
-    let _ = app.engine.command(&["stop"]);
     let saved = app.ctx.store.as_mut().map(|store| {
         // Leaving before the first picture keeps the place.
         store.finish(app.media.time.or(store.left), &app.nav.marks, &app.nav.changed)?;
         store.save_queue()
     });
+    let _ = app.engine.command(&["stop"]);
 
     // Teardown order: output producers, the render context, the event
     // thread, then the core, then the screen.
     app.previews.worker = None;
+    let unsaved = app.saver.take().map(|saver| {
+        saver.flush();
+        saver.failures()
+    });
     input.stop();
     renderer.shutdown();
     engine.stop_events();
-    let outcome = app.outcome();
     drop(app);
     drop(renderer);
     drop(engine);
@@ -575,9 +612,13 @@ pub fn run(
     }
     drop(writer);
     drop(quiet);
+    drop(rescue);
     drop(session);
     if let Some(Err(e)) = saved {
         crate::text::complain(&format!("could not save local history: {e}"));
+    }
+    for (_, e) in unsaved.unwrap_or_default() {
+        crate::text::complain(&format!("setting not saved: {e}"));
     }
     Ok(outcome)
 }
@@ -738,6 +779,10 @@ pub fn key_name(k: &KeyEvent) -> Option<String> {
     Some(name)
 }
 
+fn theme_override(name: &str) -> String {
+    format!("theme.name={}", toml::Value::String(name.into()))
+}
+
 fn list_themes() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(config::config_dir().join("themes"))
         .into_iter()
@@ -804,6 +849,7 @@ impl App {
         let skipped = vec![false; ctx.skips.len()];
         App {
             file_settings: settings.clone(),
+            saver: None,
             settings,
             config_file: None,
             profile_arg: None,
@@ -863,7 +909,10 @@ impl App {
             },
             reported_failure: None,
             on_gpu,
+            decodes_on_gpu: false,
             video_track: None,
+            aside: false,
+            reopen: None,
             dialogue: None,
         }
     }
@@ -1045,7 +1094,7 @@ impl App {
 
     fn tick(&mut self) -> bool {
         let now = Instant::now();
-        let mut dirty = false;
+        let mut dirty = self.check_saved();
         if self.dialogue.as_ref().is_some_and(|job| job.ready())
             && let Some(mut job) = self.dialogue.take()
         {
@@ -1074,14 +1123,14 @@ impl App {
             self.ui.reveal_until = None;
             dirty = true;
         }
-        if self.on_gpu && !self.renderer_stats.gpu.load(Ordering::SeqCst) {
-            // mpv drops the video track along with the renderer it was drawn
-            // by. The one that took over cannot read the GPU's memory.
+        if self.on_gpu && self.renderer_stats.gpu_failed.load(Ordering::SeqCst) {
             self.on_gpu = false;
-            self.set_prop("hwdec", "auto-copy".into());
-            if let Some(id) = self.video_track {
-                self.set_prop("vid", id.to_string());
-            }
+            self.put_video_aside();
+            self.renderer_stats.released.store(true, Ordering::SeqCst);
+        }
+        if self.aside && !self.renderer_stats.gpu.load(Ordering::SeqCst) {
+            self.aside = false;
+            self.bring_video_back();
         }
         let failure = self
             .renderer_stats
@@ -1130,6 +1179,33 @@ impl App {
             self.send_progress();
         }
         dirty
+    }
+
+    /// Let go of the renderer that is about to change. With sound the item
+    /// plays on; without, no track would be left and mpv would end it.
+    fn put_video_aside(&mut self) {
+        let sound = self.media.track(TrackKind::Audio).is_some();
+        let _ = match self.media.playlist_pos.filter(|_| !sound) {
+            Some(index) => {
+                self.reopen = Some((index, self.media.time));
+                self.engine.command(&["stop", "keep-playlist"])
+            }
+            None => self.engine.command(&["set", "vid", "no"]),
+        };
+        self.aside = true;
+    }
+
+    fn bring_video_back(&mut self) {
+        // The software renderer cannot read the GPU's memory.
+        if self.decodes_on_gpu {
+            self.set_prop("hwdec", "auto-copy".into());
+        }
+        if let Some((index, _)) = self.reopen {
+            self.async_cmd(&["playlist-play-index", &index.to_string()]);
+        } else if let Some(id) = self.video_track {
+            crate::engine::turn_for_software(&self.engine);
+            self.set_prop("vid", id.to_string());
+        }
     }
 
     fn send_progress(&mut self) {
@@ -1197,14 +1273,14 @@ impl App {
                 self.show_thumb(t, io);
                 false
             }
-            AppEvent::DialogueRead => false,
+            AppEvent::DialogueRead | AppEvent::NotSaved => false,
         }
     }
 
     fn on_engine(&mut self, e: EngineEvent, io: &mut Io<'_>) -> bool {
         match e {
             EngineEvent::Prop(p) => {
-                let relayout = matches!(p, Prop::Width(_) | Prop::Height(_));
+                let relayout = matches!(p, Prop::Width(_) | Prop::Height(_) | Prop::Turned(_));
                 let m = &mut self.media;
                 match p {
                     Prop::Pause(v) => {
@@ -1244,10 +1320,11 @@ impl App {
                     Prop::Cached(v) => m.cached = v,
                     Prop::Width(v) => m.width = v,
                     Prop::Height(v) => m.height = v,
+                    Prop::Turned(v) => m.turned = v,
                     Prop::Idle(v) => {
                         m.idle = v;
                         // Idle after something played: the playlist is done.
-                        if v && m.loaded {
+                        if v && m.loaded && self.reopen.is_none() {
                             self.end.get_or_insert((EndKind::Eof, None));
                         }
                     }
@@ -1270,14 +1347,18 @@ impl App {
             // the beginning first and let an early key act on the wrong time.
             EngineEvent::Opening(hook) => {
                 let fixed = self.ctx.start.is_some() || self.settings.engine.options.contains_key("start");
-                if !fixed
-                    && let Some(store) = &self.ctx.store
-                    && let Some(at) = self.engine.property("path").and_then(|path| store.position(&path))
-                {
+                let saved = || {
+                    let store = self.ctx.store.as_ref().filter(|_| !fixed)?;
+                    store.position(&self.engine.property("path")?)
+                };
+                if let Some(at) = self.reopen.map_or_else(saved, |(_, at)| at) {
                     crate::text::trace(&format!("resume at {at:.3}"));
                     let _ = self
                         .engine
                         .command(&["set", "file-local-options/start", &format!("{at:.3}")]);
+                }
+                if !self.on_gpu {
+                    crate::engine::turn_for_software(&self.engine);
                 }
                 self.engine.continue_hook(hook);
                 false
@@ -1296,8 +1377,13 @@ impl App {
                 self.dialogue = None;
                 self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
                 self.close_precision(io);
+                // The same item again keeps the marks set in it.
+                let again = self.reopen.take().map(|_| std::mem::take(&mut self.nav));
                 self.nav = crate::navigation::Navigation {
-                    marks: self.ctx.marks.clone(),
+                    marks: again
+                        .as_ref()
+                        .map_or_else(|| self.ctx.marks.clone(), |nav| nav.marks.clone()),
+                    changed: again.map(|nav| nav.changed).unwrap_or_default(),
                     ..Default::default()
                 };
                 self.ui.pending_seek = None;
@@ -1369,6 +1455,7 @@ impl App {
                 }
                 match reason {
                     EndReason::Error(e) => {
+                        self.reopen = None;
                         let msg = self.refused.take().unwrap_or_else(|| format!("Playback failed: {e}"));
                         self.last_error = Some(msg.clone());
                         self.say(Tone::Error, msg.clone());
@@ -1773,9 +1860,9 @@ impl App {
     }
 
     /// Write the current value of a setting to the settings file. False means
-    /// it lasts for this run: a caller session, a value a profile or the
-    /// command line decides, or a failed write.
-    fn save(&mut self, key: &str) -> bool {
+    /// it lasts for this run: a caller session, or a value a profile or the
+    /// command line decides. A write that fails is reported by `check_saved`.
+    fn save(&mut self, key: &'static str) -> bool {
         if self.ctx.is_session() {
             return false;
         }
@@ -1783,18 +1870,34 @@ impl App {
             self.say(Tone::Info, format!("For this run only: {by} sets {key}"));
             return false;
         }
-        match config::save(self.config_file.as_deref(), key, config::saved(&self.settings, key)) {
-            Ok(()) => true,
-            Err(e) => {
-                self.say(Tone::Error, format!("Not saved: {e}"));
-                false
+        let Some(saver) = &self.saver else { return false };
+        saver.set(key, config::saved(&self.settings, key));
+        true
+    }
+
+    /// Settings that did not reach the file last for this run. True when
+    /// there was one.
+    fn check_saved(&mut self) -> bool {
+        let failed = self.saver.as_ref().map(config::Saver::failures).unwrap_or_default();
+        for (key, e) in &failed {
+            if *key == "theme.name" {
+                let name = self.settings.theme.name.as_deref().unwrap_or("default");
+                self.overrides.push(theme_override(name));
+            } else if let Ok(s) = config::load(
+                self.profile_arg.as_deref(),
+                &self.overrides,
+                self.config_file.as_deref(),
+            ) {
+                self.file_settings = s;
             }
+            self.say(Tone::Error, format!("Not saved: {e}"));
         }
+        !failed.is_empty()
     }
 
     /// Save a setting and count it as the file's own, so reloading an
     /// unchanged file keeps it.
-    fn remember<T: Clone>(&mut self, key: &str, field: fn(&mut Settings) -> &mut T) {
+    fn remember<T: Clone>(&mut self, key: &'static str, field: fn(&mut Settings) -> &mut T) {
         if self.save(key) {
             let now = field(&mut self.settings).clone();
             *field(&mut self.file_settings) = now;
@@ -1805,11 +1908,11 @@ impl App {
         let mut overrides = self.overrides.clone();
         overrides.retain(|o| !o.starts_with("theme.name="));
         if index == 0 {
-            overrides.push("theme.name=default".into());
+            overrides.push(theme_override("default"));
             return Ok((config::Theme::default(), overrides));
         }
         let name = &self.ui.themes[index - 1];
-        overrides.push(format!("theme.name={}", toml::Value::String(name.clone())));
+        overrides.push(theme_override(name));
         let s = config::load(self.profile_arg.as_deref(), &overrides, self.config_file.as_deref())?;
         Ok((s.theme, overrides))
     }
@@ -2395,8 +2498,17 @@ impl App {
         }
     }
 
+    fn no_theme(&self) -> Option<String> {
+        let name = self.settings.missing_theme.as_ref()?;
+        Some(format!("No theme named {name:?}; these are the default colours"))
+    }
+
     fn reload(&mut self, profile: Option<String>, io: &mut Io<'_>) {
         let profile = profile.or_else(|| self.profile_arg.clone());
+        if let Some(saver) = &self.saver {
+            saver.flush();
+        }
+        self.check_saved();
         match config::load(profile.as_deref(), &self.overrides, self.config_file.as_deref()) {
             Ok(mut s) => {
                 let engine_changed = s.engine != self.settings.engine;
@@ -2411,7 +2523,10 @@ impl App {
                 } else {
                     ""
                 };
-                self.say(Tone::Info, format!("Settings reloaded{note}"));
+                match self.no_theme() {
+                    Some(missing) => self.say(Tone::Info, missing),
+                    None => self.say(Tone::Info, format!("Settings reloaded{note}")),
+                }
             }
             Err(e) => self.say(Tone::Error, format!("Kept the previous settings: {e}")),
         }
@@ -3165,9 +3280,7 @@ impl App {
                     if let Some(w) = &self.previews.worker {
                         w.cancel();
                     }
-                    let mut out = Vec::new();
-                    kitty::delete_image(&mut out, render::THUMB_ID);
-                    let _ = io.writer.sender().send(Out::Text(out));
+                    io.writer.remove_preview();
                 }
             }
         }

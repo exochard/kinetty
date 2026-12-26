@@ -60,8 +60,30 @@ const NO_ANSWER: &str = "TEST_TERMINAL_NEVER_ANSWERS";
 const NO_PIXELS: &str = "TEST_TERMINAL_REPORTS_NO_PIXELS";
 const NO_HINTS: &str = "TEST_TERMINAL_KNOWS_NO_USAGE_HINTS";
 const LIGHT: &str = "TEST_TERMINAL_IS_LIGHT";
+/// It takes pictures from shared memory and removes each once it has read it.
+const SHARED: &str = "TEST_TERMINAL_SHARES_MEMORY";
 /// A script for a job-control shell that starts the player as `"$0" "$@"`.
 const SHELL_JOB: &str = "TEST_SHELL_JOB";
+
+/// Read every complete picture named in `bytes` as kitty does, and remove it.
+fn take_shared(bytes: &mut Vec<u8>) {
+    use base64::Engine as _;
+    while let Some(end) = bytes.windows(2).position(|w| w == b"\x1b\\") {
+        let command: Vec<u8> = bytes.drain(..end + 2).collect();
+        let command = String::from_utf8_lossy(&command[..end]);
+        let Some((head, name)) = command.rsplit("\x1b_G").next().and_then(|c| c.split_once(';')) else {
+            continue;
+        };
+        if head.starts_with("a=T,") && head.contains(",t=s,") {
+            let name = base64::engine::general_purpose::STANDARD.decode(name).unwrap();
+            let path = Path::new("/dev/shm").join(std::str::from_utf8(&name).unwrap().trim_start_matches('/'));
+            let size = head.split(',').find_map(|f| f.strip_prefix("S=")).unwrap();
+            let read = std::fs::read(&path).expect("the picture is there until it is read");
+            assert_eq!(read.len().to_string(), size);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
 
 struct Term {
     master: std::fs::File,
@@ -192,6 +214,10 @@ impl Term {
             .env_remove("NO_COLOR")
             .env_remove("SSH_CONNECTION")
             .env("KINETTY_NO_SHM", "1");
+        let shared = quirk(SHARED);
+        if shared {
+            cmd.env_remove("KINETTY_NO_SHM");
+        }
         let trace = match env.iter().find(|(k, _)| *k == "KINETTY_TRACE") {
             Some((_, path)) => PathBuf::from(path),
             None => dir.join("trace"),
@@ -219,11 +245,16 @@ impl Term {
                 let mut buf = [0u8; 65536];
                 let mut scanned = 0usize;
                 let mut capture = Capture::default();
+                let mut unread = Vec::new();
                 loop {
                     let n = match reader.read(&mut buf) {
                         Ok(0) | Err(_) => return,
                         Ok(n) => n,
                     };
+                    if shared {
+                        unread.extend_from_slice(&buf[..n]);
+                        take_shared(&mut unread);
+                    }
                     let mut o = out.lock().unwrap();
                     capture.append(&mut o, &buf[..n]);
                     // Answer each new DA1 probe: graphics OK (no shm), then DA1.
@@ -234,6 +265,9 @@ impl Term {
                     for _ in 0..if answers { probes } else { 0 } {
                         if kitty {
                             let _ = writer.write_all(b"\x1b_Gi=2000001;OK\x1b\\");
+                            if shared {
+                                let _ = writer.write_all(b"\x1b_Gi=2000002;OK\x1b\\");
+                            }
                             if hints {
                                 let _ = writer.write_all(b"\x1b_Gi=2000003;OK\x1b\\");
                             }
@@ -517,18 +551,31 @@ fn a_refused_save_still_applies_and_the_next_one_replaces_it() {
     t.see("help closed", |s| !s.iter().any(|r| r.contains("Keys and commands")));
     assert_eq!(std::fs::read_to_string(&config).unwrap(), "# mine\n");
 
+    // Neither pick nor step is in the file, and reading it again keeps both.
+    t.send(b"o");
+    t.sees("Subtitles");
+    t.send(b"l");
+    wait_for_trace(&t.trace, "say Not saved", 2);
+    t.send(b"\x1b");
+    t.see("the panel closed", |s| !s.iter().any(|r| r.contains("Subtitles")));
+    t.send(b":so\r");
+    wait_for_trace(&t.trace, "say Settings reloaded", 1);
+    let log = std::fs::read_to_string(&t.trace).unwrap();
+    assert_eq!(log.matches("set sub-scale").count(), 1, "{log}");
+    t.send(b":theme\r");
+    t.see("tokyo-night is active", |s| {
+        s.iter().any(|r| r.contains("tokyo-night") && r.contains("active"))
+    });
+    t.send(b"\x1b");
+    t.see("the menu closed", |s| !s.iter().any(|r| r.contains("tokyo-night")));
+
     // Once the file can be written, the next pick goes in and a reload keeps it.
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
     // The menu opens on the active theme, one row below solarized-light.
     t.send(b":theme\rk\r");
-    let want = "# mine\n\n[theme]\nname = \"solarized-light\"\n";
-    let until = std::time::Instant::now() + wait;
-    while std::fs::read_to_string(&config).unwrap() != want && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), want);
+    becomes(&config, "# mine\n\n[theme]\nname = \"solarized-light\"\n");
     t.send(b":so\r");
-    wait_for_trace(&t.trace, "say Settings reloaded", 1);
+    wait_for_trace(&t.trace, "say Settings reloaded", 2);
     t.send(b":theme\r");
     t.see("solarized-light is active", |s| {
         s.iter().any(|r| r.contains("solarized-light") && r.contains("active"))
@@ -537,6 +584,223 @@ fn a_refused_save_still_applies_and_the_next_one_replaces_it() {
     t.see("the menu closed", |s| !s.iter().any(|r| r.contains("tokyo-night")));
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Settings are written beside the interface, so a key returns before the file has changed.
+fn becomes(file: &Path, want: &str) {
+    let start = Instant::now();
+    while std::fs::read_to_string(file).unwrap() != want && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(file).unwrap(), want);
+}
+
+#[test]
+fn a_setting_changed_just_before_quitting_is_in_the_file() {
+    let dir = scratch("quit-save");
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let file = config.to_str().unwrap().to_owned();
+    let mut t = Term::spawn(
+        "quit-save-tty",
+        true,
+        &args(&["--config", &file, &clip(30)]),
+        Stdio::null(),
+        &[],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    t.send(b"o");
+    t.sees("Subtitles");
+    t.send(b"lll\x03");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "[subtitles]\nscale = 1.3\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_theme_somebody_deleted_does_not_stop_the_player() {
+    let dir = scratch("no-theme");
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "[theme]\nname = \"mine\"\n").unwrap();
+    let mut t = Term::spawn(
+        "no-theme-tty",
+        true,
+        &args(&["--config", config.to_str().unwrap(), &clip(30)]),
+        Stdio::null(),
+        &[],
+    );
+    let wait = Duration::from_secs(5);
+    assert!(t.wait_for("No theme named \"mine\"", wait), "{}", t.output());
+    assert!(t.playing(wait));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn output_into_a_closed_pipe_ends_quietly() {
+    for flag in ["--print-config", "--sample-config", "--capabilities"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let dir = scratch("closed-pipe");
+        let out = Command::new(BIN)
+            .arg(flag)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .stdout(writer)
+            .output()
+            .unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(out.status.signal(), Some(libc::SIGPIPE), "{flag}: {out:?}");
+        assert!(out.stderr.is_empty(), "{flag}: {out:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Width and height of the newest picture sent.
+fn picture(t: &Term) -> (u32, u32) {
+    let output = t.output();
+    let last = output.rsplit("\x1b_Ga=T,").next().unwrap();
+    let field = |name: &str| {
+        let value = last.split(',').find_map(|f| f.strip_prefix(name)).unwrap();
+        value.parse().unwrap()
+    };
+    (field("s="), field("v="))
+}
+
+#[test]
+fn a_film_shot_upright_stands_upright_in_every_renderer() {
+    let dir = scratch("turned");
+    let film = dir.join("turned.mp4");
+    let made = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=30",
+        ])
+        // With sound the GPU's failure costs the track, not the item.
+        .args(["-f", "lavfi", "-i", "sine=duration=30", "-c:a", "aac"])
+        .args(["-c:v", "mpeg4", "-g", "25"])
+        .arg(dir.join("flat.mp4"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-display_rotation", "90", "-i"])
+        .arg(dir.join("flat.mp4"))
+        .args(["-c", "copy"])
+        .arg(&film)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let film = film.to_str().unwrap();
+    let wait = Duration::from_secs(5);
+    let run = |name: &str, env: &[(&str, &str)], software: bool| {
+        let mut t = Term::spawn(name, true, &args(&[film]), Stdio::null(), env);
+        assert!(t.playing(wait));
+        let trace = t.trace.clone();
+        let log = || std::fs::read_to_string(&trace).unwrap();
+        let start = Instant::now();
+        // Drawn by the software renderer, the picture has been through the filter.
+        let settled = || {
+            let (w, h) = picture(&t);
+            w * 16 / h == 9 && (!software || log().contains("turned by a filter"))
+        };
+        while !settled() {
+            assert!(start.elapsed() < wait, "{name}: {:?}\n{}", picture(&t), log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A preview has the shape of the picture.
+        t.send(b" ");
+        t.sees("PAUSE");
+        t.send(b"\x1b[<35;42;39M");
+        wait_for_trace(&t.trace, "thumbnail ", 1);
+        let log = log();
+        let size = log.lines().find(|l| l.starts_with("thumbnail ")).unwrap();
+        let (w, h) = size.rsplit(' ').next().unwrap().split_once('x').unwrap();
+        assert!(w.parse::<u32>().unwrap() < h.parse().unwrap(), "{size}");
+        t.send(b"q");
+        assert_eq!(t.wait_exit(wait), Some(0));
+    };
+    run("turned-default", &[], false);
+    run("turned-software", &[("KINETTY_RENDERER", "software")], true);
+    run("turned-gpu-fails", &[("KINETTY_FAIL_GPU", "10")], true);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_name_that_is_not_utf8_plays_and_is_remembered() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = scratch("odd-name");
+    let state = dir.join("state");
+    let film = dir.join(std::ffi::OsStr::from_bytes(b"Part: caf\xe9.mkv"));
+    let captions = dir.join("talk.srt");
+    std::fs::write(&captions, "1\n00:00:04,000 --> 00:00:06,000\nHello world\n").unwrap();
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-i", &clip(30), "-i"])
+        .arg(&captions)
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:s",
+            "-c",
+            "copy",
+            "-disposition:s:0",
+            "default",
+        ])
+        .arg(format!("file:{}", dir.join("talk.mkv").display()))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::remove_file(captions).unwrap();
+    std::fs::rename(dir.join("talk.mkv"), &film).unwrap();
+    let wait = Duration::from_secs(5);
+    let script = format!("cd '{}' && exec \"$0\" \"$@\" $'Part: caf\\xe9.mkv'", dir.display());
+    let mut t = Term::spawn(
+        "odd-name-tty",
+        true,
+        &QUIET,
+        Stdio::null(),
+        &[("XDG_STATE_HOME", state.to_str().unwrap()), (SHELL_JOB, &script)],
+    );
+    assert!(t.playing(wait), "{}", t.output());
+    t.send(b" ");
+    t.sees("Part: caf\u{fffd}.mkv");
+    t.send(b"50%Ma");
+    wait_for_trace(&t.trace, "say Mark a", 1);
+    t.send(b"\x1b[<35;42;39M");
+    wait_for_trace(&t.trace, "thumbnail ", 1);
+    t.send(b"D");
+    t.sees("Hello world");
+    t.send(b"\x1b");
+    t.see("the panel closed", |s| !s.iter().any(|r| r.contains("Hello world")));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+
+    let marks = Command::new(BIN)
+        .arg("--list-marks")
+        .arg(&film)
+        .env("XDG_STATE_HOME", &state)
+        .output()
+        .unwrap();
+    assert!(marks.status.success(), "{marks:?}");
+    let marks: serde_json::Value = serde_json::from_slice(&marks.stdout).unwrap();
+    assert_eq!(marks["marks"]["a"], 15.0, "{marks}");
+    let mut again = Term::spawn(
+        "odd-name-again",
+        true,
+        &args(&["--resume"]),
+        Stdio::null(),
+        &[("XDG_STATE_HOME", state.to_str().unwrap())],
+    );
+    assert!(again.playing(wait), "{}", again.output());
+    again.send(b"q");
+    assert_eq!(again.wait_exit(wait), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -740,6 +1004,131 @@ fn the_picture_goes_on_when_the_gpu_stops_drawing() {
     );
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
+}
+
+/// Wait for the software renderer; false where there was no OpenGL to fail.
+fn gpu_failed(t: &Term) -> bool {
+    let trace = || std::fs::read_to_string(&t.trace).unwrap_or_default();
+    let start = Instant::now();
+    while !trace().contains("GPU rendering failed") {
+        if trace().contains("GPU renderer unavailable") {
+            eprintln!("no OpenGL here: nothing to fail");
+            return false;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{}", trace());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+#[test]
+fn a_silent_film_goes_on_where_it_was_when_the_gpu_stops_drawing() {
+    let dir = scratch("silent");
+    let film = dir.join("silent.mkv");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-i", &clip(30), "-an", "-c", "copy"])
+        .arg(&film)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let wait = Duration::from_secs(5);
+    // With history the saved place would do; without, the player remembers it.
+    for (name, extra) in [("silent-history", None), ("silent-private", Some("--no-history"))] {
+        let mut all = args(&["--start", "8", film.to_str().unwrap()]);
+        let next = clip(6);
+        all.push(&next);
+        all.extend(extra);
+        let mut t = Term::spawn(name, true, &all, Stdio::null(), &[("KINETTY_FAIL_GPU", "40")]);
+        assert!(t.playing(wait));
+        if !gpu_failed(&t) {
+            return;
+        }
+        wait_for_trace(&t.trace, "file loaded", 2);
+        let before = t.output().matches("a=T,").count();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(t.output().matches("a=T,").count() > before + 10, "{name}: no pictures");
+        let log = std::fs::read_to_string(&t.trace).unwrap();
+        assert!(!log.contains("Playback failed"), "{name}: {log}");
+        t.send(b" ");
+        t.sees("PAUSE");
+        t.see("the place in the first film", |rows| {
+            rows.iter()
+                .any(|r| ["0:10", "0:11", "0:12"].iter().any(|at| r.contains(at)) && r.contains("0:30"))
+        });
+        t.send(b"q");
+        assert_eq!(t.wait_exit(wait), Some(0));
+    }
+
+    // A caller hears of a mark set before the renderer changed.
+    let (path, result) = manifest(&dir, film.to_str().unwrap(), "", None);
+    let mut t = Term::spawn(
+        "silent-session",
+        true,
+        &["--session", path.to_str().unwrap()],
+        Stdio::null(),
+        &[("KINETTY_FAIL_GPU", "50")],
+    );
+    assert!(t.playing(wait));
+    wait_for_trace(&t.trace, "file loaded", 1);
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b"Mb");
+    wait_for_trace(&t.trace, "say Mark b", 1);
+    let log = std::fs::read_to_string(&t.trace).unwrap();
+    assert!(!log.contains("GPU rendering failed"), "the mark came too late: {log}");
+    assert!(gpu_failed(&t));
+    wait_for_trace(&t.trace, "file loaded", 2);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    let result: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
+    assert_eq!(result["reason"], "quit", "{result}");
+    assert!(result["marks"]["b"].is_f64(), "{result}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_the_players_own_choice_of_decoder_changes_with_the_renderer() {
+    let clip = clip(30);
+    let sound = ["--set", "engine.options.ao=null"];
+    for (name, decoder, changes) in [("own-hwdec", None, true), ("user-hwdec", Some("no"), false)] {
+        let chosen = decoder.map(|d| format!("engine.options.hwdec={d}"));
+        let mut all = sound.to_vec();
+        all.extend(chosen.iter().flat_map(|c| ["--set", c]));
+        all.push(&clip);
+        let mut t = Term::spawn(name, true, &all, Stdio::null(), &[("KINETTY_FAIL_GPU", "10")]);
+        assert!(t.playing(Duration::from_secs(5)));
+        if !gpu_failed(&t) {
+            return;
+        }
+        wait_for_trace(&t.trace, "set vid ", 1);
+        let log = std::fs::read_to_string(&t.trace).unwrap();
+        assert_eq!(log.contains("set hwdec auto-copy"), changes, "{name}: {log}");
+        t.send(b"q");
+        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    }
+}
+
+#[test]
+fn pictures_in_shared_memory_are_all_read_and_none_is_left() {
+    let mut t = Term::spawn("shared", true, &args(&[&clip(30)]), Stdio::null(), &[(SHARED, "1")]);
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    let start = Instant::now();
+    while t.output().matches(",t=s,").count() < 30 {
+        assert!(start.elapsed() < wait, "{}", t.output().matches(",t=s,").count());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ours = format!("kinetty-{}-", t.child.id());
+    let held = || {
+        let files = std::fs::read_dir("/dev/shm").unwrap().flatten();
+        files
+            .filter(|f| f.file_name().to_string_lossy().starts_with(&ours))
+            .count()
+    };
+    // One being drawn, one being read and one spare, however long it plays.
+    assert!((1..=5).contains(&held()), "{} files", held());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(held(), 0);
 }
 
 #[test]
@@ -1388,14 +1777,19 @@ fn a_playlist_with_a_device_in_it_goes_on_to_the_next_item() {
 }
 
 /// Runs a player with a yt-dlp of our own and returns what that was asked for.
-fn asked_of_ytdlp(name: &str, args: &[&str]) -> String {
+/// `found` is what yt-dlp prints for the page `/watch`; it fails on others.
+fn asked_of_ytdlp(name: &str, args: &[&str], found: Option<String>) -> String {
     use std::os::unix::fs::PermissionsExt;
     let dir = scratch(&format!("{name}-bin"));
     let program = dir.join("yt-dlp");
     let log = dir.join("asked");
     std::fs::write(
         &program,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", log.display()),
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in */watch*) {};; esac\nexit 1\n",
+            log.display(),
+            found.map_or(":".into(), |json| format!("echo '{json}'; exit 0"))
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1412,12 +1806,19 @@ fn only_a_page_somebody_typed_goes_to_ytdlp() {
     std::fs::write(dir.join("list.m3u8"), "http://127.0.0.1:9/inner\n").unwrap();
     let (base, _) = serve(dir.clone());
     let page = format!("{base}/watch");
-    assert!(asked_of_ytdlp("typed-page", &args(&[&page])).contains(&page));
+    assert!(asked_of_ytdlp("typed-page", &args(&[&page]), None).contains(&page));
+    // What yt-dlp finds on that page is part of what was asked for.
+    std::fs::write(dir.join("episode"), "<html>no media here</html>").unwrap();
+    let episode = format!("{base}/episode");
+    let found = serde_json::json!({"_type": "playlist", "extractor": "x", "webpage_url": page,
+        "entries": [{"_type": "url", "url": episode, "ie_key": "Generic", "title": "One"}]});
+    let asked = asked_of_ytdlp("typed-channel", &args(&[&page]), Some(found.to_string()));
+    assert!(asked.contains(&episode), "{asked}");
 
     for (name, source) in [("session-page", "watch"), ("session-list", "list.m3u8")] {
         let (session, result) = manifest(&scratch(&format!("{name}-in")), &format!("{base}/{source}"), "", None);
         assert_eq!(
-            asked_of_ytdlp(name, &["--session", session.to_str().unwrap()]),
+            asked_of_ytdlp(name, &["--session", session.to_str().unwrap()], None),
             "",
             "{source}"
         );
@@ -1427,7 +1828,135 @@ fn only_a_page_somebody_typed_goes_to_ytdlp() {
     // A list on disk is no page either, whoever wrote its lines.
     let local = dir.join("local.m3u");
     std::fs::write(&local, format!("{page}\n")).unwrap();
-    assert_eq!(asked_of_ytdlp("local-list", &args(&[local.to_str().unwrap()])), "");
+    let local = local.to_str().unwrap();
+    assert_eq!(asked_of_ytdlp("local-list", &args(&[local]), None), "");
+    // Nor when a page is typed beside it.
+    std::fs::write(
+        local,
+        format!("{episode}\nytdl://ytsearch:anything\n{base}/list.m3u8\n"),
+    )
+    .unwrap();
+    for (name, order) in [("page-first", [&*page, local]), ("list-first", [local, &*page])] {
+        let asked = asked_of_ytdlp(name, &args(&order), None);
+        let pages = asked.lines().map(|l| l.rsplit(' ').next().unwrap());
+        assert_eq!(pages.collect::<Vec<_>>(), [page.as_str()], "{name}: {asked}");
+    }
+}
+
+/// A pipe that holds a line; whoever opens and reads it takes the line away.
+struct Marked(std::fs::File);
+
+impl Marked {
+    fn at(path: &Path) -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let open = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path);
+        let mut pipe = open.unwrap();
+        pipe.write_all(b"not to be read").unwrap();
+        Marked(pipe)
+    }
+
+    fn untouched(&mut self) -> bool {
+        let mut left = [0; 64];
+        self.0.read(&mut left).is_ok_and(|n| n == 14)
+    }
+}
+
+#[test]
+fn nothing_opens_a_pipe_that_lies_beside_a_film() {
+    let dir = scratch("beside");
+    std::fs::copy(clip(30), dir.join("film.mkv")).unwrap();
+    // Found by its name, as captions; and named by a stream list.
+    let mut captions = Marked::at(&dir.join("film.srt"));
+    let mut part = Marked::at(&dir.join("part.ts"));
+    let stream = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\npart.ts\n#EXT-X-ENDLIST\n";
+    std::fs::write(dir.join("stream.m3u8"), stream).unwrap();
+    std::fs::write(
+        dir.join("sheet.cue"),
+        "FILE \"part.ts\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("list.m3u"), "stream.m3u8\nsheet.cue\nfilm.mkv\n").unwrap();
+    let list = dir.join("list.m3u");
+    let wait = Duration::from_secs(5);
+    let mut t = Term::spawn("beside-tty", true, &args(&[list.to_str().unwrap()]), Stdio::null(), &[]);
+    assert!(t.playing(wait), "{}", std::fs::read_to_string(&t.trace).unwrap());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    assert!(captions.untouched(), "the captions were opened");
+    assert!(part.untouched(), "the list reached the pipe");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_pipe_somebody_typed_plays_under_any_name() {
+    let dir = scratch("typed-pipe");
+    for (i, typed) in ["in.mkv", "./in.mkv", "$PWD/in.mkv", "file://$PWD/in.mkv"]
+        .iter()
+        .enumerate()
+    {
+        let script = format!(
+            "cd '{}' && rm -f in.mkv && mkfifo in.mkv && {{ cat '{}' > in.mkv & }}; exec \"$0\" \"$@\" \"{typed}\"",
+            dir.display(),
+            clip(6)
+        );
+        let mut t = Term::spawn(
+            &format!("typed-pipe-{i}"),
+            true,
+            &QUIET,
+            Stdio::null(),
+            &[(SHELL_JOB, &script)],
+        );
+        assert!(t.playing(Duration::from_secs(5)), "{typed}: {}", t.output());
+        t.send(b"q");
+        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0), "{typed}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_file_that_never_answers_does_not_hold_the_player() {
+    // The part is a link in another folder, which nobody looks through.
+    let (dir, parts) = (scratch("never"), scratch("never-parts"));
+    let pipe = parts.join("pipe");
+    let _pipe = Marked::at(&pipe);
+    std::os::unix::fs::symlink(&pipe, parts.join("part.ts")).unwrap();
+    let stream = format!(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n{}\n#EXT-X-ENDLIST\n",
+        parts.join("part.ts").display()
+    );
+    let list = dir.join("stream.m3u8");
+    std::fs::write(&list, stream).unwrap();
+    let (session, result) = manifest(&dir, list.to_str().unwrap(), "", None);
+    let mut t = Term::spawn(
+        "never-tty",
+        true,
+        &["--session", session.to_str().unwrap()],
+        Stdio::null(),
+        &[],
+    );
+    let before = termios(&t.slave);
+    assert!(t.wait_for("\x1b[?1049h", Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(700));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));
+    assert_ne!(before.2, 0);
+    assert!(
+        t.output().trim_end().ends_with("\x1b[?1049l"),
+        "the shell's screen is not back"
+    );
+    let ended = std::fs::read_to_string(result).unwrap();
+    assert!(ended.contains(r#""reason":"quit""#), "{ended}");
+    for dir in [dir, parts] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]
@@ -1449,7 +1978,7 @@ fn a_callers_filters_are_left_out_and_the_viewer_is_told() {
         &[],
     );
     let wait = Duration::from_secs(5);
-    assert!(t.wait_for("Left out from the caller: vf, af", wait));
+    assert!(t.wait_for("Left out from the caller: af, vf", wait));
     assert!(t.playing(wait));
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
@@ -1921,10 +2450,7 @@ fn reload_changes_what_is_playing_and_keeps_the_rest() {
     wait_for_trace(&t.trace, "set sub-scale 1.6", 1);
     t.send(b"\x1b");
     t.see("the panel closed", |s| !s.iter().any(|r| r.contains("Subtitles")));
-    assert_eq!(
-        std::fs::read_to_string(&config).unwrap(),
-        changed.replace("scale = 1.5", "scale = 1.6")
-    );
+    becomes(&config, &changed.replace("scale = 1.5", "scale = 1.6"));
     let log = reload(&mut t, "", 2);
     assert_eq!(log.matches("set sub-scale").count(), 2, "{log}");
     let log = reload(&mut t, "[playback]\nvolume = 60\n", 3);

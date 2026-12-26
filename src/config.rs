@@ -4,6 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use serde::Deserialize;
 use toml::Value;
@@ -127,6 +130,33 @@ fn luma([r, g, b]: Rgb) -> u32 {
     (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000
 }
 
+/// WCAG contrast, from 1 to 21.
+fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let light = |c: Rgb| {
+        let part = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * part(c[0]) + 0.7152 * part(c[1]) + 0.0722 * part(c[2]) + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    if a > b { a / b } else { b / a }
+}
+
+/// Quieter than `text`, as far as that can still be read under the cursor
+/// too. A terminal with soft colours has less to give away.
+fn quiet(text: Rgb, panel: Rgb, row: Rgb) -> Rgb {
+    let steps = (20..=30).map(|part| mix(text, panel, part, 30));
+    steps
+        .into_iter()
+        .find(|c| contrast(*c, panel).min(contrast(*c, row)) >= 3.0)
+        .unwrap_or(text)
+}
+
 impl Theme {
     /// Fill in what the theme leaves to the terminal. `ink` and `paper` are
     /// the terminal's own text and background, when it told them. A panel is
@@ -144,12 +174,13 @@ impl Theme {
         // A theme that sets only its panel can clash with the terminal's text.
         let readable = luma(ink).abs_diff(luma(panel)) > 90;
         let text = or(self.text, if readable { ink } else { pick([0x1c; 3], [0xe4; 3]) });
+        let row = mix(text, panel, 1, 10);
         Palette {
             text,
-            muted: or(self.muted, mix(text, panel, 2, 3)),
+            muted: or(self.muted, quiet(text, panel, row)),
             accent: or(self.accent, pick([0x00, 0x5f, 0xaf], [0x87, 0xaf, 0xd7])),
             panel,
-            row: mix(text, panel, 1, 10),
+            row,
             warning: or(self.warning, pick([0x87, 0x5f, 0x00], [0xd7, 0xaf, 0x5f])),
             danger: or(self.danger, pick([0xaf, 0x1f, 0x1f], [0xe8, 0x8a, 0x80])),
         }
@@ -266,6 +297,8 @@ pub struct Settings {
     pub profile: Option<String>,
     /// Dotted key -> layer that set it, for diagnostics.
     pub origins: BTreeMap<String, String>,
+    /// A theme the settings name and no file defines.
+    pub missing_theme: Option<String>,
 }
 
 impl Default for Settings {
@@ -280,6 +313,7 @@ impl Default for Settings {
             aliases: Default::default(),
             profile: None,
             origins: BTreeMap::new(),
+            missing_theme: None,
         }
     }
 }
@@ -526,6 +560,7 @@ pub fn resolve(layers: &[Layer], profile: Option<&str>, themes: &Path) -> Result
     }
 
     // A named theme file applies under any colours set inline.
+    let mut missing_theme = None;
     if let Some(Value::Table(theme)) = merged.get("theme").cloned()
         && let Some(Value::String(name)) = theme.get("name")
     {
@@ -543,10 +578,17 @@ pub fn resolve(layers: &[Layer], profile: Option<&str>, themes: &Path) -> Result
             }
             // The palette the player starts with, over one named elsewhere.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "default" => toml::Table::new(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => THEMES
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("unknown theme {name:?}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match THEMES.get(name) {
+                Some(theme) => theme.clone(),
+                None if origins.get("theme.name").is_some_and(|by| by == "command line") => {
+                    return Err(format!("unknown theme {name:?}"));
+                }
+                // A theme file somebody deleted is no reason not to play.
+                None => {
+                    missing_theme = Some(name.clone());
+                    toml::Table::new()
+                }
+            },
             Err(e) => return Err(format!("theme {}: {e}", path.display())),
         };
         let _: Theme = Value::Table(colours.clone())
@@ -580,6 +622,7 @@ pub fn resolve(layers: &[Layer], profile: Option<&str>, themes: &Path) -> Result
         aliases: section(&merged, "aliases")?,
         profile: chosen,
         origins,
+        missing_theme,
     };
     validate(&settings)?;
     Ok(settings)
@@ -754,6 +797,90 @@ pub fn save(file: Option<&Path>, key: &str, value: Option<toml_edit::Value>) -> 
     crate::session::write_file(&path, doc.to_string().as_bytes(), mode).map_err(fail)
 }
 
+type Unsaved = Vec<(&'static str, String)>;
+
+/// Writes settings away from the interface, which must not wait for a disk.
+/// Of several values for one key only the newest is written.
+pub struct Saver {
+    tx: Option<Sender<Job>>,
+    failed: Arc<Mutex<Unsaved>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+enum Job {
+    Set(&'static str, Option<toml_edit::Value>),
+    Done(Sender<()>),
+}
+
+impl Saver {
+    /// `wake` runs after a failure, which [`Saver::failures`] then returns.
+    pub fn spawn(
+        mut write: impl FnMut(&str, Option<toml_edit::Value>) -> Result<(), String> + Send + 'static,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = channel();
+        let failed = Arc::new(Mutex::new(Unsaved::new()));
+        let theirs = failed.clone();
+        let thread = std::thread::Builder::new().name("settings".into()).spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut newest = BTreeMap::new();
+                let mut waiting = Vec::new();
+                for job in std::iter::once(first).chain(rx.try_iter()) {
+                    match job {
+                        Job::Set(key, value) => {
+                            newest.insert(key, value);
+                        }
+                        Job::Done(tx) => waiting.push(tx),
+                    }
+                }
+                for (key, value) in newest {
+                    if let Err(e) = write(key, value) {
+                        theirs.lock().unwrap_or_else(|e| e.into_inner()).push((key, e));
+                        wake();
+                    }
+                }
+                // Dropping what waits tells each that its values are written.
+                drop(waiting);
+            }
+        })?;
+        Ok(Saver {
+            tx: Some(tx),
+            failed,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn set(&self, key: &'static str, value: Option<toml_edit::Value>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Job::Set(key, value));
+        }
+    }
+
+    /// Wait until everything handed over is in the file or has failed.
+    pub fn flush(&self) {
+        let (tx, rx) = channel();
+        if let Some(jobs) = &self.tx
+            && jobs.send(Job::Done(tx)).is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+
+    /// What could not be written since the last call.
+    pub fn failures(&self) -> Unsaved {
+        std::mem::take(&mut self.failed.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Drop for Saver {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Load the user's settings. A missing file means defaults.
 pub fn load(profile: Option<&str>, overrides: &[String], file: Option<&Path>) -> Result<Settings, String> {
     let dir = config_dir();
@@ -849,6 +976,65 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_theme_is_named_and_only_a_typed_one_is_refused() {
+        let file = || layer("config.toml", "[theme]\nname = \"mine\"\naccent = \"#ff0000\"\n");
+        let s = resolve(&[file()], None, &no_themes()).unwrap();
+        assert_eq!(s.missing_theme.as_deref(), Some("mine"));
+        // Colours set beside the name still count.
+        assert_ne!(s.theme.accent, Theme::default().accent);
+        assert_eq!(s.theme.text, Theme::default().text);
+        let typed = |name: &str| Layer::from_overrides(&[format!("theme.name={name}")]).unwrap();
+        let err = resolve(&[file(), typed("draclua")], None, &no_themes()).unwrap_err();
+        assert!(err.contains("draclua"), "{err}");
+        let s = resolve(&[file(), typed("dracula")], None, &no_themes()).unwrap();
+        assert_eq!(s.missing_theme, None);
+    }
+
+    #[test]
+    fn a_slow_disk_holds_nobody_up_and_gets_the_newest_value() {
+        let (started, starts) = channel();
+        let (go, gate) = channel::<()>();
+        let (woke, wakes) = channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let log = written.clone();
+        let saver = Saver::spawn(
+            move |key, value| {
+                started.send(()).unwrap();
+                // Not for ever: more writes than expected fail below.
+                let _ = gate.recv_timeout(std::time::Duration::from_secs(1));
+                log.lock().unwrap().push((key.to_owned(), value.map(|v| v.to_string())));
+                if key == "ui.glyphs" { Err("full".into()) } else { Ok(()) }
+            },
+            move || woke.send(()).unwrap(),
+        )
+        .unwrap();
+        saver.set("subtitles.scale", Some(1.1.into()));
+        starts.recv().unwrap();
+        // The disk is busy with the first value while the rest arrives.
+        for v in [1.2, 1.3, 1.4] {
+            saver.set("subtitles.scale", Some(v.into()));
+        }
+        saver.set("ui.glyphs", None);
+        assert!(written.lock().unwrap().is_empty() && saver.failures().is_empty());
+        for _ in 0..3 {
+            go.send(()).unwrap();
+        }
+        saver.flush();
+        let entry = |key: &str, value: Option<&str>| (key.to_owned(), value.map(str::to_owned));
+        assert_eq!(
+            *written.lock().unwrap(),
+            [
+                entry("subtitles.scale", Some("1.1")),
+                entry("subtitles.scale", Some("1.4")),
+                entry("ui.glyphs", None)
+            ]
+        );
+        wakes.recv().unwrap();
+        assert_eq!(saver.failures(), [("ui.glyphs", "full".to_owned())]);
+        assert!(saver.failures().is_empty());
+    }
+
+    #[test]
     fn unknown_keys_name_their_place() {
         let err = resolve(&[layer("config.toml", "[ui]\nglyfs = \"ascii\"\n")], None, &no_themes()).unwrap_err();
         assert!(err.contains("[ui]") && err.contains("glyfs"), "{err}");
@@ -924,22 +1110,16 @@ mod tests {
         };
         let p = half.palette(Some([0xd8; 3]), Some([0x10; 3]));
         assert!(contrast(p.text, p.panel) > 7.0);
-    }
-
-    fn contrast(a: Rgb, b: Rgb) -> f64 {
-        let light = |c: Rgb| {
-            let part = |v: u8| {
-                let v = f64::from(v) / 255.0;
-                if v <= 0.03928 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * part(c[0]) + 0.7152 * part(c[1]) + 0.0722 * part(c[2]) + 0.05
-        };
-        let (a, b) = (light(a), light(b));
-        if a > b { a / b } else { b / a }
+        // Solarized, dark and light: soft terminals keep their small print.
+        for (ink, paper) in [
+            ([0x83, 0x94, 0x96], [0x00, 0x2b, 0x36]),
+            ([0x65, 0x7b, 0x83], [0xfd, 0xf6, 0xe3]),
+        ] {
+            let p = theme.palette(Some(ink), Some(paper));
+            assert!(contrast(p.muted, p.panel) >= 3.0, "{ink:?}");
+            assert!(contrast(p.muted, p.row) >= 3.0, "{ink:?}");
+            assert_ne!(p.muted, p.text, "{ink:?}");
+        }
     }
 
     #[test]

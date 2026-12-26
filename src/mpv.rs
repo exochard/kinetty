@@ -172,7 +172,7 @@ fn check(code: c_int, context: impl FnOnce() -> String) -> Result<(), Error> {
 }
 
 fn cstring(text: &str) -> Result<CString, Error> {
-    CString::new(text).map_err(|_| Error {
+    CString::new(crate::text::to_bytes(text)).map_err(|_| Error {
         context: format!("{:?}", text.replace('\0', "\\0")),
         message: "contains a NUL byte".into(),
     })
@@ -236,10 +236,11 @@ impl Mpv {
     /// Ask to be told before an item opens and once it is open. The event loop
     /// continues each hook.
     pub fn hook_opening(&self) -> Result<(), Error> {
-        // The yt-dlp script waits at 10 and must come second.
-        for (which, name) in [(HOOK_LOAD, c"on_load"), (HOOK_PRELOADED, c"on_preloaded")] {
+        // The yt-dlp script asks for 10, which mpv's Lua layer makes -40, and
+        // must find an address already decided about.
+        for (which, name, priority) in [(HOOK_LOAD, c"on_load", -100), (HOOK_PRELOADED, c"on_preloaded", 0)] {
             // SAFETY: live handle, static hook name.
-            let code = unsafe { ffi::mpv_hook_add(self.raw(), which, name.as_ptr(), 0) };
+            let code = unsafe { ffi::mpv_hook_add(self.raw(), which, name.as_ptr(), priority) };
             check(code, || name.to_string_lossy().into_owned())?;
         }
         Ok(())
@@ -255,7 +256,7 @@ impl Mpv {
         // SAFETY: mpv returns an owned NUL-terminated string or NULL.
         unsafe {
             let ptr = NonNull::new(ffi::mpv_get_property_string(self.raw(), name.as_ptr()))?;
-            let value = CStr::from_ptr(ptr.as_ptr()).to_string_lossy().into_owned();
+            let value = crate::text::from_bytes(CStr::from_ptr(ptr.as_ptr()).to_bytes());
             ffi::mpv_free(ptr.as_ptr().cast());
             Some(value)
         }
@@ -356,7 +357,7 @@ impl Mpv {
                         if s.is_null() {
                             PropValue::Unavailable
                         } else {
-                            PropValue::Text(unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned())
+                            PropValue::Text(crate::text::from_bytes(unsafe { CStr::from_ptr(s) }.to_bytes()))
                         }
                     }
                     _ => PropValue::Unavailable,

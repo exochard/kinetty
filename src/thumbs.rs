@@ -109,6 +109,7 @@ fn run<T: From<Thumb>>(
     for h in headers {
         mpv.command(&["change-list", "http-header-fields", "append", h])?;
     }
+    mpv.hook_opening()?;
     let mut ctx = RenderContext::new_sw(mpv.clone())?;
     mpv.command(&["loadfile", source])?;
     // Wait for the file to open before taking requests.
@@ -121,6 +122,11 @@ fn run<T: From<Thumb>>(
             Event::FileLoaded => {
                 crate::text::trace("thumbnails ready");
                 break;
+            }
+            Event::Loading(id) => mpv.continue_hook(id),
+            Event::Preloaded(id) => {
+                crate::engine::turn_for_software(&mpv);
+                mpv.continue_hook(id);
             }
             Event::EndFile(_) | Event::Shutdown => return Ok(()),
             _ => {}

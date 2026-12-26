@@ -2,8 +2,8 @@
 //! only read a local container and writes WebVTT into a private pipe.
 use crate::cues::{Transcript, decode};
 use crate::mpv::Mpv;
+use crate::text::to_path;
 use std::io::Read;
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,11 +21,11 @@ impl Source {
             .property("current-tracks/sub/external-filename")
             .filter(|p| !p.is_empty())
         {
-            let meta = std::fs::metadata(&path).ok()?;
+            let meta = std::fs::metadata(to_path(&path)).ok()?;
             return meta.is_file().then(|| Self::Sidecar(path, meta.modified().ok()));
         }
         let path = mpv.property("path")?;
-        if path.contains("://") || !Path::new(&path).is_file() {
+        if path.contains("://") || !to_path(&path).is_file() {
             return None;
         }
         let index = mpv.property("current-tracks/sub/ff-index")?.parse().ok()?;
@@ -52,7 +52,9 @@ impl Load {
     ) -> Result<Self, &'static str> {
         let mut child = None;
         let mut input: Box<dyn Read + Send> = match &source {
-            Source::Sidecar(path, _) => Box::new(std::fs::File::open(path).map_err(|_| "Cannot read subtitles")?),
+            Source::Sidecar(path, _) => {
+                Box::new(std::fs::File::open(to_path(path)).map_err(|_| "Cannot read subtitles")?)
+            }
             Source::Embedded(path, index) => {
                 let mut proc = Command::new("ffmpeg")
                     .args([
@@ -64,13 +66,9 @@ impl Load {
                         "-format_whitelist",
                         "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,ogg,mpeg,asf",
                         "-i",
-                        path,
-                        "-map",
-                        &format!("0:{index}"),
-                        "-f",
-                        "webvtt",
-                        "pipe:1",
                     ])
+                    .arg(to_path(path))
+                    .args(["-map", &format!("0:{index}"), "-f", "webvtt", "pipe:1"])
                     .stdin(Stdio::null())
                     .stderr(Stdio::null())
                     .stdout(Stdio::piped())
