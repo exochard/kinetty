@@ -8,28 +8,42 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 | --- | --- | --- |
 | main (`app.rs`) | all state: media observations, layers, layout, settings | sends mpv commands, draws text through the writer |
 | `mpv-events` (`engine.rs`) | the only caller of `mpv_wait_event` | typed `EngineEvent`s to main |
-| `render` (`render.rs`) | libmpv's render context | frames to the writer; never calls the client API |
+| `render` (`render.rs`) | libmpv's render context | frames to the writer; of the client API it calls only the clock |
 | `tty-writer` (`term.rs`) | every byte written to the terminal | nothing; coalesces frames |
-| `input` | crossterm's reader on `/dev/tty` | key, mouse, paste and resize events to main |
-| `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures to main |
+| `input` (`input.rs`) | reading `/dev/tty` and the resize signal | key, mouse, paste and resize events to main; the terminal's answers to the link |
+| `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures, the strip of a clip and the colours of the film, to main |
+| `thumbnails`, a second one while a clip is cut | a core that decodes with full care | the two ends of the clip, to main |
+| `settings` (`config.rs`) | writes to the settings file | failures to main |
+| `save` (`save.rs`), one for each picture or clip | the file it writes, and for a clip the mpv core that encodes it (`clip.rs`) | how far it is, and the end of it, to main |
+| `dialogue` (`dialogue.rs`) | reading one subtitle track | its text to main |
+| `rescue` (`term.rs`) | nothing until a request to end goes unanswered or closing takes too long | restores the terminal, says what may be lost, writes the result as far as the disk answers and ends the process |
 
 ## Codemap
 
 - `mpv.rs`: the libmpv FFI. Other `unsafe` calls stand beside what they need: `gl.rs`, `kitty.rs` (shared memory), `term.rs` (modes and signals) and a few descriptors in `app.rs` and `session.rs`.
 - `engine.rs`: options, observed properties, track and cache parsing.
+- `opening.rs`: which items may open and what each may open in turn. Its `Gate` answers mpv's hooks before, between and after. A `Door` does it for a second core.
 - `inspector.rs` samples mpv and process memory while the statistics menu is open. The writer counts flushed and replaced video images.
 - `render.rs`: render loop and target geometry. The terminal writer alternates image IDs after coalescing frames.
-- `kitty.rs`: the probe (transport, usage hints, the terminal's colours), shared-memory and direct frame transport.
+- `kitty.rs`: the probe (transport, usage hints, PNG, the terminal's colours), shared-memory and direct frame transport.
+- `link.rs`: how large a picture a remote terminal gets and when the next may leave, from the time the last ones took.
+- `png.rs`: the PNG encoder. Strips of rows are compressed on several threads and joined into one stream.
+- `input.rs`: decodes what the terminal sends into crossterm's event types and the ids of answered graphics queries.
 - `term.rs`: process signals, terminal modes (`Session`), job control, size, the writer.
-- `text.rs`: display text. It cleans metadata, names streams and cuts credentials out of addresses.
+- `save.rs`: files somebody asked for. It finds the name, writes under another one beside its place and renames at the end. For `:w` the render thread draws the picture at the size of the film.
+- `clip.rs`: a clip and its two ends, the window of its strip, and the silent mpv core that encodes it.
+- `app/cutting.rs`: the view a clip is cut in: its keys and mouse, the pictures it asks for, and the way to the file.
+- `text.rs`: display text. It cleans metadata, names streams and cuts credentials out of addresses. `from_bytes` and `to_path` carry file names that are not UTF-8.
 - `dialogue.rs` reads local subtitles on a worker and owns the optional FFmpeg extraction process.
 - `cues.rs` parses SRT, WebVTT and ASS into rows with a start and an end. A row's index identifies it until the track changes.
 - `navigation.rs` holds per-file marks, loop points and the filtered cue list. It finds the line spoken at a given time.
 - `timeline.rs` maps media time to terminal columns and tracks jumps and pending seeks.
+- `wave.rs`: the timeline under a cursor. `Wave` holds the height of each cell and moves it on with time; `Colours` holds what is known of the film's colours.
 - `schedule.rs` chooses the next redraw and wake-up deadlines.
 - `watch.rs` saves standalone local playback under the XDG state directory. Caller sessions bypass this store.
+- `recent.rs` prints the films of that store for `kinetty -r`, picks one by number or name, and feeds the shell completions in `completions/`. Titles come out of film files: every reader treats them as text and never lets a shell evaluate one.
 - `app.rs`: the event loop, actions, the command line, mouse handling.
-- `ui.rs`: the ruler, the status line and the panels. An open panel is a split: the picture gets the cells beside or above it. `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
+- `ui.rs`: the controls under the film, its name above it, and the panels. `Place` says where the timeline goes, and all else is laid out from that. An open panel is a split: the picture gets the cells beside or above it. `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
 - `actions.rs`: the action registry used by bindings, help and the config sample.
 - `command.rs`: `:` command parsing, completion and the line editor.
 - `playlist.rs`: standalone playlist snapshots, selection and edits through libmpv.
@@ -39,14 +53,42 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 ## Invariants
 
 - One writer. No other code writes to the terminal while a session runs, so graphics escapes never interleave with text.
-- Text stands on solid cells and never blends into the picture, so it reads the same on a white frame as on a black one. Frames leave mpv unshaded.
+- Text never blends into the picture. Beside it, text stands on the terminal's own background without any paint. Over it, whole rows are painted in that colour, one step off, because Kitty lets a picture show through cells of exactly the default background. Only the crest of the wave stands on bare cells.
+- The controls never move or resize the picture. Only a panel does, a clip being cut, where the film gives way to stills, and `NO_COLOR`, where cells cannot cover it.
+- The wave costs nothing at rest: redraws at its pace end as soon as every cell has arrived. Its colours are read with 32x18 pictures of key frames, after any preview somebody waits for, and only from local files.
+- The stills of a clip lie one step below the film, and their markers are text over them. While a clip is cut the writer holds back pictures of the film, except where the clip plays in the place of an end.
+- A preview goes along with the cursor by its placement alone; the pixels are sent once. A picture under way is finished when another is wanted, for a quarter of a second at most. Otherwise a cursor on the move would never see one.
+- A preview decoder counts only what mpv tells after the answer to its own seek. A seek given up for a newer one still reports its end, and by that the old picture would pass for the new.
+- Previews and the clip encoder open the film through a `Door`, with the `Rules` of the player. A second core knows no list the item came out of and no page yt-dlp found, so `Rules::again` tells it. The item is judged once more all the same, since the file may be another one by now, and a pipe or a device is never read twice.
+- The core that encodes a clip runs at a lower priority, and its file gets its name only when every box of the MP4 is there. A broken connection looks like the end of the film, so a clip shorter than asked is given up when mpv's network reader has reported an error.
+- mpv's encoder writes the last picture without a length, and players drop it. A filter therefore repeats that picture once, just behind the end: the repeat is lost and the clip has every frame.
+- The encoder core has no clock, so a sound delay is a filter there. FFmpeg's AAC encoder never comes to an end when a channel gets more bits than it can use, so `clip::bits` follows the channels and the sample rate.
+- mpv's encoder waits for the first sound of a track, for ever when the track ended before the clip begins. `clip::silent` notices, and the clip is written once more without sound.
+- MPEG-TS has no index, and an exact seek in it lands behind the wanted frame. `clip::early` makes previews and clips start reading 12 seconds ahead of it.
+- The shell keeps its screen until the first picture, which the writer sends in the same write that takes the screen. Text drawn before that waits in the writer. Without a picture the main loop asks for the screen after half a second.
 - The previous frame stays until its replacement is placed: frames alternate between image ids 1 and 2, and the old id is deleted after the new placement.
 - Shared memory is used again only after the terminal has reached a later picture: it reads in order and removes each name as it goes. A lock on every buffer lets the next start sweep what a killed player left.
+- Every picture for a remote terminal is written between two queries with ids of their own. A write that returns says nothing there, because ssh holds a megabyte or two. The writer starts no picture the link has no room for, and nothing is measured on a local terminal, whose cost is unpacking.
+- The speed of a link is all bytes of the last second and a half over all their time. Single pictures mislead: both answers to a small one can arrive together, and some links deliver in bursts. A picture still on its way counts as soon as it lowers the speed. What is on its way is counted in bytes as well as in pictures: a dark scene is a row of small ones, and the bright picture after it is not.
+- A query that was asked is owed an answer. Before the shell gets the terminal back, the writer finishes the picture it holds, and the player waits for the answers, two and a half seconds at most, or three and a half in the middle of a picture. Otherwise the shell would read them as typed.
 - A finished picture waits for the time mpv gave it. A new target or a new frame ends the wait.
-- When the GPU renderer fails, the software one takes over and the main loop selects the video track again, because mpv drops it with the old renderer.
+- When the GPU renderer fails, the software one takes over. mpv plays to its `null` output in between, because it drops the picture of an item that loses its renderer. Nothing is reopened, so a stream or standard input goes on as well. A new output makes mpv seek to where the film is. When it can do that neither in the file nor in what it has buffered, the video track is put aside first and the sound carries on alone until the next key frame.
+- The software renderer cannot turn a picture. `engine::turn_for_software` adds a filter that does, for the player and for previews.
+- An item counts as typed when mpv knows no list or folder it came out of, and a saved queue remembers which of its files were. Any other item has to be a file or a network address, and yt-dlp sees only typed pages and what it found on them.
+- `opening::enter` keeps an item to itself, for the player and for previews. It sets mpv's `access-references` and `demuxer` and FFmpeg's format and protocol whitelists, which nested files inherit. An item whose limits cannot be set does not open. The player never reads a list to judge what mpv would make of it.
+- One set of limits holds for all that opens at the same time, so an item opens in two steps. What reaches further than captions may opens alone, and what lies beside it follows in mpv's `on_preloaded` hook. Cover art always waits, because no mpv option names its reader. Other captions and sound open together with the film: mpv compares the tracks with those of the film before to keep the viewer's choice, and does so before that hook.
+- mpv opens the parts of an edit list with its own streams, wherever the list came from, so `stream-lavf-o` holds the same protocols as `demuxer-lavf-o`. No protocol that waits for a sender is among them unless the address of the item itself waits. What a caller adds beside a film may wait only when the film is in one piece, since late parts would open with that permission.
+- For RTSP to a group the server names the port, so only a typed address may use it. `one_to_one` holds the others to UDP and TCP.
+- A viewer's own `demuxer-lavf-o` and `stream-lavf-o` are extended from the text they were set with, because mpv drops the quoting from what it hands back. The limits stand before and after it: one separator too many makes mpv lose the pair that follows.
+- Nothing on the main thread waits for a preview decoder. It ends on its own and is joined when the player closes.
+- A caller's captions open on the mpv event thread. A slow file there costs the main thread nothing, and keys are heard meanwhile.
+- mpv finds the second file of picture captions by cutting four bytes off the whole path. `opening::second` does the same, and only a plain file in the same folder may open.
+- A caller's options are accepted by exact name. mpv has options under the same prefixes that run commands, load libraries and write files.
+- mpv gets the absolute path that was checked, for a caller's source, a track and every item nobody typed. It reads schemes, home folders and standard input into names, and `loadfile` turns `file://-` into a dash.
+- mpv can hold the main thread inside a call for good. The rescue watches from the start: a signal or Ctrl-C that stays unseen for five seconds, or a close that takes four, ends the process. The main loop leaves it the outcome and the local history once a second.
 - Teardown order: thumbnails, input, render context, event thread, mpv core, then the screen. The render context holds an `Arc<Mpv>`, so it can never outlive the core.
 - mpv owns the clock. The UI shows the last observed time, or a pending seek target that is cleared when mpv confirms or rejects the seek.
-- Paste and typed text in the command line never reach key bindings.
-- Settings and themes are data. Nothing in them is executed; mpv options that would take the screen, input or scripting are refused.
+- Paste and typed text in the command line never reach key bindings. A paste goes on to its end, however long it pauses; Esc, Ctrl-C and any other sequence end one whose end never came. The answers inside go to the link.
+- Settings and themes are data. Nothing in them is executed; mpv options that would take the screen, input or scripting are refused. They are written on their own thread, the newest value of each key.
 - Metadata is cleaned of control characters before display. Headers, credentials and URL query strings never reach the screen or a trace: `text::trace`, `say` and the error paths redact what they are given, and stream titles come from `text::media_name`.
-- `Session::enter` takes the installed `Signals`, so a signal during the graphics probe still restores the terminal.
+- `Session::enter` takes the installed `Signals`, so a signal during the graphics probe still restores the terminal. `main` installs them before it reads a manifest, so an early signal still leaves a result.

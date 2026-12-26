@@ -1,35 +1,86 @@
 //! Standalone local playback. Caller sessions never construct a store.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::time::SystemTime;
 
+use crate::opening::{self, Origin, Rules};
+use crate::text::{from_bytes, to_path};
 use crate::{mpv::Mpv, playlist, session::write_json};
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct Bookmark {
+    /// None once the film was seen to its end.
     pub position: Option<f64>,
     pub marks: BTreeMap<char, f64>,
+    /// Missing in a record from before there was a list of recent films.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    film: Option<Film>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// What a record says about its film, for the list of recent ones.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Film {
+    /// From the root, once it is in a record.
+    pub path: String,
+    pub title: String,
+    pub duration: Option<f64>,
+    /// Somebody typed its name. One out of a list or a folder may reach less far.
+    #[serde(default)]
+    pub typed: bool,
+}
+
+pub struct Recent {
+    pub film: Film,
+    /// None once it was seen to its end.
+    pub position: Option<f64>,
+    pub when: SystemTime,
+}
+
+/// How a film was left.
+pub enum Left {
+    Seen,
+    /// Before the first picture nobody knows where.
+    At(Option<f64>),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Queue {
     pub files: Vec<String>,
     pub index: usize,
+    /// Those of the files somebody typed. The others may reach less far.
+    #[serde(default)]
+    typed: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
-    active: Option<PathBuf>,
+    active: Option<(PathBuf, Film)>,
     /// Where the open file was left the last time.
-    pub left: Option<f64>,
+    left: Option<f64>,
     queue: Option<Queue>,
 }
 
 fn local(path: &str) -> bool {
-    path != "-" && !path.contains("://") && Path::new(path).is_file()
+    path != "-" && !path.contains("://") && to_path(path).is_file()
+}
+
+fn absolute(path: &str) -> Option<String> {
+    let path = std::path::absolute(to_path(path)).ok()?;
+    Some(from_bytes(path.as_os_str().as_bytes()))
+}
+
+/// The name of a file's record. A replaced file at the same path should not
+/// inherit the previous cut's clock. The device number stays out: btrfs hands
+/// out another at each mount.
+fn record(path: &str) -> io::Result<String> {
+    let m = fs::metadata(to_path(path))?;
+    Ok(format!("{}-{}-{}-{}.json", m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
 }
 
 fn directory() -> Option<PathBuf> {
@@ -46,6 +97,12 @@ fn directory() -> Option<PathBuf> {
 }
 
 impl Queue {
+    /// The files that came out of a list or a folder.
+    pub fn listed(&self) -> HashSet<String> {
+        let listed = self.files.iter().filter(|f| !self.typed.contains(f));
+        listed.cloned().collect()
+    }
+
     fn available(self) -> Option<Self> {
         if self.index >= self.files.len() {
             return None;
@@ -53,7 +110,7 @@ impl Queue {
         let mut files = Vec::new();
         let mut index = 0;
         for (i, path) in self.files.into_iter().enumerate() {
-            if Path::new(&path).is_absolute() && local(&path) {
+            if to_path(&path).is_absolute() && local(&path) {
                 if i < self.index {
                     index += 1;
                 }
@@ -66,6 +123,7 @@ impl Queue {
         Some(Self {
             index: index.min(files.len() - 1),
             files,
+            typed: self.typed,
         })
     }
 }
@@ -84,6 +142,27 @@ pub fn resume() -> anyhow::Result<Queue> {
         .ok_or_else(|| anyhow::anyhow!("No files left in the saved playlist"))
 }
 
+/// The films played before that are still there, the latest first.
+pub fn recent() -> io::Result<Vec<Recent>> {
+    let records = match directory().map(fs::read_dir) {
+        Some(Ok(records)) => records,
+        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => return Ok(Vec::new()),
+    };
+    let read = |entry: fs::DirEntry| {
+        let when = entry.metadata().and_then(|m| m.modified()).ok()?;
+        let saved: Bookmark = serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
+        let film = saved.film.filter(|f| to_path(&f.path).is_absolute())?;
+        // Another film may lie at that path by now.
+        let same = record(&film.path).is_ok_and(|name| *name == *entry.file_name());
+        let position = saved.position;
+        same.then_some(Recent { film, position, when })
+    };
+    let mut films: Vec<Recent> = records.flatten().filter_map(read).collect();
+    films.sort_by_key(|film| std::cmp::Reverse(film.when));
+    Ok(films)
+}
+
 impl Store {
     pub fn new() -> Option<Self> {
         Some(Self {
@@ -98,15 +177,27 @@ impl Store {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)
     }
 
-    pub fn open(&mut self, path: &str) -> io::Result<Bookmark> {
+    pub fn open(&mut self, film: Film) -> io::Result<Bookmark> {
         self.active = None;
         self.left = None;
-        let Some((key, saved)) = self.read(path)? else {
+        let Some((key, saved)) = self.read(&film.path)? else {
             return Ok(Bookmark::default());
         };
-        self.active = Some(key);
+        let path = absolute(&film.path).unwrap_or_default();
+        self.active = Some((key, Film { path, ..film }));
         self.left = saved.position;
         Ok(saved)
+    }
+
+    /// Some files tell how long they are only while they play.
+    pub fn lasts(&mut self, duration: f64) {
+        if let Some((_, film)) = &mut self.active {
+            film.duration = Some(duration);
+        }
+    }
+
+    pub fn marks(&self, path: &str) -> io::Result<BTreeMap<char, f64>> {
+        Ok(self.read(path)?.map(|(_, saved)| saved.marks).unwrap_or_default())
     }
 
     /// Where a file was left, read before it opens.
@@ -118,10 +209,7 @@ impl Store {
         if !local(path) {
             return Ok(None);
         }
-        let m = fs::metadata(path)?;
-        // A replaced file at the same path should not inherit the previous cut's clock.
-        // The device number stays out: btrfs hands out another at each mount.
-        let name = format!("{}-{}-{}-{}.json", m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        let name = record(path)?;
         let key = self.dir.join(&name);
         let found = if key.exists() { None } else { self.with_device(&name) };
         let mut saved = match fs::read(found.as_ref().unwrap_or(&key)) {
@@ -148,38 +236,53 @@ impl Store {
         records.filter(old).max_by_key(saved)
     }
 
-    /// Save where the file was left. `opened` holds the marks read at the
+    /// Save how the file was left. `opened` holds the marks read at the
     /// start and `changed` those set since; another window may have saved
     /// marks of its own in between.
     pub fn finish(
         &mut self,
-        position: Option<f64>,
+        left: Left,
         opened: &BTreeMap<char, f64>,
         changed: &BTreeMap<char, f64>,
     ) -> io::Result<()> {
-        let Some(key) = self.active.take() else { return Ok(()) };
+        let Some((key, film)) = self.active.take() else {
+            return Ok(());
+        };
+        let position = match left {
+            Left::Seen => None,
+            Left::At(time) => Some(time.or(self.left).unwrap_or(0.0)),
+        };
         self.prepare()?;
         let saved = fs::read(&key).ok();
         let saved = saved.and_then(|raw| serde_json::from_slice::<Bookmark>(&raw).ok());
         let mut marks = saved.map_or_else(|| opened.clone(), |b| b.marks);
         marks.extend(changed);
-        write_json(&key, &Bookmark { position, marks })
+        let film = Some(film);
+        write_json(&key, &Bookmark { position, marks, film })
     }
 
-    pub fn snapshot(&mut self, engine: &Mpv) {
+    pub fn snapshot(&mut self, engine: &Mpv, rules: &Rules) {
         self.queue = (|| {
             let index = playlist::position(engine).unwrap_or_default();
-            let keep = |s: &String| {
-                let path = std::path::absolute(s).ok().filter(|_| local(s))?;
-                path.into_os_string().into_string().ok()
+            let keep = |s: &String| absolute(s).filter(|_| local(s));
+            let names = playlist::filenames(engine)?;
+            // mpv opens nothing on this machine for a list a server keeps, and
+            // would not know the next time where the name came from.
+            let served = |i: usize| {
+                let list = engine.property(&format!("playlist/{i}/playlist-path"));
+                list.is_some_and(|list| opening::network(&list))
             };
-            let kept: Vec<Option<String>> = playlist::filenames(engine)?.iter().map(keep).collect();
+            let kept = names.iter().enumerate().map(|(i, s)| keep(s).filter(|_| !served(i)));
+            let kept: Vec<Option<String>> = kept.collect();
+            let typed = |i: &usize| rules.origin(engine, &i.to_string(), &names[*i]) == Origin::Typed;
+            let typed = (0..names.len()).filter(typed).filter_map(|i| kept[i].clone()).collect();
             // A stream or a deleted file leaves the list; the rest stays.
             kept.get(index)?.as_ref()?;
             let index = kept[..index].iter().flatten().count();
             Some(Queue {
                 files: kept.into_iter().flatten().collect(),
                 index,
+                typed,
             })
         })();
     }
@@ -200,11 +303,20 @@ fn missing_entries_preserve_the_selected_item_or_advance() {
         let q = Queue {
             files: vec![path.clone(), "-".into(), path.clone()],
             index,
+            typed: vec![],
         };
         let filtered = q.available().unwrap();
         assert_eq!(filtered.files.len(), 2);
         assert_eq!(filtered.index, 1);
     }
+}
+
+#[test]
+fn a_queue_remembers_what_was_typed_and_an_older_one_counts_as_listed() {
+    let old: Queue = serde_json::from_str(r#"{"files":["/a","/b"],"index":0}"#).unwrap();
+    assert_eq!(old.listed().len(), 2);
+    let new: Queue = serde_json::from_str(r#"{"files":["/a","/b"],"index":0,"typed":["/b"]}"#).unwrap();
+    assert_eq!(new.listed(), HashSet::from(["/a".to_owned()]));
 }
 
 #[test]
@@ -231,12 +343,36 @@ fn records_survive_a_new_device_number_and_another_window() {
     earlier.set_modified(m.modified().unwrap() - day).unwrap();
     assert_eq!(store().position(path), Some(12.0));
     let (mut one, mut two) = (store(), store());
-    let opened = one.open(path).unwrap().marks;
-    two.open(path).unwrap();
-    one.finish(Some(20.0), &opened, &marks('b', 5.0)).unwrap();
-    two.finish(Some(30.0), &opened, &marks('c', 7.0)).unwrap();
-    let last = store().open(path).unwrap();
+    let film = || Film {
+        path: path.into(),
+        title: String::new(),
+        duration: None,
+        typed: true,
+    };
+    let opened = one.open(film()).unwrap().marks;
+    two.open(film()).unwrap();
+    one.finish(Left::At(Some(20.0)), &opened, &marks('b', 5.0)).unwrap();
+    two.finish(Left::At(Some(30.0)), &opened, &marks('c', 7.0)).unwrap();
+    let last = store().open(film()).unwrap();
     assert_eq!(last.position, Some(30.0));
+    // One that ends before its first picture stays where it was, and is not
+    // seen when it was never begun.
+    let mut third = store();
+    third.open(film()).unwrap();
+    third.finish(Left::At(None), &opened, &marks('d', 9.0)).unwrap();
+    assert_eq!(store().position(path), Some(30.0));
+    let other = dir.join("other.mkv");
+    fs::write(&other, "other").unwrap();
+    let new = Film {
+        path: other.to_str().unwrap().into(),
+        ..film()
+    };
+    third.open(new).unwrap();
+    third
+        .finish(Left::At(None), &BTreeMap::new(), &BTreeMap::new())
+        .unwrap();
+    let raw = fs::read(dir.join(record(other.to_str().unwrap()).unwrap())).unwrap();
+    assert_eq!(serde_json::from_slice::<Bookmark>(&raw).unwrap().position, Some(0.0));
     assert_eq!(last.marks, BTreeMap::from([('a', 3.0), ('b', 5.0), ('c', 7.0)]));
     fs::remove_dir_all(dir).unwrap();
 }

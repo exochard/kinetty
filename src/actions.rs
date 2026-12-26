@@ -22,6 +22,8 @@ pub enum ActionId {
     Mute,
     CycleAudio,
     CycleSub,
+    CycleSecond,
+    Replay,
     SubDelayDown,
     SubDelayUp,
     UndoDelay,
@@ -48,6 +50,7 @@ pub enum ActionId {
     Mark,
     Jump,
     Loop,
+    Clip,
     Frame,
     BackFrame,
     Episodes,
@@ -64,25 +67,23 @@ pub struct Spec {
     pub keys: &'static [&'static str],
 }
 
-/// The registry. Order is the order of the help screen.
+/// The parts of the help screen.
+pub const GROUPS: &[&str] = &[
+    "Playback",
+    "Sound and subtitles",
+    "Dialogue",
+    "Marks and loops",
+    "Chapters and playlist",
+    "Panels and window",
+];
+
+/// The registry. Order is the order within each part of the help screen.
 pub const ACTIONS: &[Spec] = &[
     Spec {
         id: ActionId::TogglePause,
         name: "pause",
         help: "Play or pause",
         keys: &["space"],
-    },
-    Spec {
-        id: ActionId::JumpBack,
-        name: "jump-back",
-        help: "Previous position",
-        keys: &["alt-h"],
-    },
-    Spec {
-        id: ActionId::JumpForward,
-        name: "jump-forward",
-        help: "Next position",
-        keys: &["alt-l"],
     },
     Spec {
         id: ActionId::SeekBack,
@@ -111,7 +112,7 @@ pub const ACTIONS: &[Spec] = &[
     Spec {
         id: ActionId::Beginning,
         name: "beginning",
-        help: "Beginning (press twice)",
+        help: "Beginning",
         keys: &["g"],
     },
     Spec {
@@ -123,14 +124,56 @@ pub const ACTIONS: &[Spec] = &[
     Spec {
         id: ActionId::Percent,
         name: "percent",
-        help: "Jump to percentage",
+        help: "Go to 35 percent",
         keys: &["%"],
     },
     Spec {
-        id: ActionId::Repeat,
-        name: "repeat",
-        help: "Repeat command (then :)",
-        keys: &["@"],
+        id: ActionId::JumpBack,
+        name: "jump-back",
+        help: "Previous position",
+        keys: &["alt-h"],
+    },
+    Spec {
+        id: ActionId::JumpForward,
+        name: "jump-forward",
+        help: "Next position",
+        keys: &["alt-l"],
+    },
+    Spec {
+        id: ActionId::Frame,
+        name: "frame",
+        help: "Next frame",
+        keys: &["."],
+    },
+    Spec {
+        id: ActionId::BackFrame,
+        name: "back-frame",
+        help: "Previous frame",
+        keys: &[","],
+    },
+    Spec {
+        id: ActionId::SpeedDown,
+        name: "speed-down",
+        help: "Slower",
+        keys: &["{"],
+    },
+    Spec {
+        id: ActionId::SpeedUp,
+        name: "speed-up",
+        help: "Faster",
+        keys: &["}"],
+    },
+    Spec {
+        id: ActionId::SpeedReset,
+        name: "speed-reset",
+        help: "Normal speed",
+        keys: &["backspace"],
+    },
+    Spec {
+        id: ActionId::Precision,
+        name: "precision",
+        help: "Preview a position",
+        keys: &["p"],
     },
     Spec {
         id: ActionId::VolumeUp,
@@ -163,6 +206,12 @@ pub const ACTIONS: &[Spec] = &[
         keys: &["s"],
     },
     Spec {
+        id: ActionId::CycleSecond,
+        name: "cycle-second",
+        help: "Next second subtitles",
+        keys: &["S"],
+    },
+    Spec {
         id: ActionId::SubDelayDown,
         name: "sub-delay-down",
         help: "Subtitles earlier",
@@ -179,6 +228,72 @@ pub const ACTIONS: &[Spec] = &[
         name: "undo-delay",
         help: "Undo a subtitle delay change",
         keys: &["u"],
+    },
+    Spec {
+        id: ActionId::Dialogue,
+        name: "dialogue",
+        help: "Browse dialogue",
+        keys: &["D"],
+    },
+    Spec {
+        id: ActionId::Search,
+        name: "search",
+        help: "Search dialogue",
+        keys: &["/"],
+    },
+    Spec {
+        id: ActionId::MatchNext,
+        name: "match-next",
+        help: "Next match",
+        keys: &["n"],
+    },
+    Spec {
+        id: ActionId::MatchPrev,
+        name: "match-prev",
+        help: "Previous match",
+        keys: &["N"],
+    },
+    Spec {
+        id: ActionId::Replay,
+        name: "replay",
+        help: "Replay the spoken line",
+        keys: &["r"],
+    },
+    Spec {
+        id: ActionId::Mark,
+        name: "mark",
+        help: "Set a mark",
+        keys: &["M"],
+    },
+    Spec {
+        id: ActionId::Jump,
+        name: "jump",
+        help: "Go to a mark",
+        keys: &["'"],
+    },
+    Spec {
+        id: ActionId::Loop,
+        name: "loop",
+        help: "Set A, B, clear loop",
+        keys: &["v"],
+    },
+    Spec {
+        id: ActionId::Clip,
+        name: "clip",
+        help: "Cut a clip",
+        keys: &["c"],
+    },
+    Spec {
+        id: ActionId::CopyTime,
+        name: "copy-time",
+        help: "Copy timestamp",
+        keys: &["y"],
+    },
+    Spec {
+        id: ActionId::CopyRange,
+        name: "copy-range",
+        help: "Copy loop range",
+        keys: &["Y"],
     },
     Spec {
         id: ActionId::ChapterPrev,
@@ -211,22 +326,10 @@ pub const ACTIONS: &[Spec] = &[
         keys: &["tab"],
     },
     Spec {
-        id: ActionId::SpeedDown,
-        name: "speed-down",
-        help: "Slower",
-        keys: &["{"],
-    },
-    Spec {
-        id: ActionId::SpeedUp,
-        name: "speed-up",
-        help: "Faster",
-        keys: &["}"],
-    },
-    Spec {
-        id: ActionId::SpeedReset,
-        name: "speed-reset",
-        help: "Normal speed",
-        keys: &["backspace"],
+        id: ActionId::Episodes,
+        name: "episodes",
+        help: "Playlist or episodes",
+        keys: &["e"],
     },
     Spec {
         id: ActionId::Tracks,
@@ -253,88 +356,16 @@ pub const ACTIONS: &[Spec] = &[
         keys: &["?"],
     },
     Spec {
-        id: ActionId::Precision,
-        name: "precision",
-        help: "Preview timeline",
-        keys: &["p"],
-    },
-    Spec {
-        id: ActionId::CopyTime,
-        name: "copy-time",
-        help: "Copy timestamp",
-        keys: &["y"],
-    },
-    Spec {
-        id: ActionId::CopyRange,
-        name: "copy-range",
-        help: "Copy loop range",
-        keys: &["Y"],
-    },
-    Spec {
-        id: ActionId::Dialogue,
-        name: "dialogue",
-        help: "Browse dialogue",
-        keys: &["D"],
-    },
-    Spec {
-        id: ActionId::Search,
-        name: "search",
-        help: "Search subtitles",
-        keys: &["/"],
-    },
-    Spec {
-        id: ActionId::MatchNext,
-        name: "match-next",
-        help: "Next match",
-        keys: &["n"],
-    },
-    Spec {
-        id: ActionId::MatchPrev,
-        name: "match-prev",
-        help: "Previous match",
-        keys: &["N"],
-    },
-    Spec {
-        id: ActionId::Mark,
-        name: "mark",
-        help: "Set mark + letter",
-        keys: &["M"],
-    },
-    Spec {
-        id: ActionId::Jump,
-        name: "jump",
-        help: "Jump to mark + letter",
-        keys: &["'"],
-    },
-    Spec {
-        id: ActionId::Loop,
-        name: "loop",
-        help: "Set A, B, clear loop",
-        keys: &["v"],
-    },
-    Spec {
-        id: ActionId::Frame,
-        name: "frame",
-        help: "Next frame",
-        keys: &["."],
-    },
-    Spec {
-        id: ActionId::BackFrame,
-        name: "back-frame",
-        help: "Previous frame",
-        keys: &[","],
-    },
-    Spec {
-        id: ActionId::Episodes,
-        name: "episodes",
-        help: "Playlist or episodes",
-        keys: &["e"],
-    },
-    Spec {
         id: ActionId::Command,
         name: "command",
         help: "Type a command",
         keys: &[":"],
+    },
+    Spec {
+        id: ActionId::Repeat,
+        name: "repeat",
+        help: "Repeat the last command",
+        keys: &["@"],
     },
     Spec {
         id: ActionId::FullTerminal,
@@ -345,7 +376,7 @@ pub const ACTIONS: &[Spec] = &[
     Spec {
         id: ActionId::Back,
         name: "back",
-        help: "Close the top layer",
+        help: "Close a panel",
         keys: &["esc"],
     },
     Spec {
@@ -357,6 +388,23 @@ pub const ACTIONS: &[Spec] = &[
 ];
 
 impl ActionId {
+    /// The part of the help screen it stands in.
+    pub fn group(self) -> &'static str {
+        use ActionId::*;
+        match self {
+            TogglePause | Beginning | End | Percent | JumpBack | JumpForward | SeekBack | SeekForward
+            | SeekBackLong | SeekForwardLong | Frame | BackFrame | Precision | SpeedDown | SpeedUp | SpeedReset => {
+                "Playback"
+            }
+            VolumeUp | VolumeDown | Mute | CycleAudio | CycleSub | CycleSecond | SubDelayDown | SubDelayUp
+            | UndoDelay => "Sound and subtitles",
+            Dialogue | Search | MatchNext | MatchPrev | Replay => "Dialogue",
+            Mark | Jump | Loop | Clip | CopyTime | CopyRange => "Marks and loops",
+            ChapterPrev | ChapterNext | Previous | Next | Skip | Episodes => "Chapters and playlist",
+            Tracks | Settings | Stats | Help | Command | Repeat | FullTerminal | Back | Quit => "Panels and window",
+        }
+    }
+
     pub fn spec(self) -> &'static Spec {
         ACTIONS
             .iter()
@@ -389,6 +437,11 @@ mod tests {
         for s in ACTIONS {
             assert_eq!(ActionId::from_name(s.name), Some(s.id));
             assert_eq!(s.id.spec().name, s.name);
+            assert!(
+                GROUPS.contains(&s.id.group()),
+                "{} is on no part of the help screen",
+                s.name
+            );
         }
     }
 

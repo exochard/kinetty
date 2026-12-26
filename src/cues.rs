@@ -2,12 +2,79 @@
 //! A row's index is its identity until the track changes.
 
 use serde::Deserialize;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Cue {
     pub start: f64,
+    /// mpv leaves it out when the track does not say.
+    #[serde(default)]
     pub end: f64,
     pub text: String,
+    /// Put at a place of its own, or written as a row for every step it moves.
+    #[serde(skip)]
+    sign: bool,
+}
+
+/// How long a line counts as only begun.
+pub const BEGUN: f64 = 0.5;
+
+impl Cue {
+    fn new(start: f64, end: f64, text: String) -> Self {
+        Self {
+            start,
+            end,
+            text,
+            sign: false,
+        }
+    }
+
+    fn long(&self) -> bool {
+        self.end - self.start > 10.0
+    }
+}
+
+/// Tells signs and watermarks from what somebody says.
+pub struct Speech {
+    /// The two lines that stay up longest, by their rows. One of them may be
+    /// the row in question, and then the other one answers.
+    last: [(f64, usize); 2],
+    /// Those that came after all lines without a place are too many for signs:
+    /// here what people say has a place as well.
+    placed: bool,
+}
+
+impl Speech {
+    /// `rows` are those that have begun, as far as the film has come.
+    pub fn until<'a>(now: f64, rows: impl Iterator<Item = &'a Cue> + Clone) -> Self {
+        let plain = rows.clone().filter(|c| !c.sign).count();
+        let signs = rows.clone().filter(|c| c.sign);
+        let mut last = [(f64::MIN, usize::MAX); 2];
+        let spoken = |c: &Cue| !c.sign && (c.end <= now || !c.long());
+        for (i, cue) in rows.enumerate().filter(|(_, c)| spoken(c)) {
+            if cue.end > last[0].0 {
+                last = [(cue.end, i), last[0]];
+            } else if cue.end > last[1].0 {
+                last[1] = (cue.end, i);
+            }
+        }
+        let after = signs.filter(|c| c.start >= last[0].0).count();
+        Speech {
+            last,
+            placed: after > plain,
+        }
+    }
+
+    /// One without a place of its own is a watermark when it stays up while
+    /// other lines come and go.
+    pub fn has(&self, row: usize, cue: &Cue) -> bool {
+        let (other, _) = self.last[usize::from(self.last[0].1 == row)];
+        if cue.sign {
+            return self.placed && other <= cue.start;
+        }
+        // Two speakers overlap for a moment only.
+        !cue.long() || other <= cue.start + 2.0
+    }
 }
 
 #[derive(Default)]
@@ -27,26 +94,17 @@ impl Transcript {
                     && let Some(end) = fields.next().and_then(timestamp)
                     && let Some(body) = fields.nth(6)
                 {
-                    let text = ass_text(body);
-                    // Typeset signs repeat one text per frame or per layer.
-                    match cues.iter_mut().rev().take(8).find(|c: &&mut Cue| c.text == text) {
-                        Some(same) if start <= same.end + 0.05 && end >= same.start => {
-                            same.start = same.start.min(start);
-                            same.end = same.end.max(end);
-                        }
-                        _ => cues.push(Cue { start, end, text }),
-                    }
+                    cues.push(Cue {
+                        sign: body.contains("\\pos(") || body.contains("\\move("),
+                        ..Cue::new(start, end, ass_text(body))
+                    });
                 }
             } else if let Some((start, rest)) = line.split_once("-->")
                 && let Some(start) = timestamp(start)
                 && let Some(end) = rest.split_whitespace().next().and_then(timestamp)
             {
                 let body: Vec<_> = lines.by_ref().take_while(|l| !l.trim().is_empty()).collect();
-                cues.push(Cue {
-                    start,
-                    end,
-                    text: tagged_text(&body.join(" ")),
-                });
+                cues.push(Cue::new(start, end, tagged_text(&body.join(" "))));
             }
         }
         Self::new(cues)
@@ -65,12 +123,42 @@ impl Transcript {
         }
         cues.retain(|c| !c.text.is_empty() && c.start.is_finite() && c.end.is_finite());
         cues.sort_by(|a, b| a.start.total_cmp(&b.start));
-        cues.dedup_by(|b, a| a.start == b.start && a.text == b.text);
-        Self { cues }
+        Self { cues: joined(cues) }
     }
 
     pub fn get(&self, row: usize) -> Option<&Cue> {
         self.cues.get(row)
+    }
+
+    /// The start of the line to hear again at `now`, `lines` of them back.
+    /// One that has only begun is not heard yet, and rows that begin together
+    /// are one line. Of the rows before `from` only one that is still up
+    /// counts. None when they are too few.
+    pub fn back(&self, now: f64, lines: usize, from: f64) -> Option<f64> {
+        let mut starts: Vec<f64> = Vec::new();
+        let begun = &self.cues[..self.cues.partition_point(|c| c.start <= now)];
+        let speech = Speech::until(now, begun.iter());
+        for (i, cue) in begun.iter().enumerate() {
+            let apart = starts.last().is_none_or(|last| cue.start - last >= BEGUN);
+            if apart && (cue.start >= from || cue.end > now) && speech.has(i, cue) {
+                starts.push(cue.start);
+            }
+        }
+        starts.pop_if(|last| now - *last < BEGUN);
+        starts.len().checked_sub(lines).and_then(|i| starts.get(i)).copied()
+    }
+
+    /// What somebody says at `now`.
+    pub fn spoken(&self, now: f64) -> Vec<&Cue> {
+        let begun = &self.cues[..self.cues.partition_point(|c| c.start <= now)];
+        let speech = Speech::until(now, begun.iter());
+        let said = |(i, c): &(usize, &Cue)| c.end > now && speech.has(*i, c);
+        begun.iter().enumerate().filter(said).map(|(_, c)| c).collect()
+    }
+
+    /// Where the first line starts.
+    pub fn first(&self) -> Option<f64> {
+        self.cues.first().map(|c| c.start)
     }
 
     /// Rows containing the query, in any letter case.
@@ -80,6 +168,28 @@ impl Transcript {
             .filter(|&i| self.cues[i].text.to_lowercase().contains(&query))
             .collect()
     }
+}
+
+/// One text can come as several rows at once, a layer each, or as a row for
+/// every step a sign moves, each beginning where the one before it ends.
+/// Together they are one row.
+fn joined(cues: Vec<Cue>) -> Vec<Cue> {
+    let mut whole: Vec<Cue> = Vec::with_capacity(cues.len());
+    let mut last: HashMap<String, usize> = HashMap::new();
+    for cue in cues {
+        let before = last.get(&cue.text).map(|&i| &mut whole[i]);
+        let layer = |c: &Cue| cue.start == c.start || cue.start < c.end - 0.05;
+        let step = |c: &Cue| cue.start <= c.end + 0.05 && cue.end - cue.start < BEGUN;
+        if let Some(same) = before.filter(|c| layer(c) || step(c)) {
+            // Nobody says a line in the time one step takes.
+            same.sign |= cue.sign || !layer(same) && cue.end - cue.start < 0.2;
+            same.end = same.end.max(cue.end);
+        } else {
+            last.insert(cue.text.clone(), whole.len());
+            whole.push(cue);
+        }
+    }
+    whole
 }
 
 /// UTF-8, or UTF-16 with a byte order mark. mpv decodes anything older.
@@ -178,6 +288,159 @@ mod tests {
 
     fn rows(t: &Transcript) -> Vec<(f64, f64, &str)> {
         t.cues.iter().map(|c| (c.start, c.end, c.text.as_str())).collect()
+    }
+
+    #[test]
+    fn a_sign_in_a_silence_is_not_the_line_before() {
+        let at = |x: &str, start: f64, end: f64, sign| Cue {
+            sign,
+            ..Cue::new(start, end, x.into())
+        };
+        let t = Transcript::new(vec![
+            at("Where is she?", 2., 4., false),
+            at("TOKYO STATION", 10., 14., true),
+        ]);
+        assert_eq!(t.back(12., 1, f64::MIN), Some(2.));
+        // Here everybody has a place, but for the one who made the captions.
+        let row = |i: usize| at(&i.to_string(), i as f64 * 5., i as f64 * 5. + 2., i > 0);
+        let t = Transcript::new((0..6).map(row).collect());
+        assert_eq!(t.back(18., 1, f64::MIN), Some(15.));
+        assert_eq!(t.back(18., 2, f64::MIN), Some(10.));
+        // Said twice in a breath, and then somebody else speaks.
+        let t = Transcript::new(vec![
+            at("No!", 5., 5.4, false),
+            at("No!", 5.4, 5.8, false),
+            at("Yes.", 7., 8., false),
+        ]);
+        assert_eq!(t.back(7.2, 1, f64::MIN), Some(5.));
+    }
+
+    #[test]
+    fn speech_among_very_many_rows_is_found_in_one_go() {
+        let row = |i: usize| Cue {
+            sign: i % 3 == 0,
+            ..Cue::new(0.5 + i as f64 / 1e6, 100.0, format!("Line {i}"))
+        };
+        let t = Transcript::new((0..150_000).map(row).collect());
+        let start = std::time::Instant::now();
+        t.back(60.0, 1, f64::MIN);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn signs_are_told_from_speech_as_by_looking_at_every_pair() {
+        // Any numbers will do, as long as they are the same each time.
+        let mut state = 7u64;
+        let mut some = |below: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (state >> 33) % below
+        };
+        for _ in 0..500 {
+            let count = some(7);
+            let cue = |i| {
+                let start = some(40) as f64 / 2.0;
+                let end = start + 0.5 + some(30) as f64 / 2.0;
+                Cue {
+                    sign: some(4) == 0,
+                    ..Cue::new(start, end, format!("{i}"))
+                }
+            };
+            let cues: Vec<Cue> = (0..count).map(cue).collect();
+            let now = some(60) as f64 / 2.0;
+            let speech = Speech::until(now, cues.iter());
+            for (i, cue) in cues.iter().enumerate() {
+                let beside = |other: &Cue| {
+                    let apart = if cue.sign { 0.0 } else { 2.0 };
+                    (cue.sign || cue.long())
+                        && !other.sign
+                        && other.end > cue.start + apart
+                        && (other.end <= now || !other.long())
+                };
+                let mut sign = cues.iter().enumerate().any(|(j, other)| j != i && beside(other));
+                if cue.sign {
+                    let spoken = |c: &&Cue| !c.sign && (c.end <= now || !c.long());
+                    let last = cues.iter().filter(spoken).map(|c| c.end).fold(f64::MIN, f64::max);
+                    let after = cues.iter().filter(|c| c.sign && c.start >= last).count();
+                    sign |= after <= cues.iter().filter(|c| !c.sign).count();
+                }
+                assert_eq!(speech.has(i, cue), !sign);
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_is_heard_again_from_where_it_starts() {
+        let cue = |start: f64, end: f64| Cue::new(start, end, format!("{start}"));
+        // Two rows of one line, a line that overlaps the next, and a silence.
+        let t = Transcript::new(vec![
+            cue(3., 8.),
+            cue(3.1, 5.),
+            cue(8.25, 12.),
+            cue(10., 13.),
+            cue(20., 21.),
+        ]);
+        let all = f64::MIN;
+        for (now, lines, want) in [
+            (2.0, 1, None),
+            (3.2, 1, None),
+            (5.0, 1, Some(3.0)),
+            (5.0, 2, None),
+            (8.4, 1, Some(3.0)),
+            (9.0, 1, Some(8.25)),
+            (10.2, 1, Some(8.25)),
+            (11.0, 1, Some(10.0)),
+            (11.0, 3, Some(3.0)),
+            (15.0, 1, Some(10.0)),
+            (15.0, 2, Some(8.25)),
+        ] {
+            assert_eq!(t.back(now, lines, all), want, "{lines} back at {now}");
+        }
+        // The film went on from 11, so what was before is not sure to be all
+        // there was. The lines still up are known.
+        assert_eq!(t.back(12.5, 1, 11.0), Some(10.0));
+        assert_eq!(t.back(12.5, 2, 11.0), None);
+        assert_eq!(t.back(15.0, 1, 11.0), None);
+        assert_eq!(t.back(20.8, 1, 11.0), Some(20.0));
+    }
+
+    #[test]
+    fn a_sign_is_not_the_line_to_hear_again() {
+        let row = |start: f64, end: f64, text: &str| Cue::new(start, end, text.into());
+        let mut cues = vec![
+            row(3., 5., "Come in"),
+            row(8., 14., "Where is she?"),
+            row(20., 80., "HARBOUR"),
+            row(30., 32., "Gone"),
+        ];
+        // A sign that moves for four seconds, one row for each picture.
+        cues.extend(
+            (0..100)
+                .map(|i| f64::from(i) / 25.0 + 9.0)
+                .map(|t| row(t, t + 0.04, "TOLL")),
+        );
+        let t = Transcript::new(cues);
+        let texts: Vec<&str> = rows(&t).iter().map(|r| r.2).collect();
+        assert_eq!(texts, ["Come in", "Where is she?", "TOLL", "HARBOUR", "Gone"]);
+        for (now, lines, want) in [(12.0, 1, 8.0), (12.0, 2, 3.0), (40.0, 1, 30.0), (40.0, 2, 8.0)] {
+            assert_eq!(t.back(now, lines, f64::MIN), Some(want), "{lines} back at {now}");
+        }
+        // Neither is what a file puts at a place of its own, in two layers.
+        let placed = |layer: u8, tag: &str, text: &str, from: &str, to: &str| {
+            format!("Dialogue: {layer},{from},{to},Default,,0,0,0,,{tag}{text}\n")
+        };
+        let t = Transcript::parse(
+            &[
+                placed(0, "", "Where is she?", "0:00:08.00", "0:00:14.00"),
+                placed(0, "{\\move(1,2,3,4)}", "TOLL", "0:00:09.00", "0:00:13.00"),
+                placed(1, "{\\move(1,2,3,4)}", "TOLL", "0:00:09.00", "0:00:13.00"),
+            ]
+            .concat(),
+        );
+        assert_eq!(rows(&t), [(8., 14., "Where is she?"), (9., 13., "TOLL")]);
+        assert_eq!(t.back(12.0, 1, f64::MIN), Some(8.0));
+        // Somebody who says a thing twice is heard twice.
+        let twice = Transcript::new(vec![row(1., 2., "No!"), row(2., 3., "No!")]);
+        assert_eq!(rows(&twice).len(), 2);
     }
 
     #[test]

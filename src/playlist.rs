@@ -5,14 +5,18 @@ use serde::Deserialize;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
-    id: i64,
+    pub id: i64,
+    /// Its file, or the site it comes from.
     pub label: String,
+    /// From the list, or from the file once it has been open.
+    pub title: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Entry {
     id: i64,
     filename: String,
+    title: Option<String>,
 }
 
 fn label(path: &str) -> String {
@@ -41,6 +45,7 @@ pub fn read(engine: &Mpv) -> Result<Vec<Item>, &'static str> {
         .map(|e| Item {
             id: e.id,
             label: label(&e.filename),
+            title: e.title.map(|t| crate::text::media_name(&t, &e.filename)),
         })
         .collect())
 }
@@ -65,9 +70,15 @@ pub fn position(engine: &Mpv) -> Option<usize> {
     engine.property("playlist-pos")?.parse().ok()
 }
 
+/// The id of the item that is open or opening.
+pub fn playing(engine: &Mpv) -> Option<i64> {
+    let at = engine.property("playlist-playing-pos")?;
+    engine.property(&format!("playlist/{at}/id"))?.parse().ok()
+}
+
 pub fn apply(engine: &Mpv, shown: &[Item], index: usize, edit: Edit) -> Result<usize, &'static str> {
     let current = read(engine)?;
-    if current != shown || index >= current.len() {
+    if !current.iter().map(|i| i.id).eq(shown.iter().map(|i| i.id)) || index >= current.len() {
         return Err("Playlist changed · reopen with :ls");
     }
     // mpv inserts before the target, so moving either way swaps neighbours

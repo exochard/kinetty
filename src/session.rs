@@ -105,8 +105,25 @@ pub struct Manifest {
     pub result: PathBuf,
     #[serde(default)]
     pub options: BTreeMap<String, String>,
+    /// Names taken out of `options`, see [`OPTIONS`].
+    #[serde(skip)]
+    pub ignored: Vec<String>,
     #[serde(default)]
     pub sharpen: Option<f64>,
+}
+
+/// A manifest that cannot be played, and where to say so: the result file it
+/// names, when the file is ours and speaks this contract.
+#[derive(Debug)]
+pub struct Refusal {
+    pub error: ManifestError,
+    pub result: Option<PathBuf>,
+}
+
+impl From<ManifestError> for Refusal {
+    fn from(error: ManifestError) -> Self {
+        Refusal { error, result: None }
+    }
 }
 
 #[derive(Debug)]
@@ -114,7 +131,7 @@ pub enum ManifestError {
     Read(std::io::Error),
     Exposed(String),
     Parse(String),
-    Contract(u32),
+    Contract(u64),
     Invalid(String),
 }
 
@@ -137,75 +154,149 @@ impl std::fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-/// Options a caller may pass to the engine. Anything that would take the
-/// screen, input, scripting or launch a program stays with the player.
-fn caller_option_allowed(name: &str) -> bool {
-    let prefixes = ["sub-", "demuxer-", "cache", "audio-", "tls-", "stream-buffer"];
-    let exact = [
-        "ao",
-        "alang",
-        "slang",
-        "aid",
-        "sid",
-        "vid",
-        "hwdec",
-        "volume",
-        "speed",
-        "network-timeout",
-        "user-agent",
-        "referrer",
-        "force-media-title",
-        "deinterlace",
-        "video-sync",
-        "hr-seek",
-        "ytdl-format",
-        "sws-scaler",
-        "zimg-scaler",
-        "vf",
-        "af",
-        "start",
-        "pause",
-        "mute",
-    ];
-    (prefixes.iter().any(|p| name.starts_with(p)) || exact.contains(&name))
-        && crate::config::engine_option_conflict(name).is_none()
+/// Options a caller may pass to the engine, name by name. mpv has others under
+/// the same prefixes that run a command, load a library or open a file.
+/// Whatever is not here is left out, and the viewer is told.
+const OPTIONS: [&str; 71] = [
+    "aid",
+    "alang",
+    "ao",
+    "audio-buffer",
+    "audio-channels",
+    "audio-delay",
+    "audio-exclusive",
+    "audio-normalize-downmix",
+    "audio-pitch-correction",
+    "audio-samplerate",
+    "audio-stream-silence",
+    "cache",
+    "cache-pause",
+    "cache-pause-initial",
+    "cache-pause-wait",
+    "cache-secs",
+    "deinterlace",
+    "demuxer-hysteresis-secs",
+    "demuxer-max-back-bytes",
+    "demuxer-max-bytes",
+    "demuxer-readahead-secs",
+    "demuxer-seekable-cache",
+    "force-media-title",
+    "hr-seek",
+    "hwdec",
+    "mute",
+    "network-timeout",
+    "pause",
+    "referrer",
+    "sid",
+    "slang",
+    "speed",
+    "start",
+    "stream-buffer-size",
+    "sub-align-x",
+    "sub-align-y",
+    "sub-ass-override",
+    "sub-ass-use-video-data",
+    "sub-back-color",
+    "sub-blur",
+    "sub-bold",
+    "sub-border-color",
+    "sub-border-size",
+    "sub-border-style",
+    "sub-codepage",
+    "sub-color",
+    "sub-fix-timing",
+    "sub-font",
+    "sub-font-size",
+    "sub-gray",
+    "sub-italic",
+    "sub-justify",
+    "sub-margin-x",
+    "sub-margin-y",
+    "sub-outline-color",
+    "sub-outline-size",
+    "sub-pos",
+    "sub-scale",
+    "sub-scale-by-window",
+    "sub-shadow-color",
+    "sub-shadow-offset",
+    "sub-spacing",
+    "sub-speed",
+    "sub-use-margins",
+    "sub-visibility",
+    "sws-scaler",
+    "user-agent",
+    "vid",
+    "video-sync",
+    "volume",
+    "zimg-scaler",
+];
+
+/// Outputs that play sound. mpv's others write files.
+const SOUND: [&str; 7] = ["alsa", "null", "oss", "pipewire", "pulse", "sdl", "sndio"];
+
+fn accepted(name: &str, value: &str) -> bool {
+    // A line break in a header's value would begin another header.
+    OPTIONS.contains(&name)
+        && !value.contains(['\r', '\n'])
+        && (name != "ao" || value.split(',').all(|ao| SOUND.contains(&ao)))
+}
+
+/// The result file a manifest names, even when the rest of it is no good.
+fn result_of(text: &str) -> Option<PathBuf> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    Some(value.get("result")?.as_str().filter(|p| !p.is_empty())?.into())
 }
 
 impl Manifest {
-    pub fn load(path: &Path) -> Result<Self, ManifestError> {
-        let meta = std::fs::metadata(path).map_err(ManifestError::Read)?;
+    pub fn load(path: &Path) -> Result<Self, Refusal> {
+        use std::io::Read;
+        // One descriptor for the checks and the text: the name may point
+        // elsewhere a moment later. A pipe must not hold the player.
+        let mut file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(ManifestError::Read)?;
+        let meta = file.metadata().map_err(ManifestError::Read)?;
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
+        if !meta.is_file() {
+            return Err(ManifestError::Exposed("it is not a file".into()).into());
+        }
         if meta.uid() != uid {
-            return Err(ManifestError::Exposed("it belongs to another user".into()));
+            return Err(ManifestError::Exposed("it belongs to another user".into()).into());
         }
         if meta.permissions().mode() & 0o077 != 0 {
-            return Err(ManifestError::Exposed("others can read it (use mode 0600)".into()));
+            return Err(ManifestError::Exposed("others can read it (use mode 0600)".into()).into());
         }
-        let text = std::fs::read_to_string(path).map_err(ManifestError::Read)?;
-        Self::parse(&text)
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(ManifestError::Read)?;
+        Self::parse(&text).map_err(|error| Refusal {
+            result: result_of(&text).filter(|_| !matches!(error, ManifestError::Contract(_))),
+            error,
+        })
     }
 
     pub fn parse(text: &str) -> Result<Self, ManifestError> {
         // Check the version before the shape, so a newer caller gets a
         // version message rather than an unknown-field one.
         let probe: serde_json::Value = serde_json::from_str(text).map_err(|e| ManifestError::Parse(e.to_string()))?;
-        let version = probe.get("contract").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        if version != CONTRACT {
+        let version = probe.get("contract").and_then(|v| v.as_u64()).unwrap_or(0);
+        if version != u64::from(CONTRACT) {
             return Err(ManifestError::Contract(version));
         }
-        let m: Manifest = serde_json::from_value(probe).map_err(|e| ManifestError::Parse(e.to_string()))?;
+        let mut m: Manifest = serde_json::from_value(probe).map_err(|e| ManifestError::Parse(e.to_string()))?;
         debug_assert_eq!(m.contract, CONTRACT);
         if m.source.is_empty() {
             return Err(ManifestError::Invalid("source is empty".into()));
         }
-        for name in m.options.keys() {
-            if !caller_option_allowed(name) {
-                return Err(ManifestError::Invalid(format!(
-                    "option {name:?} is not accepted from a caller"
-                )));
+        m.options.retain(|name, value| {
+            let keep = accepted(name, value);
+            if !keep {
+                m.ignored.push(crate::text::clean(name));
             }
-        }
+            keep
+        });
         for (k, v) in &m.headers {
             let bad = |s: &str| s.contains(['\r', '\n']) || s.is_empty();
             if bad(k) || v.contains(['\r', '\n']) || k.contains(':') {
@@ -262,6 +353,14 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    pub fn exit_code(&self) -> u8 {
+        match self.reason {
+            EndKind::Error => 1,
+            EndKind::Cancelled => 130,
+            _ => 0,
+        }
+    }
+
     /// Playback ended before there was a position to report.
     pub fn unplayed(reason: EndKind, error: Option<String>) -> Self {
         Outcome {
@@ -390,18 +489,78 @@ mod tests {
     fn version_mismatch_is_reported_before_shape() {
         let err = Manifest::parse(r#"{"contract":2,"source":"a","result":"/r","future":1}"#).unwrap_err();
         assert!(matches!(err, ManifestError::Contract(2)));
+        // One that is this contract only after losing its upper half.
+        let text = BASE.replace("\"contract\":1", "\"contract\":4294967297");
+        let err = Manifest::parse(&text).unwrap_err();
+        assert!(matches!(err, ManifestError::Contract(4294967297)), "{err}");
     }
 
     #[test]
-    fn refuses_options_that_take_over() {
-        for opt in ["vo", "script", "input-conf", "ytdl-path", "o", "include"] {
-            let text = BASE.replace("}", &format!(r#","options":{{"{opt}":"x"}}}}"#));
-            assert!(Manifest::parse(&text).is_err(), "{opt} accepted");
-        }
+    fn refuses_a_malformed_manifest() {
         let text = BASE.replace("}", r#","headers":{"X":"a\r\nInjected: 1"}}"#);
         assert!(Manifest::parse(&text).is_err());
         let text = BASE.replace("}", r#","skips":[{"kind":"op","start":50,"end":10}]}"#);
         assert!(Manifest::parse(&text).is_err());
+    }
+
+    #[test]
+    fn options_that_reach_further_are_left_out_and_named() {
+        // Each of these runs a command, loads a library, or opens or writes a file.
+        let bad = [
+            ("af", "lavfi=[ladspa=x]"),
+            ("ao", "null,pcm"),
+            ("audio-device", "alsa/file:FILE=\\\"|touch x\\\""),
+            ("audio-files", "/dev/tty"),
+            ("cache-dir", "/x"),
+            ("demuxer", "lavf"),
+            ("demuxer-lavf-format", "lavfi"),
+            ("demuxer-lavf-o", "graph=amovie=/x[out0]"),
+            ("demuxer-thread", "no"),
+            ("include", "/x"),
+            ("input-conf", "/x"),
+            ("script", "x.lua"),
+            ("sub-auto", "all"),
+            ("sub-files", "/dev/tty"),
+            ("tls-key-file", "/x"),
+            ("vf", "vapoursynth=x.py"),
+            ("vo", "tct"),
+            ("ytdl-path", "/x"),
+        ];
+        let fields = bad.map(|(name, value)| format!(r#""{name}":"{value}""#)).join(",");
+        let text = BASE.replace("}", &format!(r#","options":{{{fields},"alang":"jpn","sid":"no"}}}}"#));
+        let m = Manifest::parse(&text).unwrap();
+        assert_eq!(m.ignored, bad.map(|(name, _)| name));
+        assert!(!accepted("user-agent", "a\r\nX-Other: b") && accepted("user-agent", "a b"));
+        assert_eq!(m.options.keys().collect::<Vec<_>>(), ["alang", "sid"]);
+        assert!(accepted("ao", "pipewire,pulse"));
+    }
+
+    #[test]
+    fn a_manifest_is_read_from_the_file_that_was_checked() {
+        let dir = std::env::temp_dir().join(format!("tp-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.json");
+        // A pipe nobody writes to is refused at once.
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            Manifest::load(&path).unwrap_err().error,
+            ManifestError::Exposed(_)
+        ));
+        std::fs::remove_file(&path).unwrap();
+        let write = |text: &str, mode| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            Manifest::load(&path).unwrap_err().result
+        };
+        let bad = BASE.replace("}", r#","sharpen":7}"#);
+        assert_eq!(write(&bad, 0o600), Some("/tmp/r.json".into()));
+        // Someone else's words, or another contract, get no file written.
+        assert_eq!(write(&bad, 0o644), None);
+        assert_eq!(write(&bad.replace(":1,\"source", ":2,\"source"), 0o600), None);
+        assert_eq!(write("{", 0o600), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

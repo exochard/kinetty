@@ -2,7 +2,7 @@
 //!
 //! Frames go out in one of two ways. Shared memory hands kitty a POSIX shm
 //! object it maps and unlinks; direct transport sends base64 chunks through
-//! the TTY. Two image ids alternate so the previous picture stays on screen
+//! the TTY, as they are or as PNG. Two image ids alternate so the previous picture stays on screen
 //! until its replacement has been placed.
 
 use std::collections::VecDeque;
@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 
+use crate::png::Margins;
+
 /// What the terminal answered to the probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -30,6 +32,8 @@ pub struct Answers {
     pub transport: Transport,
     /// It takes the hint that a picture is short-lived and keeps it off the disk.
     pub transient: bool,
+    /// It reads PNG.
+    pub png: bool,
     /// Its own text and background colours.
     pub ink: Option<[u8; 3]>,
     pub paper: Option<[u8; 3]>,
@@ -60,15 +64,30 @@ impl std::error::Error for ProbeError {}
 const PROBE_DIRECT: u32 = 2_000_001;
 const PROBE_SHM: u32 = 2_000_002;
 const PROBE_TRANSIENT: u32 = 2_000_003;
+const PROBE_PNG: u32 = 2_000_004;
+
+/// Whether the terminal is on another machine; sshd sets this.
+pub fn remote() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some()
+}
+
+/// The multiplexer the player runs in, if any. None of them hands pictures to
+/// the terminal behind it in the way they are sent here.
+pub fn multiplexer() -> Option<&'static str> {
+    let known = [("TMUX", "tmux"), ("ZELLIJ", "Zellij"), ("STY", "GNU Screen")];
+    let inside = |(name, _): &(&str, &str)| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    known.into_iter().find(inside).map(|(_, name)| name)
+}
 
 pub fn allow_shm() -> bool {
-    std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("KINETTY_NO_SHM").is_none()
+    !remote() && std::env::var_os("KINETTY_NO_SHM").is_none()
 }
 
 /// Ask the terminal which transport works. The TTY must already be in raw
 /// mode so the answer is not echoed. A DA1 query bounds the wait: terminals
-/// that ignore graphics still answer it. `cancel` ends the wait early.
-pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Answers, ProbeError> {
+/// that ignore graphics still answer it. Returns what was read as well, for
+/// somebody may have typed meanwhile.
+pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<(Answers, Vec<u8>), ProbeError> {
     let mut query = Vec::new();
     write!(
         query,
@@ -94,11 +113,20 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Ans
         B64.encode([0u8; 3])
     )
     .map_err(ProbeError::Io)?;
+    let dot = crate::png::encode(&[0; 4], 1, Margins::default(), crate::png::FAST);
+    write!(query, "\x1b_Gi={PROBE_PNG},a=q,t=d,f=100;{}\x1b\\", B64.encode(dot)).map_err(ProbeError::Io)?;
     query.extend_from_slice(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c");
     tty.write_all(&query).map_err(ProbeError::Io)?;
     tty.flush().map_err(ProbeError::Io)?;
 
-    let answer = read_until_da1(tty, Duration::from_millis(1500), cancel);
+    // A terminal without an answer is rare, and one on the other side of the
+    // world is not.
+    let (limit, after) = if remote() {
+        (Duration::from_millis(4500), Duration::from_millis(2500))
+    } else {
+        (Duration::from_millis(1500), Duration::from_millis(300))
+    };
+    let answer = read_until_da1(tty, limit, after, cancel);
     // Raw mode hands Ctrl-C over as a byte, and no answer contains one.
     if cancel.load(Ordering::SeqCst) || answer.as_ref().is_ok_and(|a| a.contains(&0x03)) {
         return Err(ProbeError::Cancelled);
@@ -120,16 +148,18 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Ans
         None => return Err(ProbeError::Refused("no graphics reply".into())),
     }
     let accepted = |id| reply(id).is_some_and(|r| r == "OK");
-    Ok(Answers {
+    let answers = Answers {
         transport: if accepted(PROBE_SHM) {
             Transport::SharedMemory
         } else {
             Transport::Direct
         },
         transient: accepted(PROBE_TRANSIENT),
+        png: accepted(PROBE_PNG),
         ink: colour_reply(&text, 10),
         paper: colour_reply(&text, 11),
-    })
+    };
+    Ok((answers, answer))
 }
 
 /// The answer to a colour query, `ESC ] 11 ; rgb:RRRR/GGGG/BBBB`, with one to
@@ -145,15 +175,22 @@ fn colour_reply(text: &str, what: u8) -> Option<[u8; 3]> {
     channels.next().is_none().then_some(colour)
 }
 
-fn read_until_da1(tty: &mut File, limit: Duration, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
+/// Read to the last answer. Whoever asks to leave meanwhile still waits for it,
+/// `after` at most, or the shell would get it.
+fn read_until_da1(tty: &mut File, limit: Duration, after: Duration, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
     // A signal can land just before poll; a short wait notices it anyway.
     const SLICE: Duration = Duration::from_millis(100);
-    let deadline = Instant::now() + limit;
+    let mut deadline = Instant::now() + limit;
+    let mut leaving = false;
     let mut out = Vec::new();
     let mut buf = [0u8; 512];
     loop {
+        if !leaving && (cancel.load(Ordering::SeqCst) || out.contains(&0x03)) {
+            leaving = true;
+            deadline = deadline.min(Instant::now() + after);
+        }
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || cancel.load(Ordering::SeqCst) || out.contains(&0x03) {
+        if left.is_zero() {
             return Ok(out);
         }
         let mut pfd = libc::pollfd {
@@ -211,7 +248,11 @@ unsafe impl Send for Buffer {}
 fn shm_name() -> String {
     use std::sync::atomic::AtomicU64;
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    format!("/tp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "/kinetty-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 impl Buffer {
@@ -307,7 +348,9 @@ impl Pool {
         // gets there. It may still be copying the newest one whose name is
         // gone; it has finished with all before that.
         let reached = self.given.iter().rposition(|(name, _)| !shm_path(name).exists());
-        for (_, buffer) in self.given.drain(..reached.unwrap_or(0)) {
+        for (name, buffer) in self.given.drain(..reached.unwrap_or(0)) {
+            // One the terminal passed over still has its name.
+            unlink_name(&name);
             self.free.push(buffer);
         }
         self.free.retain(|b| b.len == len);
@@ -389,12 +432,16 @@ impl Sharing {
 
 impl Drop for Sharing {
     fn drop(&mut self) {
-        let mut pool = pool();
-        for (name, _) in pool.given.drain(..) {
-            unlink_name(&name);
-        }
-        pool.free.clear();
+        release();
     }
+}
+
+pub fn release() {
+    let mut pool = pool();
+    for (name, _) in pool.given.drain(..) {
+        unlink_name(&name);
+    }
+    pool.free.clear();
 }
 
 /// Remove what a killed player left in shared memory. The lock says whether
@@ -404,7 +451,7 @@ fn sweep() {
     for entry in std::fs::read_dir("/dev/shm").into_iter().flatten().flatten() {
         let name = entry.file_name();
         let owner = name.to_str().and_then(|n| {
-            let (pid, number) = n.strip_prefix("tp-")?.split_once('-')?;
+            let (pid, number) = n.strip_prefix("kinetty-")?.split_once('-')?;
             number.parse::<u64>().ok()?;
             pid.parse::<i32>().ok()
         });
@@ -434,10 +481,20 @@ pub struct Placement {
     pub y_off: u32,
 }
 
+/// A picture sent smaller than it is shown. The terminal stretches it over
+/// whole cells; the margins keep it to its place in them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stretch {
+    pub cols: u32,
+    pub rows: u32,
+    pub margins: Margins,
+}
+
 /// Pixels ready for the terminal.
 pub enum FramePixels {
     Shared(SharedFrame),
     Bytes(Vec<u8>),
+    Png(Vec<u8>),
 }
 
 pub struct Frame {
@@ -445,6 +502,8 @@ pub struct Frame {
     pub height: u32,
     pub pixels: FramePixels,
     pub place: Placement,
+    /// Only a PNG has margins, so only a PNG is stretched.
+    pub stretch: Option<Stretch>,
     /// Kitty z-index: video sits under text, thumbnails above it.
     pub z: i32,
     pub image_id: u32,
@@ -452,24 +511,58 @@ pub struct Frame {
     pub transient: bool,
 }
 
+/// Ask the terminal to answer with this id once it has read this far.
+pub fn mark(out: &mut impl Write, id: u32) -> io::Result<()> {
+    write!(out, "\x1b_Gi={id},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\")
+}
+
 impl Frame {
+    /// One of the film, not a picture that stands still.
+    pub fn films(&self) -> bool {
+        crate::render::VIDEO_IDS.contains(&self.image_id)
+    }
+
+    /// Turn plain pixels into a PNG and hand their memory back.
+    pub fn compress(&mut self) -> Option<Vec<u8>> {
+        let FramePixels::Bytes(raw) = &mut self.pixels else {
+            return None;
+        };
+        let raw = std::mem::take(raw);
+        let margins = self.stretch.map(|s| s.margins).unwrap_or_default();
+        self.pixels = FramePixels::Png(crate::png::encode(&raw, self.width, margins, crate::png::FAST));
+        Some(raw)
+    }
+
+    /// About how many bytes [`Self::encode`] writes for the pixels.
+    pub fn size(&self) -> usize {
+        match &self.pixels {
+            FramePixels::Shared(shm) => shm.name.len(),
+            // Three of four bytes go out, as four of three.
+            FramePixels::Bytes(b) => b.len(),
+            FramePixels::Png(b) => b.len().div_ceil(3) * 4,
+        }
+    }
+
     /// Escape sequences that display this frame without moving the cursor.
     pub fn encode(&self, out: &mut impl Write) -> io::Result<()> {
         let Placement { col, row, x_off, y_off } = self.place;
         // Save cursor, move, transmit+place, restore cursor.
         write!(out, "\x1b7\x1b[{};{}H", row + 1, col + 1)?;
-        let depth = match self.pixels {
+        let format = match self.pixels {
             FramePixels::Shared(_) => 32,
             FramePixels::Bytes(_) => 24,
+            FramePixels::Png(_) => 100,
         };
-        let head = format!(
-            "a=T,f={depth},s={},v={},i={},p=1,q=2,C=1,X={x_off},Y={y_off},z={}{}",
-            self.width,
-            self.height,
-            self.image_id,
-            self.z,
-            if self.transient { ",N=1" } else { "" }
+        let mut head = format!(
+            "a=T,f={format},s={},v={},i={},p=1,q=2,C=1,X={x_off},Y={y_off},z={}",
+            self.width, self.height, self.image_id, self.z,
         );
+        if let Some(Stretch { cols, rows, .. }) = self.stretch {
+            head += &format!(",c={cols},r={rows}");
+        }
+        if self.transient {
+            head += ",N=1";
+        }
         match &self.pixels {
             FramePixels::Shared(shm) => {
                 write!(
@@ -483,26 +576,18 @@ impl Frame {
                 // Controls are already blended. Drop opaque alpha while packing
                 // one Kitty packet, without allocating a second frame.
                 let mut rgb = [0; 3072];
-                let mut packet = [0; 4096];
-                let chunks = bytes.chunks(4096);
-                let count = chunks.len();
-                for (i, chunk) in chunks.enumerate() {
-                    let more = u8::from(i + 1 < count);
-                    if i == 0 {
-                        write!(out, "\x1b_G{head},t=d,m={more};")?;
-                    } else {
-                        write!(out, "\x1b_Gm={more},q=2;")?;
-                    }
+                packets(out, &head, bytes.chunks(4096), |chunk, packet| {
                     let pixels = chunk.as_chunks::<4>().0;
                     for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
                         dst.copy_from_slice(&src[..3]);
                     }
-                    let n = B64
-                        .encode_slice(&rgb[..pixels.len() * 3], &mut packet)
-                        .expect("one Kitty packet");
-                    out.write_all(&packet[..n])?;
-                    out.write_all(b"\x1b\\")?;
-                }
+                    B64.encode_slice(&rgb[..pixels.len() * 3], packet)
+                })?;
+            }
+            FramePixels::Png(bytes) => {
+                packets(out, &head, bytes.chunks(3072), |chunk, packet| {
+                    B64.encode_slice(chunk, packet)
+                })?;
             }
         }
         out.write_all(b"\x1b8")
@@ -517,6 +602,40 @@ impl Frame {
             pool().give(std::mem::take(&mut shm.name), buffer);
         }
     }
+}
+
+/// Kitty takes at most 4096 bytes of base64 in one command.
+fn packets<'a>(
+    out: &mut impl Write,
+    head: &str,
+    chunks: impl ExactSizeIterator<Item = &'a [u8]>,
+    mut fill: impl FnMut(&[u8], &mut [u8]) -> Result<usize, base64::EncodeSliceError>,
+) -> io::Result<()> {
+    let mut packet = [0; 4096];
+    let count = chunks.len();
+    for (i, chunk) in chunks.enumerate() {
+        let more = u8::from(i + 1 < count);
+        if i == 0 {
+            write!(out, "\x1b_G{head},t=d,m={more};")?;
+        } else {
+            write!(out, "\x1b_Gm={more},q=2;")?;
+        }
+        let n = fill(chunk, &mut packet).expect("one Kitty packet");
+        out.write_all(&packet[..n])?;
+        out.write_all(b"\x1b\\")?;
+    }
+    Ok(())
+}
+
+/// Move an image that is on the screen, without sending it again.
+pub fn place_image(out: &mut Vec<u8>, id: u32, place: Placement, z: i32) {
+    let Placement { col, row, x_off, y_off } = place;
+    let _ = write!(
+        out,
+        "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p=1,q=2,C=1,X={x_off},Y={y_off},z={z}\x1b\\\x1b8",
+        row + 1,
+        col + 1
+    );
 }
 
 /// Delete an image and free its data.
@@ -567,6 +686,7 @@ mod tests {
             height: 1,
             pixels: FramePixels::Shared(shm),
             place: Placement::default(),
+            stretch: None,
             z: -1,
             image_id: 1,
             transient: false,
@@ -575,9 +695,10 @@ mod tests {
 
     static ALONE: Mutex<()> = Mutex::new(());
 
-    fn alone() -> (std::sync::MutexGuard<'static, ()>, Sharing) {
+    /// Declared first, `Sharing` empties the pool before the next test starts.
+    fn alone() -> (Sharing, std::sync::MutexGuard<'static, ()>) {
         let guard = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-        (guard, Sharing::start())
+        (Sharing::start(), guard)
     }
 
     #[test]
@@ -623,6 +744,21 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_the_terminal_passed_over_leaves_nothing_behind() {
+        let _alone = alone();
+        let send = || {
+            let frame = SharedFrame::create(8000).unwrap();
+            let name = frame.name.clone();
+            picture(frame).sent();
+            name
+        };
+        let (passed, read) = (send(), send());
+        unlink_name(&read);
+        send();
+        assert!(!shm_path(&passed).exists());
+    }
+
+    #[test]
     fn unsent_shared_memory_is_used_again_and_its_name_goes() {
         let _alone = alone();
         let frame = SharedFrame::create(6000).unwrap();
@@ -637,12 +773,13 @@ mod tests {
 
     #[test]
     fn a_killed_players_memory_is_swept_and_a_live_ones_is_not() {
+        let _alone = alone();
         let mut child = std::process::Command::new("true").spawn().unwrap();
         child.wait().unwrap();
-        let dead = shm_path(&format!("/tp-{}-7", child.id()));
-        let held = shm_path(&format!("/tp-{}-8", child.id()));
-        let ours = shm_path(&format!("/tp-{}-900000000", std::process::id()));
-        let other = shm_path(&format!("/tp-{}-notes", child.id()));
+        let dead = shm_path(&format!("/kinetty-{}-7", child.id()));
+        let held = shm_path(&format!("/kinetty-{}-8", child.id()));
+        let ours = shm_path(&format!("/kinetty-{}-900000000", std::process::id()));
+        let other = shm_path(&format!("/kinetty-{}-notes", child.id()));
         for path in [&dead, &held, &ours, &other] {
             std::fs::write(path, b"x").unwrap();
         }
@@ -670,6 +807,7 @@ mod tests {
                 x_off: 1,
                 y_off: 0,
             },
+            stretch: None,
             z: -1,
             image_id: 1,
             transient: false,

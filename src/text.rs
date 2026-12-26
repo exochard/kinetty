@@ -1,6 +1,53 @@
 //! Display text: untrusted strings cleaned for the terminal, widths and times.
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
+
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+/// File names are bytes and need not be UTF-8. Such a byte stands in text as
+/// the private character this far above it, so a name survives the way from
+/// the command line through mpv and the history to the disk.
+const RAW: u32 = 0x10_F700;
+
+fn raw(c: char) -> Option<u8> {
+    let byte = u8::try_from((c as u32).checked_sub(RAW)?).ok()?;
+    (!byte.is_ascii()).then_some(byte)
+}
+
+pub fn from_bytes(bytes: &[u8]) -> String {
+    let stand_in = |b: &u8| char::from_u32(RAW + u32::from(*b)).expect("within Unicode");
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match raw(c) {
+                // A name that uses these characters itself must come back too.
+                Some(_) => out.extend(c.encode_utf8(&mut [0; 4]).as_bytes().iter().map(stand_in)),
+                None => out.push(c),
+            }
+        }
+        out.extend(chunk.invalid().iter().map(stand_in));
+    }
+    out
+}
+
+/// The bytes [`from_bytes`] was given.
+pub fn to_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match raw(c) {
+            Some(byte) => out.push(byte),
+            None => out.extend(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    out
+}
+
+pub fn to_path(text: &str) -> PathBuf {
+    OsString::from_vec(to_bytes(text)).into()
+}
 
 /// Remove control characters (including ESC) so metadata cannot drive the
 /// terminal. Tabs and newlines become spaces.
@@ -12,37 +59,116 @@ pub fn clean(s: &str) -> String {
             c if c.is_control() => {}
             // Bidi overrides and isolates can reorder surrounding UI text.
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
+            c if raw(c).is_some() => out.push(char::REPLACEMENT_CHARACTER),
             c => out.push(c),
         }
     }
     out
 }
 
+/// The letters of a text, each with the columns it takes. Several characters can
+/// make one letter, and a text is as wide as its letters: that is how the
+/// screen is filled.
+pub fn letters(s: &str) -> impl DoubleEndedIterator<Item = (&str, usize)> {
+    s.graphemes(true).map(|letter| (letter, UnicodeWidthStr::width(letter)))
+}
+
 pub fn width(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
+    if s.is_ascii() {
+        return s.len();
+    }
+    letters(s).map(|(_, wide)| wide).sum()
+}
+
+/// The part of the letters that fits into `max` columns, in bytes, and the part
+/// that leaves room for `end` when they do not all fit.
+fn cut<'a>(letters: impl Iterator<Item = (&'a str, usize)>, max: usize, end: usize) -> Option<usize> {
+    let (mut used, mut at, mut kept) = (0, 0, 0);
+    // However long the text, no more of it is measured than can be shown.
+    for (letter, wide) in letters {
+        used += wide;
+        if used > max {
+            return Some(kept);
+        }
+        at += letter.len();
+        if used + end <= max {
+            kept = at;
+        }
+    }
+    None
 }
 
 /// Cut to at most `max` columns, ending with an ellipsis when cut.
 pub fn fit(s: &str, max: usize, ascii: bool) -> String {
-    if width(s) <= max {
-        return s.to_string();
-    }
     let ell = if ascii { "..." } else { "…" };
-    let budget = max.saturating_sub(width(ell));
-    let mut out = String::new();
-    let mut used = 0;
-    for c in s.chars() {
-        let w = c.width().unwrap_or(0);
-        if used + w > budget {
-            break;
+    match cut(letters(s), max, width(ell)) {
+        None => s.to_string(),
+        Some(_) if max < width(ell) => String::new(),
+        Some(at) => format!("{}{ell}", &s[..at]),
+    }
+}
+
+/// Cut to at most `max` columns in the middle: the number of an episode is
+/// often at the end.
+pub fn fit_middle(s: &str, max: usize, ascii: bool) -> String {
+    let ell = if ascii { "..." } else { "…" };
+    let room = max.saturating_sub(width(ell));
+    let end = room / 3;
+    match (cut(letters(s), max, 0), cut(letters(s).rev(), end, 0)) {
+        (Some(_), Some(end)) if room > 0 => {
+            let front = cut(letters(s), room - width(&s[s.len() - end..]), 0).unwrap_or(s.len());
+            format!("{}{ell}{}", &s[..front], &s[s.len() - end..])
         }
-        used += w;
-        out.push(c);
+        (Some(_), _) => fit(s, max, ascii),
+        (None, _) => s.to_string(),
     }
-    if max >= width(ell) {
-        out.push_str(ell);
+}
+
+/// Cut to at most `max` columns from the front, so that the end stays.
+pub fn fit_end(s: &str, max: usize, ascii: bool) -> String {
+    let ell = if ascii { "..." } else { "…" };
+    match cut(letters(s).rev(), max, width(ell)) {
+        None => s.to_string(),
+        Some(_) if max < width(ell) => String::new(),
+        Some(at) => format!("{ell}{}", &s[s.len() - at..]),
     }
-    out
+}
+
+/// -1.25 -> "-1.25 s", 0.1 -> "+0.1 s", 0 -> "0 s".
+pub fn seconds(v: f64) -> String {
+    let text = format!("{v:+.3}");
+    match text.trim_end_matches('0').trim_end_matches('.') {
+        "+0" | "-0" => "0 s".into(),
+        short => format!("{short} s"),
+    }
+}
+
+/// The two-letter code of a language that a file names with three, as Matroska
+/// does. Other tags stay as they are, and "und" says nothing.
+pub fn language(tag: &str) -> &str {
+    const SHORT: &str = "ara ar bel be ben bn bul bg cat ca ces cs cze cs cym cy wel cy dan da deu de ger de ell el \
+        gre el eng en est et eus eu baq eu fas fa per fa fin fi fra fr fre fr gle ga glg gl guj gu heb he hin hi hrv hr \
+        hun hu hye hy arm hy ind id isl is ice is ita it jpn ja kan kn kat ka geo ka kaz kk khm km kor ko lat la lav lv \
+        lit lt mal ml mar mr mkd mk mac mk mon mn msa ms may ms mya my bur my nep ne nld nl dut nl nob nb nno nn nor no \
+        pan pa pol pl por pt ron ro rum ro rus ru sin si slk sk slo sk slv sl spa es sqi sq alb sq srp sr swa sw swe sv \
+        tam ta tel te tgl tl tha th tur tr ukr uk urd ur uzb uz vie vi zho zh chi zh";
+    if tag.eq_ignore_ascii_case("und") {
+        return "";
+    }
+    let mut words = SHORT.split_ascii_whitespace();
+    while let (Some(long), Some(short)) = (words.next(), words.next()) {
+        if tag.eq_ignore_ascii_case(long) {
+            return short;
+        }
+    }
+    tag
+}
+
+/// A path as the shell shows it, with `~` for the home folder.
+pub fn from_home(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    let inside = home.and_then(|h| Some(std::path::Path::new("~").join(path.strip_prefix(h).ok()?)));
+    clean(&inside.as_deref().unwrap_or(path).to_string_lossy())
 }
 
 /// 75 -> "1:15", 3725 -> "1:02:05".
@@ -56,6 +182,14 @@ pub fn clock(secs: f64) -> String {
         format!("{m}:{s:02}")
     };
     if neg { format!("-{body}") } else { body }
+}
+
+/// 754.5 -> "00.12.34.500", for file names: no colon, which some file systems
+/// refuse, and in the order of the film.
+pub fn clock_name(secs: f64) -> String {
+    let ms = (secs.max(0.0) * 1000.0).round() as u64;
+    let (h, m, s) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+    format!("{h:02}.{m:02}.{s:02}.{:03}", ms % 1000)
 }
 
 /// Parse "90", "1:30", "1:02:03", "90.5". Signs are handled by callers.
@@ -121,49 +255,73 @@ pub fn redact(text: &str) -> String {
                 _ => word.to_string(),
             }
         })
-        .collect()
+        .collect::<String>()
+        .replace(|c| raw(c).is_some(), "\u{fffd}")
+}
+
+/// `find` for starts that only move forward, so a text is read once however
+/// often it is asked. Gives the length when there is none.
+fn ahead<'a>(text: &'a str, wanted: &'static str) -> impl FnMut(usize) -> usize + 'a {
+    let mut found: Option<usize> = None;
+    move |from| {
+        let known = found.filter(|at| *at >= from);
+        let at = known.unwrap_or_else(|| text[from..].find(wanted).map_or(text.len(), |at| from + at));
+        found = Some(at);
+        at
+    }
 }
 
 /// An address after its scheme, without user, password, query and fragment.
 fn redact_address(address: &str, out: &mut String) {
-    let slash = address.find('/').unwrap_or(address.len());
-    // `edl://https://…`: what looks like the host is another scheme.
-    if address[..slash].ends_with(':') && address[slash..].starts_with("//") {
-        out.push_str(&address[..slash + 2]);
-        return redact_address(&address[slash + 2..], out);
-    }
-    let head = &address[..slash];
-    let cut = head.find(['?', '#']).unwrap_or(slash);
-    let port = |text: &str| text.chars().all(|c| c.is_ascii_digit());
-    let past = head[cut..].matches('@').count();
-    if let Some((before, last)) = head[..cut].rsplit_once(':')
-        && past > 0
-    {
-        // A password may hold `?` or `#`, and a query may hold `@`. Unless
-        // only one reading is left, nothing of it is safe to show.
-        if past > 1 || port(last) || before.contains('@') || last.contains('@') {
-            out.push('…');
-            return;
+    let mut slash = ahead(address, "/");
+    let (mut mark, mut hash) = (ahead(address, "?"), ahead(address, "#"));
+    let mut query = |from| mark(from).min(hash(from));
+    let mut user = ahead(address, "@");
+    let mut scheme = ahead(address, "://");
+    let mut from = 0;
+    loop {
+        let slash = slash(from);
+        let head = &address[from..slash];
+        let cut = query(from).min(slash) - from;
+        let port = |text: &str| text.chars().all(|c| c.is_ascii_digit());
+        let past = head[cut..].matches('@').count();
+        if let Some((before, last)) = head[..cut].rsplit_once(':')
+            && past > 0
+        {
+            // A password may hold `?` or `#`, and a query may hold `@`. Unless
+            // only one reading is left, nothing of it is safe to show.
+            if past > 1 || port(last) || before.contains('@') || last.contains('@') {
+                out.push('…');
+                return;
+            }
         }
-    }
-    let host = if past > 0 && head[..cut].contains(':') || head[..cut].contains('@') {
-        head.rfind('@')
-    } else if !head.starts_with('[') && head.rsplit_once(':').is_some_and(|(_, p)| !port(p)) {
-        // What follows the colon is no port, so it is a password with a `/`.
-        address.find('@')
-    } else {
-        None
-    };
-    let shown = &address[host.map_or(0, |at| at + 1)..];
-    let end = shown.find(['?', '#']).unwrap_or(shown.len());
-    // Addresses inside the path carry their own credentials.
-    if let Some(at) = shown[..end].find("://") {
-        out.push_str(&shown[..at + 3]);
-        return redact_address(&shown[at + 3..], out);
-    }
-    out.push_str(&shown[..end]);
-    if end < shown.len() {
-        out.push_str("?…");
+        let host = if past > 0 && head[..cut].contains(':') || head[..cut].contains('@') {
+            head.rfind('@').map(|at| from + at)
+        } else if !head.starts_with('[')
+            && head[..cut]
+                .trim_end_matches(':')
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| !port(p))
+        {
+            // What follows the colon is no port, so it is a password with a `/`.
+            Some(user(from)).filter(|at| *at < address.len())
+        } else {
+            None
+        };
+        let shown = host.map_or(from, |at| at + 1);
+        let end = query(shown);
+        // Addresses inside the path carry their own credentials.
+        let inner = scheme(shown);
+        if inner < end {
+            from = inner + 3;
+            out.push_str(&address[shown..from]);
+            continue;
+        }
+        out.push_str(&address[shown..end]);
+        if end < address.len() {
+            out.push_str("?…");
+        }
+        return;
     }
 }
 
@@ -171,7 +329,11 @@ fn redact_address(address: &str, out: &mut String) {
 /// must not end the program before it has saved its state.
 pub fn complain(message: &str) {
     use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "kinetty: {}", redact(message));
+    let _ = std::io::stderr().write_all(complaint(message).as_bytes());
+}
+
+pub fn complaint(message: &str) -> String {
+    format!("kinetty: {}\n", clean(&redact(message)))
 }
 
 const MEDIA: [&str; 21] = [
@@ -179,7 +341,7 @@ const MEDIA: [&str; 21] = [
     "ogv", "opus", "ts", "wav", "webm",
 ];
 
-fn unescape(s: &str) -> String {
+pub fn unescape(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s.as_bytes();
     while let Some((&byte, tail)) = rest.split_first() {
@@ -192,7 +354,7 @@ fn unescape(s: &str) -> String {
             rest = tail;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    from_bytes(&out)
 }
 
 /// A short name for an address: the file when it names one, else the host.
@@ -242,6 +404,10 @@ pub fn media_name(title: &str, path: &str) -> String {
         }
         return clean(&redact(title));
     }
+    // A list may give a file the address it came from as its title.
+    if title.contains("://") {
+        return clean(&redact(title));
+    }
     clean(title)
 }
 
@@ -261,8 +427,134 @@ mod tests {
     use super::*;
 
     #[test]
+    fn letters_of_several_characters_are_measured_and_cut_whole() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        for (text, wide) in [("لا", 2), ("👍🏽", 2), (family, 2), ("e\u{301}", 1), ("日本", 4)] {
+            assert_eq!(width(text), wide, "{text}");
+            let many = text.repeat(9);
+            for max in 1..9 * wide {
+                let (front, back) = (fit(&many, max, false), fit_end(&many, max, false));
+                assert!(width(&front) <= max && width(&back) <= max, "{text} in {max}");
+                let kept = front.strip_suffix('…').unwrap();
+                assert!(many.starts_with(kept) && letters(kept).all(|(l, _)| letters(&many).any(|(m, _)| l == m)));
+            }
+            assert_eq!(fit(&many, 9 * wide, false), many);
+        }
+    }
+
+    #[test]
+    fn no_part_of_an_address_that_is_secret_shows() {
+        let mut shown = 0;
+        for scheme in ["http://", "tcp://", "edl://https://", "x://a:b://"] {
+            for user in [
+                "",
+                "ZZ@",
+                "ZZ:ZZ@",
+                "ZZ:@",
+                ":ZZ@",
+                "ZZ:ZZ/ZZ@",
+                "ZZ:ZZ?ZZ@",
+                "ZZ:80:ZZ@",
+                "ZZ:ZZ://ZZ@",
+            ] {
+                for host in ["h.example", "h.example:80", "[::1]:80"] {
+                    for path in ["", "/", "/a:b/c", "/https://ZZ:ZZ@x/y", "/a://"] {
+                        for query in [
+                            "",
+                            "?ZZ",
+                            "?n=http://x",
+                            "?ZZ://x",
+                            "?a=ZZ&n=http://ZZ:ZZ@h/a",
+                            "?ZZ/ZZ:ZZ",
+                        ] {
+                            for hash in ["", "#ZZ", "#q=ZZ&n=http://x", "#ZZ://?ZZ"] {
+                                let address = format!("{scheme}{user}{host}{path}{query}{hash}");
+                                let text = redact(&format!("no {address} here"));
+                                assert!(!text.contains("ZZ"), "{address} shows as {text}");
+                                assert!(text.starts_with("no ") && text.ends_with(" here"), "{text}");
+                                shown += usize::from(text.contains("h.example"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(shown > 5000, "the host goes too in all but {shown}");
+    }
+
+    #[test]
+    fn an_address_of_many_addresses_is_read_once() {
+        for piece in [
+            "x/://",
+            "a://",
+            "a:b/://",
+            "x?/://",
+            "u:p@h/://",
+            "u:p/#@x/://",
+            "u:p/?@x/://",
+        ] {
+            let long = format!("see https://{}end?key=secret", piece.repeat(200_000));
+            let start = std::time::Instant::now();
+            let shown = redact(&long);
+            assert!(start.elapsed() < std::time::Duration::from_secs(2), "{piece}");
+            assert!(!shown.contains("secret") && !shown.contains("u:p"), "{piece}");
+        }
+    }
+
+    #[test]
     fn clean_strips_escapes_and_bidi() {
         assert_eq!(clean("a\x1b[31mb\u{202e}c\td"), "a[31mbc d");
+        assert_eq!(
+            complaint("no \x1b]52;c;eA==\x07\u{202e}key"),
+            "kinetty: no ]52;c;eA==key\n"
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_comes_back_whole_and_shows_a_mark() {
+        let names: [&[u8]; 4] = [
+            b"caf\xe9.mkv",
+            b"\xff\x80\xc3",
+            "é\u{10f7e9}\u{10f77f}.mkv".as_bytes(),
+            "葬送.mkv".as_bytes(),
+        ];
+        for name in names {
+            assert_eq!(to_bytes(&from_bytes(name)), name, "{name:?}");
+        }
+        assert_eq!(from_bytes("葬送.mkv".as_bytes()), "葬送.mkv");
+        let text = from_bytes(b"caf\xe9.mkv");
+        assert_eq!(clean(&text), "caf\u{fffd}.mkv");
+        assert_eq!(redact(&text), "caf\u{fffd}.mkv");
+        assert_eq!(unescape("caf%E9.mkv"), text);
+    }
+
+    #[test]
+    fn short_forms_for_the_screen() {
+        for (tag, shown) in [
+            ("jpn", "ja"),
+            ("GER", "de"),
+            ("deu", "de"),
+            ("pt-BR", "pt-BR"),
+            ("und", ""),
+            ("en", "en"),
+        ] {
+            assert_eq!(language(tag), shown);
+        }
+        for (v, shown) in [
+            (0.0, "0 s"),
+            (-0.0001, "0 s"),
+            (0.1, "+0.1 s"),
+            (-1.25, "-1.25 s"),
+            (10.0, "+10 s"),
+        ] {
+            assert_eq!(seconds(v), shown);
+        }
+        assert_eq!(fit_end("save /home/films/shot.png", 14, false), "…ilms/shot.png");
+        assert_eq!(fit_end("葬送のフリーレン", 6, false), "…レン");
+        assert_eq!(fit_end("abc", 3, false), "abc");
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(from_home(&home.join("Pictures/a.png")), "~/Pictures/a.png");
+        assert_eq!(from_home(std::path::Path::new("/tmp/a.png")), "/tmp/a.png");
     }
 
     #[test]

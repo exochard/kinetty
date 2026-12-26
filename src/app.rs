@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -18,25 +18,40 @@ use ratatui::backend::CrosstermBackend;
 use crate::actions::ActionId;
 use crate::command::{self, ChapterPick, Command, Editor, Panel, SeekTarget, TrackPick};
 use crate::config::{self, Controls, Settings};
-use crate::engine::{Chapter, Engine, EngineEvent, Prop, Track, TrackKind};
+use crate::cues::Transcript;
+use crate::dialogue::{Source, Then};
+use crate::engine::{Chapter, Engine, EngineEvent, Prop, Slot, Track, TrackKind, lasting};
+use crate::input::{Heard, Input, Listener};
 use crate::kitty::{self, Frame, FramePixels};
+use crate::link::Link;
 use crate::mpv::EndReason;
 use crate::navigation::Prefix;
-use crate::playlist::{self, Edit};
+use crate::opening::{self, Extra, Origin, Rules};
+use crate::playlist::{self, Edit, Item};
 use crate::render::{self, Renderer, Target};
+use crate::save::{Kind, Saving};
 use crate::session::{EndKind, Events, Manifest, Outcome, Skip};
 use crate::term::{self, Out, TextSink};
-use crate::thumbs::{Thumb, Thumbnailer};
+use crate::text::{language, media_name};
+use crate::thumbs::{Ask, Thumb, Thumbnailer, What};
 use crate::timeline::{Motion, PendingSeek, Scrub};
 use crate::ui::{self, Hit, Layout};
+use crate::watch::{Film, Left};
+
+mod cutting;
 
 pub enum AppEvent {
     Input(TermEvent),
+    Resized,
     InputClosed,
     Engine(EngineEvent),
     Thumb(Thumb),
     /// The dialogue reader finished; the next tick collects its rows.
     DialogueRead,
+    /// A setting could not be written; the next tick says why.
+    NotSaved,
+    /// A picture or a clip is further on its way to its file.
+    Saved,
 }
 
 impl From<EngineEvent> for AppEvent {
@@ -56,12 +71,13 @@ impl From<Thumb> for AppEvent {
 pub struct Media {
     /// Something has been open in this session.
     pub loaded: bool,
-    /// mpv is opening the next item.
-    pub opening: bool,
+    /// Since when mpv has been opening the next item.
+    pub opening: Option<Instant>,
     pub paused: bool,
     pub time: Option<f64>,
     pub duration: Option<f64>,
-    pub seeking: bool,
+    /// Since when mpv looks for the picture to go on from.
+    pub seeking: Option<Instant>,
     pub buffering: bool,
     pub seekable: bool,
     /// Nominal length of one frame, when the file declares a rate.
@@ -77,27 +93,45 @@ pub struct Media {
     pub cached: Vec<(f64, f64)>,
     pub width: Option<f64>,
     pub height: Option<f64>,
+    /// Both are the size before the renderer turns the picture on its side.
+    pub turned: bool,
     pub idle: bool,
     pub playlist_pos: Option<usize>,
     pub playlist_count: usize,
+    /// Items of the playlist that did not play, by mpv's ids.
+    pub failed: BTreeMap<i64, String>,
     pub path: String,
 }
 
 impl Media {
     pub fn aspect(&self) -> Option<f64> {
         match (self.width, self.height) {
-            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(if self.turned { h / w } else { w / h }),
             _ => None,
         }
     }
 
-    pub fn track(&self, kind: TrackKind) -> Option<&Track> {
-        self.tracks.iter().find(|t| t.kind == kind && t.selected)
+    pub fn track(&self, slot: Slot) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.slot == Some(slot))
     }
 
     /// The item on screen is open. Between items the old values linger.
     pub fn ready(&self) -> bool {
-        self.loaded && !self.opening
+        self.loaded && self.opening.is_none()
+    }
+
+    /// Nothing moves until more of the file arrives. mpv tells so for a film
+    /// that runs dry, and not for a seek to a part it does not have.
+    pub fn waiting(&self, now: Instant) -> bool {
+        const LONG: Duration = Duration::from_millis(500);
+        let long = |since: Option<Instant>| since.is_some_and(|t| now.duration_since(t) >= LONG);
+        self.buffering || !self.loaded || long(self.opening) || long(self.seeking)
+    }
+
+    /// A seek brought something. Another one may be on the way already, and mpv
+    /// reports the two as one.
+    fn landed(&mut self, now: Instant) {
+        self.seeking = self.seeking.map(|_| now);
     }
 
     /// Seeking makes sense: a known duration and a seekable stream.
@@ -114,6 +148,8 @@ pub struct Context {
     pub sources: Vec<String>,
     pub store: Option<crate::watch::Store>,
     pub queue_start: Option<usize>,
+    /// Items of a saved queue that nobody typed.
+    pub listed: std::collections::HashSet<String>,
     pub title: Option<String>,
     pub headers: Vec<String>,
     pub skips: Vec<Skip>,
@@ -129,6 +165,10 @@ pub struct Context {
     pub stream_bps: Option<u64>,
     pub result: Option<PathBuf>,
     pub options: Vec<(String, String)>,
+    /// Options and sound of the caller's the player leaves out.
+    pub ignored: Vec<String>,
+    /// Captions of the caller's that did not open.
+    pub unopened: Vec<String>,
     pub sharpen: Option<f64>,
     pub events: Events,
 }
@@ -139,6 +179,7 @@ impl Context {
             sources,
             store: None,
             queue_start: None,
+            listed: Default::default(),
             episodes: vec![],
             episode: None,
             marks: Default::default(),
@@ -157,17 +198,42 @@ impl Context {
             stream_bps: None,
             result: None,
             options: Vec::new(),
+            ignored: Vec::new(),
+            unopened: Vec::new(),
             sharpen: None,
             events: Events::connect(None).expect("no socket means no failure"),
         }
     }
 
-    pub fn from_manifest(m: Manifest) -> Result<Self, String> {
+    pub fn from_manifest(mut m: Manifest) -> Result<Self, String> {
+        // These open beside the video, past the check its own address gets.
+        m.audio_files.retain_mut(|sound| match opening::track(sound) {
+            Some(path) => {
+                *sound = path;
+                true
+            }
+            None => {
+                m.ignored.push(crate::text::address_name(sound));
+                false
+            }
+        });
+        let mut unopened = Vec::new();
+        m.sub_files.retain_mut(|captions| match opening::track(&captions.path) {
+            Some(path) => {
+                captions.path = path;
+                true
+            }
+            None => {
+                unopened.push(captions_name(captions));
+                false
+            }
+        });
         let events = Events::connect(m.events.as_deref())?;
         Ok(Context {
             sources: vec![m.source],
             store: None,
             queue_start: None,
+            listed: Default::default(),
             episodes: m
                 .episodes
                 .into_iter()
@@ -201,6 +267,8 @@ impl Context {
             stream_bps: m.stream_bps.filter(|v| *v > 0),
             result: Some(m.result),
             options: m.options.into_iter().collect(),
+            ignored: m.ignored,
+            unopened,
             sharpen: m.sharpen,
             events,
         })
@@ -242,6 +310,8 @@ pub enum Tone {
 
 pub struct Message {
     pub text: String,
+    /// What a narrow window shows of it.
+    pub short: Option<String>,
     pub tone: Tone,
     pub until: Instant,
 }
@@ -264,6 +334,8 @@ pub struct Ui {
     pub prompt_target: Option<(String, f64)>,
     pub menus: Vec<Menu>,
     pub reveal_until: Option<Instant>,
+    /// What [`Media::waiting`] said at the last look.
+    pub waiting: bool,
     pub hover: Option<(u16, u16)>,
     pub scrub: Option<Scrub>,
     /// Values asked of mpv and not confirmed yet, by property name. The next
@@ -275,12 +347,17 @@ pub struct Ui {
     kept_filter: Option<String>,
     pub pending_seek: Option<PendingSeek>,
     subtitle_position: u32,
+    /// Size of the captions as mpv has it, see `fit_captions`.
+    caption_scale: f64,
     pub message: Option<Message>,
     pub full_terminal: bool,
     pub layout: Layout,
+    pub wave: crate::wave::Wave,
     pub precision: Option<crate::timeline::Precision>,
-    pub thumb_shown: Option<f64>,
-    pub thumb_asked: Option<(f64, Instant)>,
+    pub clip: Option<crate::clip::Clip>,
+    pub thumb_shown: Option<(f64, kitty::Placement)>,
+    /// The time and size of the preview under the pointer.
+    pub thumb_asked: Option<(f64, (u32, u32))>,
     pub no_color: bool,
     /// What the terminal can do and how it looks.
     pub screen: kitty::Answers,
@@ -291,33 +368,65 @@ pub struct Ui {
 pub struct App {
     /// As last read, before anything the viewer changed in the player.
     file_settings: Settings,
+    started: Instant,
+    unconfirmed: Vec<Unconfirmed>,
+    /// Requests for a caller's captions, and what to call them.
+    captions_asked: Vec<(u64, String)>,
+    /// Pictures and clips on their way to a file, and what was last said of it.
+    saving: Vec<Saving>,
+    saving_said: Option<String>,
+    /// One is done and others are not: their message comes back.
+    saving_next: bool,
+    /// The player ends once they are there, or at once.
+    leaving: bool,
+    hurried: bool,
+    /// When mpv was asked for a line again that it may not have, and where
+    /// the film was.
+    replaying: Option<(Instant, f64)>,
+    /// A caller's session keeps no settings and has none.
+    saver: Option<config::Saver>,
     pub settings: Settings,
     pub config_file: Option<PathBuf>,
     pub profile_arg: Option<String>,
     pub overrides: Vec<String>,
     /// The `--set` values given at launch, which the player never saves over.
     launch_overrides: Vec<String>,
+    /// The theme the file named when another one could not be saved there.
+    theme_in_file: Option<Option<String>>,
     pub media: Media,
     pub ui: Ui,
     pub ctx: Context,
     pub skipped: Vec<bool>,
+    /// The part under the play head when its key was last on offer.
+    offered: Option<usize>,
     /// The automatic skip waiting for mpv's answer: request id and label.
     auto_skip_seek: Option<(u64, String)>,
     pub renderer_stats: Arc<render::Stats>,
+    /// How many pictures the renderer had at the last look.
+    pictures: u64,
     pub inspector: crate::inspector::Inspector,
     end: Option<(EndKind, Option<String>)>,
     last_progress: Option<Instant>,
     last_error: Option<String>,
+    /// What broke the transfer of the open item. mpv may go on without it.
+    torn: Option<String>,
+    /// Why the item that is ending was never opened.
+    refused: Option<String>,
     engine: Arc<crate::mpv::Mpv>,
     next_request: u64,
     quality_pick: Option<String>,
     episode_pick: Option<String>,
     pub nav: crate::navigation::Navigation,
     previews: Previews,
+    rules: Rules,
+    last: Arc<Mutex<Last>>,
     reported_failure: Option<String>,
     /// The picture is drawn by the GPU, as last seen, and the video track.
     on_gpu: bool,
-    video_track: Option<i64>,
+    /// The GPU renderer is gone and the software one not there yet.
+    between_renderers: bool,
+    /// The video track to choose again when it is there, and its item.
+    aside: Option<(String, Option<i64>)>,
     dialogue: Option<crate::dialogue::Load>,
 }
 
@@ -325,10 +434,107 @@ pub struct App {
 /// replaced when the playing item changes.
 struct Previews {
     worker: Option<Thumbnailer>,
+    /// The one for the large pictures of a clip.
+    fine: Option<Thumbnailer>,
+    /// Told to stop, but not gone yet.
+    leaving: Vec<JoinHandle<()>>,
     source: String,
+    /// What the decoder saw of the film's colours, and whether it was asked to
+    /// look at all of it.
+    colours: crate::wave::Colours,
+    surveyed: bool,
     options: Vec<(String, String)>,
     tx: Sender<AppEvent>,
 }
+
+/// How long the shell's screen may stay without a picture to replace it.
+const PATIENCE: Duration = Duration::from_millis(500);
+impl Previews {
+    fn close(&mut self) {
+        self.leaving.retain(|thread| !thread.is_finished());
+        let both = [self.worker.take(), self.fine.take()];
+        self.leaving.extend(both.into_iter().flatten().map(Thumbnailer::stop));
+    }
+}
+
+/// What to leave behind should mpv hold the main thread for good, as of the
+/// last second.
+struct Last {
+    outcome: Outcome,
+    /// The local history, and the marks the item opened with.
+    store: Option<(crate::watch::Store, BTreeMap<char, f64>)>,
+    /// What went wrong while closing.
+    news: Vec<String>,
+    /// What is still being saved.
+    unsaved: Vec<String>,
+    /// Files begun for it.
+    parts: Vec<PathBuf>,
+}
+
+impl Default for Last {
+    fn default() -> Self {
+        Last {
+            outcome: Outcome::unplayed(EndKind::Cancelled, None),
+            store: None,
+            news: Vec::new(),
+            unsaved: Vec::new(),
+            parts: Vec::new(),
+        }
+    }
+}
+
+impl Last {
+    fn farewell(&mut self, result: Option<PathBuf>) -> term::Farewell {
+        let outcome = self.outcome.clone();
+        let mut news = std::mem::take(&mut self.news);
+        let failed = outcome.reason == EndKind::Error && result.is_none();
+        news.extend(outcome.error.clone().filter(|_| failed));
+        // Any of it may have come to the disk a moment ago.
+        if !self.unsaved.is_empty() {
+            let unsaved = self.unsaved.join(", ");
+            news.push(format!("closing took too long; may not be saved: {unsaved}"));
+        }
+        let (store, parts) = (self.store.take(), std::mem::take(&mut self.parts));
+        term::Farewell {
+            code: outcome.exit_code().into(),
+            news,
+            rest: Box::new(move || {
+                if let Some(path) = &result {
+                    let _ = crate::session::write_result(path, &outcome);
+                }
+                let place =
+                    store.map(|(mut store, opened)| store.finish(Left::At(outcome.position), &opened, &outcome.marks));
+                for part in &parts {
+                    let _ = std::fs::remove_file(part);
+                }
+                place.and_then(Result::err).iter().map(forgotten).collect()
+            }),
+        }
+    }
+}
+
+fn forgotten(e: &std::io::Error) -> String {
+    format!("could not save local history: {e}")
+}
+
+/// A setting on its way to the file.
+struct Unconfirmed {
+    key: &'static str,
+    id: u64,
+    apply: Box<dyn FnOnce(&mut Settings)>,
+}
+
+/// How far from its end an item stops that lost its stream. Many end a little
+/// before the length they give.
+const EARLY: f64 = 10.0;
+
+/// How long an error stays, unless a key comes first.
+const ERROR_SECS: u64 = 6;
+/// Previews lie over the text.
+const THUMB_Z: i32 = 10;
+
+/// A track may hold more lines than mpv has seen.
+const UNREAD: &str = "No earlier line read yet";
 
 /// Stands in for what the panic hook caught until `main` adds it.
 pub const PANICKED: &str = "internal error";
@@ -338,6 +544,7 @@ pub const PANICKED: &str = "internal error";
 pub fn run(
     settings: Settings,
     mut ctx: Context,
+    signals: &term::Signals,
     config_file: Option<PathBuf>,
     profile_arg: Option<String>,
     overrides: Vec<String>,
@@ -345,16 +552,18 @@ pub fn run(
     use anyhow::Context as _;
     let tty = term::open_tty().context("this player needs a terminal (/dev/tty)")?;
     let _sharing = kitty::Sharing::start();
-    let signals = term::Signals::install()?;
-    let mut session = term::Session::enter(&signals).context("cannot set up the terminal")?;
+    let mut session = term::Session::enter(signals).context("cannot set up the terminal")?;
     // Declared after the session, so an early return can still say why.
     let quiet = term::QuietStderr::new();
     let mut probe_tty = tty.try_clone()?;
-    let screen = match kitty::probe(&mut probe_tty, kitty::allow_shm(), &signals.end) {
+    let (screen, heard) = match kitty::probe(&mut probe_tty, kitty::allow_shm(), &signals.end) {
         Ok(t) => t,
         Err(kitty::ProbeError::Cancelled) => return Ok(Outcome::unplayed(EndKind::Cancelled, None)),
         Err(e) => {
             drop(session);
+            if let Some(name) = kitty::multiplexer() {
+                anyhow::bail!("{name} does not pass pictures on to the terminal. Run kinetty outside {name}.");
+            }
             anyhow::bail!(
                 "{e}.\nThis player draws video with the Kitty graphics protocol (kitty, Ghostty, WezTerm, Konsole).\nRun it in such a terminal, or play the file in a windowed player such as mpv."
             );
@@ -369,10 +578,27 @@ pub fn run(
         );
     }
     let (tx, rx) = mpsc::channel::<AppEvent>();
-    let writer = term::Writer::spawn()?;
-    let input = InputThread::spawn(tx.clone(), tty.try_clone()?)?;
+    let writer = term::Writer::spawn(&session, Link::new(screen.png && kitty::remote()))?;
+    let last: Arc<Mutex<Last>> = Arc::default();
+    let rescue = {
+        let (result, last) = (ctx.result.clone(), last.clone());
+        term::Rescue::start(&session, &writer, signals, &quiet, move || {
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            last.farewell(result)
+        })?
+    };
+    let input = InputThread::spawn(
+        tx.clone(),
+        Listener::new(tty.try_clone()?, signals.resized.try_clone()?, &heard),
+        writer.frames(),
+        rescue.asked.clone(),
+    )?;
 
     let mut options = crate::engine::base_options();
+    // yt-dlp reads pages a person asked for. An address from a caller, or from
+    // a list, was checked by nobody who expects a program to follow it.
+    let pages = !ctx.is_session() && ctx.sources.iter().any(|s| opening::is_page(s));
+    options.push(("ytdl".into(), if pages { "yes" } else { "no" }.into()));
     if settings.ui.full_terminal {
         options.push(("panscan".into(), "1".into()));
     }
@@ -387,6 +613,9 @@ pub fn run(
         options.push(("sub-auto".into(), "no".into()));
     }
     options.extend(ctx.options.iter().cloned());
+    if ctx.is_session() {
+        options.push(("ytdl".into(), "no".into()));
+    }
     if let Some(t) = &ctx.title {
         options.push(("force-media-title".into(), t.clone()));
     }
@@ -397,12 +626,46 @@ pub fn run(
         options.push(("sub-delay".into(), format!("{d:.3}")));
     }
 
-    let mut engine = Engine::start(&options, tx.clone()).map_err(|e| anyhow::anyhow!("mpv could not start: {e}"))?;
+    let rules = Rules {
+        session: ctx.is_session(),
+        typed_pages: pages && !settings.engine.options.contains_key("ytdl"),
+        listed: std::mem::take(&mut ctx.listed),
+        extras: extras(&mut ctx, &settings),
+        sound: ctx.audio_files.clone(),
+        again: None,
+    };
+    if rules.typed_pages {
+        let own = settings.engine.options.get("script-opts");
+        let own = own.map(String::as_str).unwrap_or_default();
+        options.push(("script-opts".into(), opening::script_options(own)));
+    }
+    let mut engine =
+        Engine::start(&options, rules.clone(), tx.clone()).map_err(|e| anyhow::anyhow!("mpv could not start: {e}"))?;
     let mpv = engine.mpv.clone();
     for h in &ctx.headers {
         mpv.command(&["change-list", "http-header-fields", "append", h])
             .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     }
+    // Paths travel as separate list items; no option string is built.
+    for a in &ctx.audio_files {
+        mpv.command(&["change-list", "audio-files", "append", a])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    for (i, source) in ctx.sources.iter().enumerate() {
+        let mode = if i == 0 && ctx.queue_start.is_none() {
+            "replace"
+        } else {
+            "append"
+        };
+        let source = opening::source(source, ctx.is_session());
+        mpv.command(&["loadfile", &source, mode])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    if let Some(index) = ctx.queue_start {
+        mpv.command(&["playlist-play-index", &index.to_string()])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    // The file opens while the GPU starts. It waits in `Opening` for its picture's place.
     let mut renderer = Renderer::spawn(mpv.clone(), screen, writer.frames())
         .map_err(|e| anyhow::anyhow!("video output could not start: {e}"))?;
     // Drawn by the GPU, a picture decoded there need not visit main memory.
@@ -411,8 +674,9 @@ pub fn run(
         options
             .iter()
             .skip(crate::engine::base_options().len())
-            .any(|(k, _)| k == name)
+            .any(|(k, _)| k == name || name == "vf" && k.starts_with("vf-"))
     };
+    // Should the software renderer take over, mpv passes to the copying decoders.
     if renderer.stats.gpu.load(Ordering::SeqCst) && !chosen("hwdec") && !chosen("vf") {
         let _ = mpv.command(&["set", "hwdec", "auto-safe,auto-copy"]);
     }
@@ -439,28 +703,9 @@ pub fn run(
         }
     }
 
-    // Paths travel as separate list items; no option string is built.
-    for a in &ctx.audio_files {
-        mpv.command(&["change-list", "audio-files", "append", a])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-    }
-    for (i, source) in ctx.sources.iter().enumerate() {
-        let mode = if i == 0 && ctx.queue_start.is_none() {
-            "replace"
-        } else {
-            "append"
-        };
-        mpv.command(&["loadfile", source, mode])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-    }
-    if let Some(index) = ctx.queue_start {
-        mpv.command(&["playlist-play-index", &index.to_string()])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-    }
-
     let backend = CrosstermBackend::new(TextSink::new(writer.sender()));
     let mut terminal = Terminal::new(backend)?;
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let no_color = term::no_color();
     ctx.events.send(&serde_json::json!({"event": "started"}));
     let mut app = App::new(
         settings,
@@ -473,21 +718,50 @@ pub fn run(
     );
     app.previews = Previews {
         worker: None,
+        fine: None,
+        leaving: Vec::new(),
         source: String::new(),
+        colours: Default::default(),
+        surveyed: false,
         options: options.clone(),
         tx,
     };
+    app.rules = rules;
+    app.last = last.clone();
     app.config_file = config_file;
     app.profile_arg = profile_arg;
     app.launch_overrides = overrides.clone();
     app.overrides = overrides;
+    // The delay a film starts with moves both tracks, as one set later does.
+    if let Some((_, delay)) = options.iter().rfind(|(name, _)| name == "sub-delay")
+        && let Ok(delay) = delay.parse()
+        && !options.iter().any(|(name, _)| name == "secondary-sub-delay")
+    {
+        app.delay_second(delay);
+    }
+
+    if !app.ctx.is_session() {
+        let (file, tx) = (app.config_file.clone(), app.previews.tx.clone());
+        app.saver = Some(config::Saver::spawn(
+            move |key, value| config::save(file.as_deref(), key, value),
+            move || {
+                let _ = tx.send(AppEvent::NotSaved);
+            },
+        )?);
+    }
+
+    let notes: Vec<String> = [app.no_theme(), app.unused()].into_iter().flatten().collect();
+    if !notes.is_empty() {
+        app.say(Tone::Info, notes.join(". "));
+    }
 
     let mut io = Io {
         rx: &rx,
         terminal: &mut terminal,
         renderer: &renderer,
         writer: &writer,
-        signals: &signals,
+        signals,
+        asked: &rescue.asked,
         tty: &tty,
         session: &mut session,
     };
@@ -505,26 +779,70 @@ pub fn run(
         // `main` adds what the panic said.
         Err(_) => app.end = Some((EndKind::Error, Some(PANICKED.into()))),
     }
+    rescue.asked.seen();
+    let outcome = app.outcome();
+    // Silent at once, while what was watched is written down.
+    app.set_prop("pause", "yes".into());
+    let place = app.place();
+    let place = app.ctx.store.as_mut().map(|store| {
+        // Leaving before the first picture keeps the place.
+        store.finish(Left::At(place), &app.nav.marks, &app.nav.changed)
+    });
+    // From here on mpv has to answer. The place needs only the disk, however
+    // slow that is.
+    let (queue, setting) = ("the queue", "the last change of a setting");
+    let pictures = std::mem::take(&mut app.saving);
+    pictures.iter().for_each(Saving::give_up);
+    let mut unsaved: Vec<String> = app.ctx.store.iter().map(|_| queue.into()).collect();
+    unsaved.extend((!app.unconfirmed.is_empty()).then(|| setting.into()));
+    unsaved.extend(pictures.iter().map(|p| p.whole.clone()));
+    *last.lock().unwrap_or_else(|e| e.into_inner()) = Last {
+        outcome: outcome.clone(),
+        store: None,
+        news: place.and_then(Result::err).iter().map(forgotten).collect(),
+        unsaved,
+        parts: pictures.iter().map(|p| p.part.clone()).collect(),
+    };
+    // Whoever ends the player tells it, this thread or the rescue.
+    let settled = |what: &str, wrong: Option<String>| {
+        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        last.unsaved.retain(|name| name != what);
+        let wrong = wrong.filter(|line| !last.news.contains(line));
+        last.news.extend(wrong);
+    };
+    rescue.closing();
     // mpv discards the active index on stop, so the queue is copied first.
-    if app.media.loaded
-        && let Some(store) = &mut app.ctx.store
-    {
-        store.snapshot(&app.engine);
+    if let Some(store) = &mut app.ctx.store {
+        if app.media.loaded {
+            store.snapshot(&app.engine, &app.rules);
+        }
+        settled(queue, store.save_queue().err().as_ref().map(forgotten));
+    }
+    if let Some(saver) = app.saver.take() {
+        saver.flush();
+        settled(setting, None);
+        for e in saver.written().into_iter().filter_map(|w| w.error) {
+            settled(setting, Some(format!("setting not saved: {e}")));
+        }
     }
     let _ = app.engine.command(&["stop"]);
-    let saved = app.ctx.store.as_mut().map(|store| {
-        // Leaving before the first picture keeps the place.
-        store.finish(app.media.time.or(store.left), &app.nav.marks, &app.nav.changed)?;
-        store.save_queue()
-    });
 
     // Teardown order: output producers, the render context, the event
     // thread, then the core, then the screen.
-    app.previews.worker = None;
-    input.stop();
+    app.previews.close();
+    for thread in app.previews.leaving.drain(..) {
+        let _ = thread.join();
+    }
     renderer.shutdown();
+    // One that waited for the renderer has its answer now.
+    for picture in pictures {
+        let name = picture.whole.clone();
+        settled(&name, picture.end().err().map(|_| format!("not saved: {name}")));
+    }
+    // The answers still to come are the player's, not the shell's.
+    writer.settle(&tty);
+    input.stop();
     engine.stop_events();
-    let outcome = app.outcome();
     drop(app);
     drop(renderer);
     drop(engine);
@@ -537,10 +855,10 @@ pub fn run(
     }
     drop(writer);
     drop(quiet);
+    drop(rescue);
     drop(session);
-    if let Some(Err(e)) = saved {
-        crate::text::complain(&format!("could not save local history: {e}"));
-    }
+    let news = std::mem::take(&mut last.lock().unwrap_or_else(|e| e.into_inner()).news);
+    news.iter().for_each(|line| crate::text::complain(line));
     Ok(outcome)
 }
 
@@ -565,7 +883,7 @@ fn line_shader(mpv: &crate::mpv::Mpv) -> anyhow::Result<std::fs::File> {
 }
 
 /// The mpv options the settings decide, unset where they leave mpv's own.
-fn player_options(s: &Settings) -> [(&'static str, Option<String>); 8] {
+fn player_options(s: &Settings) -> [(&'static str, Option<String>); 9] {
     let text = |t: &String| Some(t.clone()).filter(|t| !t.is_empty());
     let sub = &s.subtitles;
     let scaled = (sub.scale - 1.0).abs() > f64::EPSILON;
@@ -574,6 +892,8 @@ fn player_options(s: &Settings) -> [(&'static str, Option<String>); 8] {
         ("sub-font", text(&sub.font)),
         ("sub-border-size", sub.border.map(|b| format!("{b}"))),
         ("sub-pos", sub.position.map(|p| format!("{}", p.clamp(0.0, 150.0)))),
+        // One line then keeps about the distance from its edge of the one below, and two still clear it.
+        ("secondary-sub-pos", Some("12".into())),
         (
             "sub-ass-override",
             Some(if sub.keep_ass_style { "no" } else { "force" }.into()),
@@ -614,6 +934,7 @@ pub struct Io<'a> {
     renderer: &'a Renderer,
     writer: &'a term::Writer,
     signals: &'a term::Signals,
+    asked: &'a term::Asked,
     tty: &'a std::fs::File,
     session: &'a mut term::Session,
 }
@@ -624,23 +945,38 @@ struct InputThread {
 }
 
 impl InputThread {
-    fn spawn(tx: Sender<AppEvent>, tty: std::fs::File) -> std::io::Result<Self> {
+    fn spawn(
+        tx: Sender<AppEvent>,
+        mut terminal: Listener,
+        frames: term::FrameSender,
+        asked: term::Asked,
+    ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = std::thread::Builder::new().name("input".into()).spawn(move || {
-            // crossterm reads the end of a closed terminal over and over.
-            while !flag.load(Ordering::SeqCst) && !term::hung_up(&tty) {
-                match crossterm::event::poll(Duration::from_millis(100)) {
-                    Ok(false) => continue,
-                    Ok(true) => match crossterm::event::read() {
-                        Ok(ev) => {
+            while !flag.load(Ordering::SeqCst) {
+                let inputs = match terminal.listen(Duration::from_millis(100)) {
+                    Ok(Heard::Inputs(inputs)) => inputs,
+                    Ok(Heard::Resized) => {
+                        let _ = tx.send(AppEvent::Resized);
+                        continue;
+                    }
+                    Ok(Heard::Nothing) => continue,
+                    Ok(Heard::Closed) | Err(_) => break,
+                };
+                let now = Instant::now();
+                for input in inputs {
+                    match input {
+                        Input::Read(id) => frames.read(id, now),
+                        Input::Event(ev) => {
+                            if matches!(&ev, TermEvent::Key(k) if key_name(k).as_deref() == Some("ctrl-c")) {
+                                asked.ask();
+                            }
                             if tx.send(AppEvent::Input(ev)).is_err() {
                                 return;
                             }
                         }
-                        Err(_) => break,
-                    },
-                    Err(_) => break,
+                    }
                 }
             }
             if !flag.load(Ordering::SeqCst) {
@@ -698,6 +1034,62 @@ pub fn key_name(k: &KeyEvent) -> Option<String> {
         name = format!("ctrl-{name}");
     }
     Some(name)
+}
+
+/// The caller's captions, and sound that is on this machine when the source is
+/// not, or the other way round, or that needs limits of its own. The first of
+/// each plays when nothing else was chosen.
+fn extras(ctx: &mut Context, settings: &Settings) -> Vec<Extra> {
+    let far = ctx.sources.iter().any(|s| opening::network(s));
+    // Sound that waits for its sender would take a film's own parts from it.
+    // What comes over the network with it could have such parts as well.
+    let given = |option: &str| {
+        let own = ctx.options.iter().rev().find(|(k, _)| k == option).map(|(_, v)| v);
+        own.or_else(|| settings.engine.options.get(option)).map(String::as_str)
+    };
+    let transport = given("rtsp-transport");
+    let late = ctx.audio_files.iter().any(|s| opening::may_listen(s, transport));
+    let free = |option: &str| given(option).is_none_or(|v| v == "auto");
+    let (sound_free, captions_free) = (free("aid"), free("sid"));
+    let own = |s: &mut String| opening::network(s) == far && !(far && late) && !opening::needs_own_limits(s);
+    let apart: Vec<String> = ctx.audio_files.extract_if(.., |s| !own(s)).collect();
+    let first = sound_free && ctx.audio_files.is_empty();
+    let sound = apart.into_iter().enumerate().map(|(i, path)| Extra {
+        name: crate::text::address_name(&path),
+        add: vec![
+            "audio-add".into(),
+            path.clone(),
+            if first && i == 0 { "select" } else { "auto" }.into(),
+        ],
+        path,
+    });
+    let primary = captions_free;
+    let command = |(i, s): (usize, &crate::session::SubFile)| {
+        let mode = if primary && i == 0 { "select" } else { "auto" };
+        let mut add = vec!["sub-add".to_string(), s.path.clone(), mode.into()];
+        let title = if s.title.is_empty() { &s.lang } else { &s.title };
+        if !title.is_empty() {
+            add.extend([title.clone(), s.lang.clone()]);
+        }
+        Extra {
+            name: captions_name(s),
+            path: s.path.clone(),
+            add,
+        }
+    };
+    sound.chain(ctx.sub_files.iter().enumerate().map(command)).collect()
+}
+
+fn captions_name(captions: &crate::session::SubFile) -> String {
+    let names = [&captions.title, &captions.lang];
+    match names.into_iter().find(|name| !name.is_empty()) {
+        Some(name) => crate::text::clean(name),
+        None => crate::text::address_name(&captions.path),
+    }
+}
+
+fn theme_override(name: &str) -> String {
+    format!("theme.name={}", toml::Value::String(name.into()))
 }
 
 fn list_themes() -> Vec<String> {
@@ -762,15 +1154,27 @@ impl App {
         screen: kitty::Answers,
     ) -> Self {
         let full = settings.ui.full_terminal;
+        let caption_scale = settings.subtitles.scale;
         let on_gpu = renderer_stats.gpu.load(Ordering::SeqCst);
         let skipped = vec![false; ctx.skips.len()];
         App {
             file_settings: settings.clone(),
+            started: Instant::now(),
+            unconfirmed: Vec::new(),
+            captions_asked: Vec::new(),
+            saving: Vec::new(),
+            saving_said: None,
+            saving_next: false,
+            leaving: false,
+            hurried: false,
+            replaying: None,
+            saver: None,
             settings,
             config_file: None,
             profile_arg: None,
             overrides: Vec::new(),
             launch_overrides: Vec::new(),
+            theme_in_file: None,
             media: Media {
                 volume: 100.0,
                 speed: 1.0,
@@ -785,6 +1189,7 @@ impl App {
                 prompt_target: None,
                 menus: Vec::new(),
                 reveal_until: Some(Instant::now() + Duration::from_secs(3)),
+                waiting: true,
                 hover: None,
                 scrub: None,
                 asked: BTreeMap::new(),
@@ -792,10 +1197,13 @@ impl App {
                 kept_filter: None,
                 pending_seek: None,
                 subtitle_position: 100,
+                caption_scale,
                 message: None,
                 full_terminal: full,
                 layout: Layout::default(),
+                wave: Default::default(),
                 precision: None,
+                clip: None,
                 thumb_shown: None,
                 thumb_asked: None,
                 no_color,
@@ -805,12 +1213,16 @@ impl App {
             },
             ctx,
             skipped,
+            offered: None,
             auto_skip_seek: None,
             renderer_stats,
+            pictures: 0,
             inspector: Default::default(),
             end: None,
             last_progress: None,
             last_error: None,
+            torn: None,
+            refused: None,
             engine,
             next_request: 1,
             quality_pick: None,
@@ -818,13 +1230,20 @@ impl App {
             nav: Default::default(),
             previews: Previews {
                 worker: None,
+                fine: None,
+                leaving: Vec::new(),
                 source: String::new(),
+                colours: Default::default(),
+                surveyed: false,
                 options: Vec::new(),
                 tx: mpsc::channel().0,
             },
             reported_failure: None,
+            rules: Rules::default(),
+            last: Arc::default(),
             on_gpu,
-            video_track: None,
+            between_renderers: false,
+            aside: None,
             dialogue: None,
         }
     }
@@ -840,6 +1259,11 @@ impl App {
             .or(self.media.time)
     }
 
+    /// The colour of the film around a time, as far as it is known.
+    pub fn film_colour(&self, time: f64) -> Option<config::Rgb> {
+        self.previews.colours.at(time, self.media.duration?)
+    }
+
     pub fn controls_visible(&self, now: Instant) -> bool {
         let layered = self.ui.precision.is_some()
             || self.nav.prefix.is_some()
@@ -850,11 +1274,7 @@ impl App {
             Controls::Always => true,
             Controls::Hidden => layered,
             Controls::OnInput => {
-                layered
-                    || self.media.paused
-                    || self.media.buffering
-                    || !self.media.ready()
-                    || self.ui.reveal_until.is_some_and(|t| now < t)
+                layered || self.media.paused || self.ui.waiting || self.ui.reveal_until.is_some_and(|t| now < t)
             }
         }
     }
@@ -933,12 +1353,18 @@ impl App {
         }
     }
 
+    /// Where the film stands. A clip that plays on the way does not count.
+    fn place(&self) -> Option<f64> {
+        let before = self.ui.clip.as_ref().map(|clip| &clip.before);
+        before.filter(|b| b.moved).map(|b| b.time).or(self.media.time)
+    }
+
     fn outcome(&self) -> Outcome {
         let (reason, error) = self.end.clone().unwrap_or((EndKind::Cancelled, None));
         Outcome {
             contract: crate::session::CONTRACT,
             reason,
-            position: self.media.time,
+            position: self.place(),
             duration: self.media.duration,
             sub_delay: self.subtitle_delay(),
             quality: self.quality_pick.clone(),
@@ -955,7 +1381,15 @@ impl App {
     fn event_loop(&mut self, io: &mut Io<'_>) -> anyhow::Result<()> {
         self.refresh_layout(io);
         let mut schedule = crate::schedule::Schedule::new(Instant::now());
+        let mut pace = Duration::from_millis(30);
         loop {
+            // The first picture takes the screen from the shell. When that is
+            // slow or there is none to come, the controls do.
+            let tracks = &self.media.tracks;
+            let sound_only = !tracks.is_empty() && tracks.iter().all(|t| t.kind != TrackKind::Video);
+            if !io.session.taken() && (sound_only || self.started.elapsed() >= PATIENCE) {
+                let _ = io.writer.sender().send(Out::Show);
+            }
             let wait = schedule.wait(
                 Instant::now(),
                 self.media.paused,
@@ -977,14 +1411,16 @@ impl App {
             }
             if io.signals.end.swap(false, Ordering::SeqCst) {
                 self.end.get_or_insert((EndKind::Cancelled, None));
+                self.hurried = true;
             }
-            if io.signals.winch.swap(false, Ordering::SeqCst) {
-                self.refresh_layout(io);
-                schedule.dirty = true;
+            if let Some((how, _)) = &self.end {
+                let cut = matches!(how, EndKind::Error | EndKind::Cancelled);
+                if cut || self.hurried || self.saving.is_empty() {
+                    break;
+                }
+                self.wait_for_files();
             }
-            if self.end.is_some() {
-                break;
-            }
+            io.asked.seen();
             schedule.dirty |= self.tick();
             if self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Stats) {
                 schedule.dirty |= self.inspector.refresh(
@@ -997,8 +1433,13 @@ impl App {
             } else {
                 self.inspector.hide();
             }
-            if schedule.draw_due(Instant::now()) {
-                self.draw(io)?;
+            if schedule.draw_due(Instant::now(), pace) {
+                let moving = self.draw(io)?;
+                schedule.dirty |= moving;
+                // Smooth where drawing costs nothing, and not at the expense
+                // of the picture on a link.
+                let steps = moving && self.ui.screen.transport == kitty::Transport::SharedMemory;
+                pace = Duration::from_millis(if steps { 16 } else { 30 });
             }
         }
         Ok(())
@@ -1006,18 +1447,71 @@ impl App {
 
     fn tick(&mut self) -> bool {
         let now = Instant::now();
-        let mut dirty = false;
+        let mut dirty = self.check_saved();
+        let mut ended = false;
+        while let Some(i) = self.saving.iter().position(Saving::done) {
+            ended = true;
+            let picture = self.saving.remove(i);
+            let name = picture.name.clone();
+            match picture.end() {
+                Ok(size) => {
+                    self.say(Tone::Info, format!("Saved {name}  {:.1} MB", size as f64 / 1e6));
+                    // Whoever waited for it may be looking at the film.
+                    if let Some(m) = &mut self.ui.message {
+                        m.until = now + Duration::from_secs(ERROR_SECS);
+                    }
+                }
+                Err(e) => self.say(Tone::Error, format!("Not saved: {name}: {e}")),
+            }
+            dirty = true;
+        }
+        // The rest of them are still to come.
+        if ended && !self.saving.is_empty() {
+            self.saving_next = true;
+        }
+        if self.saving_next && (self.leaving || self.ui.message.is_none()) {
+            self.saving_next = false;
+            if !self.saving.is_empty() {
+                self.say_saving();
+                dirty = true;
+            }
+        }
+        dirty |= self.follow_saving();
+        let long = Duration::from_secs(1);
+        let still = self.media.seeking.is_none();
+        if self
+            .replaying
+            .take_if(|(asked, _)| still && asked.elapsed() > long)
+            .is_some()
+        {
+            self.say(Tone::Info, UNREAD);
+            dirty = true;
+        }
         if self.dialogue.as_ref().is_some_and(|job| job.ready())
             && let Some(mut job) = self.dialogue.take()
         {
-            self.ui.message = None;
-            if crate::dialogue::Source::selected(&self.engine).as_ref() == Some(&job.source) {
+            if !matches!(job.then, Then::Clip(_)) {
+                self.ui.message = None;
+            }
+            if Source::of(&self.engine, job.then.slot()).as_ref() == Some(&job.source) {
                 match job.read(&self.engine) {
                     Ok(transcript) => {
                         self.nav.track = Some(job.source.clone());
                         self.nav.transcript = transcript;
-                        self.filter_dialogue(&job.query, job.browse);
+                        match &job.then {
+                            Then::Browse(query) => self.filter_dialogue(query, true),
+                            Then::Find(query) => self.filter_dialogue(query, false),
+                            Then::Replay { slot, lines, now } => {
+                                self.nav.filter("");
+                                self.replay_from(*slot, *lines, *now);
+                            }
+                            Then::Clip(_) => {
+                                self.nav.filter("");
+                                self.clip_reads();
+                            }
+                        }
                     }
+                    Err(_) if matches!(job.then, Then::Clip(_)) => {}
                     Err(e) => self.say(Tone::Error, e),
                 }
             }
@@ -1035,14 +1529,21 @@ impl App {
             self.ui.reveal_until = None;
             dirty = true;
         }
-        if self.on_gpu && !self.renderer_stats.gpu.load(Ordering::SeqCst) {
-            // mpv drops the video track along with the renderer it was drawn
-            // by. The one that took over cannot read the GPU's memory.
+        let pictures = self.renderer_stats.news.load(Ordering::SeqCst);
+        if std::mem::replace(&mut self.pictures, pictures) != pictures {
+            self.media.landed(now);
+        }
+        let waiting = self.media.waiting(now);
+        dirty |= std::mem::replace(&mut self.ui.waiting, waiting) != waiting;
+        if self.on_gpu && self.renderer_stats.gpu_failed.load(Ordering::SeqCst) {
             self.on_gpu = false;
-            self.set_prop("hwdec", "auto-copy".into());
-            if let Some(id) = self.video_track {
-                self.set_prop("vid", id.to_string());
-            }
+            self.between_renderers = true;
+            self.leave_renderer();
+            self.renderer_stats.released.store(true, Ordering::SeqCst);
+        }
+        if self.between_renderers && !self.renderer_stats.gpu.load(Ordering::SeqCst) {
+            self.between_renderers = false;
+            self.show_in_software();
         }
         let failure = self
             .renderer_stats
@@ -1055,6 +1556,7 @@ impl App {
                 let msg = format!("The picture stopped ({f}). Press q to quit; audio keeps playing.");
                 self.ui.message = Some(Message {
                     text: msg,
+                    short: None,
                     tone: Tone::Error,
                     until: now + Duration::from_secs(3600),
                 });
@@ -1063,18 +1565,28 @@ impl App {
             self.reported_failure = failure;
         }
         // Automatic skips happen once per range and per session.
-        if let Some(active) = self.active_skip() {
+        let part = self.active_skip().filter(|_| self.ui.clip.is_none());
+        let entered = std::mem::replace(&mut self.offered, part.as_ref().map(|p| p.index));
+        if let Some(active) = part {
             let ranges = self.skip_ranges();
             let kind = ranges.get(active.index).map(|s| s.kind.clone()).unwrap_or_default();
             let wanted = self.auto_skips(&kind);
             if self.skipped.len() < ranges.len() {
                 self.skipped.resize(ranges.len(), false);
             }
+            if entered != Some(active.index) && (!wanted || self.skipped[active.index]) {
+                // Without controls it is a message, and waits for the one there is.
+                if self.settings.ui.controls == Controls::Hidden && self.ui.message.is_some() {
+                    self.offered = entered;
+                } else {
+                    dirty |= self.offer_skip();
+                }
+            }
             // A stream that cannot seek is left alone; the range stays open in case it can later.
             if wanted
                 && !self.skipped[active.index]
                 && self.ui.pending_seek.is_none()
-                && !self.media.seeking
+                && self.media.seeking.is_none()
                 && self.media.can_seek()
                 && let Some(id) = self.move_to(active.end, Motion::Automatic, None)
             {
@@ -1089,12 +1601,82 @@ impl App {
         {
             self.last_progress = Some(now);
             self.send_progress();
+            if let (Some(store), Some(length)) = (&mut self.ctx.store, self.media.duration) {
+                store.lasts(length);
+            }
+            let last = Last {
+                outcome: self.outcome(),
+                store: self.ctx.store.clone().map(|store| (store, self.nav.marks.clone())),
+                news: Vec::new(),
+                unsaved: self.saving.iter().map(|p| p.whole.clone()).collect(),
+                parts: self.saving.iter().map(|p| p.part.clone()).collect(),
+            };
+            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = last;
         }
         dirty
     }
 
+    /// Take mpv off a renderer that is about to go.
+    fn leave_renderer(&mut self) {
+        // With another output mpv seeks to where the film is. In a live
+        // stream it cannot, and the sound would wait with the picture for the
+        // next key frame. Sound that is running carries the item without it.
+        if !self.can_go_back() && self.engine.property("audio-pts").is_some() {
+            let track = self.engine.property("current-tracks/video/id");
+            self.aside = track.map(|track| (track, playlist::playing(&self.engine)));
+        }
+        if self.aside.is_some() {
+            self.set_now("file-local-options/vid", "no");
+        }
+        // mpv drops the picture of an item that loses its renderer, and with
+        // it a film without sound. This output needs none.
+        self.set_now("vo", "null");
+    }
+
+    /// Whether mpv can seek to where the film is: in the file, or in what it
+    /// keeps of a stream. Whoever takes the picture away loses the latter.
+    fn can_go_back(&self) -> bool {
+        if self.engine.property("seekable").as_deref() == Some("yes") {
+            return true;
+        }
+        let read = |name| serde_json::from_str::<serde_json::Value>(&self.engine.property(name)?).ok();
+        let now = read("time-pos").and_then(|t| t.as_f64());
+        let kept = read("demuxer-cache-state");
+        let Some((now, kept)) = now.zip(kept) else {
+            return false;
+        };
+        let ranges = kept["seekable-ranges"].as_array();
+        let holds = |r: &serde_json::Value| {
+            let edge = |name: &str| r[name].as_f64();
+            // It plays on until both changes are made.
+            edge("start") <= Some(now) && edge("end") >= Some(now + 1.0)
+        };
+        ranges.is_some_and(|ranges| ranges.iter().any(holds))
+    }
+
+    /// Bring the picture to the renderer that took over.
+    fn show_in_software(&mut self) {
+        // The next item may have come since, with a track of its own.
+        let open = playlist::playing(&self.engine);
+        let aside = self.aside.take().filter(|(_, item)| *item == open);
+        let aside = aside.map(|(track, _)| track);
+        crate::engine::turn_for_software(&self.engine, aside.as_deref());
+        self.set_now("vo", "libmpv");
+        if let Some(track) = aside {
+            self.set_now("file-local-options/vid", &track);
+        }
+    }
+
+    /// Set a property and wait until mpv has it.
+    fn set_now(&self, name: &str, value: &str) {
+        match self.engine.command(&["set", name, value]) {
+            Ok(()) => crate::text::trace(&format!("set {name} {value}")),
+            Err(e) => crate::text::trace(&format!("cannot set {name}: {e}")),
+        }
+    }
+
     fn send_progress(&mut self) {
-        if let Some(pos) = self.media.time {
+        if let Some(pos) = self.place() {
             let ev = serde_json::json!({
                 "event": "progress",
                 "position": pos,
@@ -1109,12 +1691,34 @@ impl App {
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
         let text = crate::text::redact(&text.into());
         crate::text::trace(&format!("say {text}"));
-        let secs = if tone == Tone::Error { 6 } else { 2 };
+        let secs = if tone == Tone::Error { ERROR_SECS } else { 2 };
         self.ui.message = Some(Message {
             text,
+            short: None,
             tone,
             until: Instant::now() + Duration::from_secs(secs),
         });
+    }
+
+    /// Until something else is said.
+    fn say_on(&mut self, text: String) {
+        self.say(Tone::Info, text);
+        if let Some(m) = &mut self.ui.message {
+            m.until += Duration::from_secs(3600);
+        }
+    }
+
+    /// Where a part begins that can be skipped, the controls come up with
+    /// the key for it. Without one a message has the words.
+    fn offer_skip(&mut self) -> bool {
+        let Some([offer, _]) = ui::skip_offer(self) else {
+            return false;
+        };
+        self.reveal();
+        if self.settings.ui.controls == Controls::Hidden {
+            self.say(Tone::Info, offer);
+        }
+        true
     }
 
     fn reveal(&mut self) {
@@ -1143,7 +1747,7 @@ impl App {
                     false
                 }
             }
-            AppEvent::Input(TermEvent::Resize(_, _)) => {
+            AppEvent::Resized => {
                 self.refresh_layout(io);
                 true
             }
@@ -1154,18 +1758,21 @@ impl App {
                 true
             }
             AppEvent::Engine(e) => self.on_engine(e, io),
+            AppEvent::Thumb(t) if matches!(t.ask.what, What::End(_) | What::Strip(_)) => {
+                t.source == self.media.path && self.clip_picture(t)
+            }
             AppEvent::Thumb(t) => {
                 self.show_thumb(t, io);
-                false
+                self.ui.layout.cursor.is_some()
             }
-            AppEvent::DialogueRead => false,
+            AppEvent::DialogueRead | AppEvent::NotSaved | AppEvent::Saved => false,
         }
     }
 
     fn on_engine(&mut self, e: EngineEvent, io: &mut Io<'_>) -> bool {
         match e {
             EngineEvent::Prop(p) => {
-                let relayout = matches!(p, Prop::Width(_) | Prop::Height(_));
+                let relayout = matches!(p, Prop::Width(_) | Prop::Height(_) | Prop::Turned(_));
                 let m = &mut self.media;
                 match p {
                     Prop::Pause(v) => {
@@ -1176,6 +1783,7 @@ impl App {
                         }
                     }
                     Prop::Time(v) => {
+                        v.inspect(|t| self.nav.plays(*t));
                         if v == m.time {
                             return false;
                         }
@@ -1187,7 +1795,7 @@ impl App {
                         }
                     }
                     Prop::Duration(v) => m.duration = v,
-                    Prop::Seeking(v) => m.seeking = v,
+                    Prop::Seeking(v) => m.seeking = v.then(|| m.seeking.unwrap_or_else(Instant::now)),
                     Prop::Buffering(v) => m.buffering = v,
                     Prop::Seekable(v) => m.seekable = v,
                     Prop::Volume(v) => m.volume = v,
@@ -1197,14 +1805,12 @@ impl App {
                     Prop::AudioDelay(_) => {}
                     Prop::Chapter(v) => m.chapter = v,
                     Prop::Chapters(v) => m.chapters = v,
-                    Prop::Tracks(v) => {
-                        m.tracks = v;
-                        self.video_track = m.track(TrackKind::Video).map(|t| t.id).or(self.video_track);
-                    }
+                    Prop::Tracks(v) => m.tracks = v,
                     Prop::Title(v) => m.title = v,
                     Prop::Cached(v) => m.cached = v,
                     Prop::Width(v) => m.width = v,
                     Prop::Height(v) => m.height = v,
+                    Prop::Turned(v) => m.turned = v,
                     Prop::Idle(v) => {
                         m.idle = v;
                         // Idle after something played: the playlist is done.
@@ -1216,7 +1822,7 @@ impl App {
                     Prop::PlaylistCount(v) => m.playlist_count = v,
                     Prop::Path(v) => {
                         if m.path != v {
-                            self.previews.worker = None;
+                            self.previews.close();
                         }
                         m.path = v;
                         self.ui.thumb_asked = None;
@@ -1224,44 +1830,78 @@ impl App {
                 }
                 if relayout {
                     self.refresh_layout(io);
+                    // Width, height and turn arrive one by one, and a film may
+                    // change its shape while a preview of it is on the screen.
+                    if let Some((time, _)) = self.ui.thumb_asked {
+                        self.ask_preview(time);
+                    }
                 }
                 true
             }
             // Opening at the saved position, where a seek after loading would show
             // the beginning first and let an early key act on the wrong time.
-            EngineEvent::Opening(hook) => {
+            EngineEvent::Opening(hook, unopened) => {
                 let fixed = self.ctx.start.is_some() || self.settings.engine.options.contains_key("start");
-                if !fixed
-                    && let Some(store) = &self.ctx.store
-                    && let Some(at) = self.engine.property("path").and_then(|path| store.position(&path))
-                {
+                let saved = || {
+                    let store = self.ctx.store.as_ref().filter(|_| !fixed)?;
+                    store.position(&self.engine.property("path")?)
+                };
+                if let Some(at) = saved() {
                     crate::text::trace(&format!("resume at {at:.3}"));
                     let _ = self
                         .engine
                         .command(&["set", "file-local-options/start", &format!("{at:.3}")]);
                 }
+                if !self.on_gpu {
+                    crate::engine::turn_for_software(&self.engine, None);
+                }
                 self.engine.continue_hook(hook);
+                for name in unopened {
+                    self.captions_failed(name);
+                }
+                false
+            }
+            EngineEvent::Refused(name) => {
+                self.refused = Some(format!("{name} is not a media file"));
                 false
             }
             EngineEvent::Starting => {
-                self.media.opening = true;
+                self.torn = None;
+                self.aside = None;
+                self.media.opening = Some(Instant::now());
+                self.replaying = None;
                 true
             }
             EngineEvent::FileLoaded => {
                 crate::text::trace("file loaded");
-                self.media.opening = false;
-                self.dialogue = None;
+                self.media.opening = None;
+                if self.dialogue.take().is_some() {
+                    self.ui.message = None;
+                }
                 self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
                 self.close_precision(io);
+                self.drop_clip(io);
                 self.nav = crate::navigation::Navigation {
                     marks: self.ctx.marks.clone(),
                     ..Default::default()
                 };
                 self.ui.pending_seek = None;
                 self.ui.scrub = None;
-                if let Some(store) = &mut self.ctx.store {
-                    let path = self.engine.property("path").unwrap_or_default();
-                    match store.open(&path) {
+                self.offered = None;
+                let read = |name: &str| self.engine.property(name);
+                // The cover beside a film is nothing to come back to.
+                let still = read("current-tracks/video/image").is_some_and(|image| image == "yes")
+                    && read("current-tracks/audio/id").is_none();
+                if let Some(store) = self.ctx.store.as_mut().filter(|_| !still) {
+                    let path = read("path").unwrap_or_default();
+                    let index = read("playlist-playing-pos").unwrap_or_default();
+                    let film = Film {
+                        title: media_name(&read("media-title").unwrap_or_default(), &path),
+                        duration: read("duration").and_then(|d| d.parse().ok()).filter(lasting),
+                        typed: self.rules.origin(&self.engine, &index, &path) == Origin::Typed,
+                        path,
+                    };
+                    match store.open(film) {
                         Ok(saved) => {
                             self.nav.marks = saved.marks;
                         }
@@ -1269,6 +1909,9 @@ impl App {
                     }
                 }
                 self.media.loaded = true;
+                if let Some(item) = playlist::playing(&self.engine) {
+                    self.media.failed.remove(&item);
+                }
                 // Their change events are still on the way, and a key may not be.
                 self.media.seekable = self.engine.property("seekable").as_deref() == Some("yes");
                 self.media.frame = self
@@ -1279,56 +1922,75 @@ impl App {
                     .map(f64::recip)
                     // Cover art plays at one frame a second or less.
                     .filter(|frame| *frame <= 0.25);
-                if let Some(length) = self.engine.property("duration").and_then(|d| d.parse().ok()) {
-                    self.media.duration = Some(length).filter(|d| *d > 0.0);
-                }
+                // No event tells that the length of the film before is gone.
+                let length = self.engine.property("duration").and_then(|d| d.parse().ok());
+                self.media.duration = length.filter(lasting);
                 self.skipped.iter_mut().for_each(|s| *s = false);
-                // Session captions arrive after mpv has selected embedded tracks.
-                let sid = self
-                    .ctx
-                    .options
-                    .iter()
-                    .find(|(k, _)| k == "sid")
-                    .map(|(_, v)| v)
-                    .or_else(|| self.settings.engine.options.get("sid"));
-                let primary = sid.is_none_or(|s| s == "auto");
-                for (i, s) in self.ctx.sub_files.clone().into_iter().enumerate() {
-                    let mode = if primary && i == 0 { "select" } else { "auto" };
-                    let mut args = vec!["sub-add".to_string(), s.path, mode.into()];
-                    if !s.title.is_empty() || !s.lang.is_empty() {
-                        args.push(if s.title.is_empty() {
-                            s.lang.clone()
-                        } else {
-                            s.title.clone()
-                        });
-                        args.push(s.lang.clone());
+                // The film does not wait for a server that keeps them.
+                let extras = self.rules.extras.clone();
+                for c in extras.into_iter().filter(|c| opening::network(&c.path)) {
+                    let args: Vec<&str> = c.add.iter().map(String::as_str).collect();
+                    if let Some(id) = self.send_cmd(&args) {
+                        self.captions_asked.push((id, c.name));
                     }
-                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    self.async_cmd(&refs);
                 }
                 true
             }
             EngineEvent::Restarted => {
+                self.media.landed(Instant::now());
                 PendingSeek::restarted(&mut self.ui.pending_seek);
+                let now = self.engine.property("time-pos").and_then(|t| t.parse().ok());
+                if let Some(t) = now {
+                    self.nav.lands(t);
+                }
+                // mpv stays in place when it knows of no line further back.
+                if let Some((_, from)) = self.replaying.take() {
+                    match now.filter(|t| *t < from - 0.1) {
+                        Some(t) => self.play_again(t),
+                        None => self.say(Tone::Info, UNREAD),
+                    }
+                }
                 true
             }
-            EngineEvent::EndFile(reason) => {
+            EngineEvent::EndFile(reason, item) => {
+                let place = self.place();
+                self.drop_clip(io);
+                // To mpv a stream that breaks off has come to its end.
+                let left = self.media.duration.zip(self.media.time).map(|(end, now)| end - now);
+                let early = matches!(reason, EndReason::Eof) && left.is_some_and(|left| left > EARLY);
+                let reason = match self.torn.take().filter(|_| early) {
+                    Some(why) => EndReason::Error(why),
+                    None => reason,
+                };
                 if let Some(store) = &mut self.ctx.store {
-                    let pos = if matches!(reason, EndReason::Eof) {
-                        None
-                    } else {
-                        self.media.time.or(store.left)
+                    let left = match reason {
+                        EndReason::Eof => Left::Seen,
+                        _ => Left::At(place),
                     };
-                    if store.finish(pos, &self.nav.marks, &self.nav.changed).is_err() {
+                    if store.finish(left, &self.nav.marks, &self.nav.changed).is_err() {
                         self.say(Tone::Error, "Cannot save local history");
                     }
                     self.media.time = None;
                 }
                 match reason {
-                    EndReason::Error(e) => {
-                        let msg = format!("Playback failed: {e}");
+                    EndReason::Error(e) | EndReason::NotOpened(e) => {
+                        let refused = self.refused.take();
+                        let why = refused.as_ref().map_or(e.as_str(), |_| "not a media file");
+                        self.media.failed.insert(item, why.into());
+                        // Among others the item needs its name: the next one is on the screen by now.
+                        let items = playlist::read(&self.engine).unwrap_or_default();
+                        let label = items.iter().find(|i| i.id == item).filter(|_| items.len() > 1);
+                        let msg = match (refused, label) {
+                            (Some(refused), _) => refused,
+                            (_, Some(Item { label, .. })) => format!("{label} did not play: {e}"),
+                            _ => format!("Playback failed: {e}"),
+                        };
                         self.last_error = Some(msg.clone());
                         self.say(Tone::Error, msg.clone());
+                        // The playlist has the reason.
+                        if let (Some(m), Some(item)) = (&mut self.ui.message, label) {
+                            m.short = Some(format!("{} did not play", item.label));
+                        }
                         if self.ctx.is_session() || !self.has_next() {
                             self.end.get_or_insert((EndKind::Error, Some(msg)));
                         }
@@ -1347,7 +2009,12 @@ impl App {
                     .auto_skip_seek
                     .take_if(|(want, _)| *want == id)
                     .map(|(_, kind)| kind);
+                let asked = self.captions_asked.iter().position(|(want, _)| *want == id);
+                let captions = asked.map(|i| self.captions_asked.swap_remove(i).1);
                 match (error, skip) {
+                    (Some(_), _) if captions.is_some() => {
+                        self.captions_failed(captions.unwrap_or_default());
+                    }
                     (Some(e), Some(kind)) => {
                         self.say(Tone::Error, format!("Could not skip {kind}: {e}"));
                     }
@@ -1360,8 +2027,14 @@ impl App {
                 true
             }
             EngineEvent::Log(line) => {
-                if line.contains("error") {
+                // A live stream says so when its renderer changes, and goes on.
+                let refused_seek = ["Cannot seek in this stream", "--force-seekable"];
+                if line.contains("error") && !refused_seek.iter().any(|s| line.contains(s)) {
                     self.last_error = Some(crate::text::redact(&line));
+                }
+                let broken = |from: &str| line.strip_prefix(from).filter(|_| opening::network(&self.media.path));
+                if let Some(why) = broken("[curl] error: ").or_else(|| broken("[ffmpeg] error: ")) {
+                    self.torn = Some(crate::text::redact(why));
                 }
                 false
             }
@@ -1377,6 +2050,26 @@ impl App {
 
     fn async_cmd(&mut self, args: &[&str]) {
         self.send_cmd(args);
+    }
+
+    fn captions_failed(&mut self, name: String) {
+        if !self.ctx.unopened.contains(&name) {
+            self.ctx.unopened.push(name);
+        }
+        if let Some(names) = self.unused() {
+            self.say(Tone::Error, names);
+        }
+    }
+
+    /// What the caller sent and the player does not use.
+    fn unused(&self) -> Option<String> {
+        let list = |what: &str, names: &[String]| (!names.is_empty()).then(|| format!("{what}: {}", names.join(", ")));
+        let lists = [
+            list("Tracks not opened", &self.ctx.unopened),
+            list("Left out from the caller", &self.ctx.ignored),
+        ];
+        let lists: Vec<String> = lists.into_iter().flatten().collect();
+        (!lists.is_empty()).then(|| lists.join(". "))
     }
 
     /// Queue a command; its id, or `None` when mpv refused it at once.
@@ -1422,6 +2115,7 @@ impl App {
         } else {
             (self.landing(SeekTarget::Absolute(target)), "absolute")
         };
+        self.replaying = None;
         let id = self.send_cmd(&["seek", &format!("{t:.3}"), mode])?;
         if let Some(from) = origin {
             self.nav.jumps.record(motion, from, t);
@@ -1435,28 +2129,40 @@ impl App {
         self.ctx.auto_skip.iter().any(|k| k == kind) || self.settings.playback.auto_skip.iter().any(|k| k == kind)
     }
 
-    fn dialogue(&mut self, query: String, browse: bool) {
+    fn dialogue(&mut self, then: Then) {
         self.dialogue = None;
         if !self.media.ready() {
             self.say(Tone::Info, "Waiting for media");
             return;
         }
-        let Some(source) = crate::dialogue::Source::selected(&self.engine) else {
-            self.say(Tone::Info, "Select a local text subtitle track");
+        let Some(source) = Source::of(&self.engine, then.slot()) else {
+            let none = self.offered(Slot::Subtitles).next().is_none();
+            let nothing = match self.chosen(Slot::Subtitles) {
+                _ if none => "No subtitles",
+                None => "No subtitles selected",
+                Some(_) => "Dialogue reads only local files",
+            };
+            self.say(Tone::Info, nothing);
             return;
         };
-        if self.nav.track.as_ref() == Some(&source) {
-            self.filter_dialogue(&query, browse);
-        } else {
-            let tx = self.previews.tx.clone();
-            let wake = move || drop(tx.send(AppEvent::DialogueRead));
-            match crate::dialogue::Load::start(source, query, browse, wake) {
-                Ok(job) => {
-                    self.dialogue = Some(job);
-                    self.say(Tone::Info, "Reading dialogue…");
-                }
-                Err(e) => self.say(Tone::Error, e),
+        match then {
+            _ if self.nav.track.as_ref() != Some(&source) => self.read_dialogue(source, then),
+            Then::Browse(query) => self.filter_dialogue(&query, true),
+            Then::Find(query) => self.filter_dialogue(&query, false),
+            Then::Replay { slot, lines, now } => self.replay_from(slot, lines, now),
+            Then::Clip(_) => {}
+        }
+    }
+
+    fn read_dialogue(&mut self, source: Source, then: Then) {
+        let tx = self.previews.tx.clone();
+        let wake = move || drop(tx.send(AppEvent::DialogueRead));
+        match crate::dialogue::Load::start(source, then, wake) {
+            Ok(job) => {
+                self.dialogue = Some(job);
+                self.say_on("Reading dialogue…".into());
             }
+            Err(e) => self.say(Tone::Error, e),
         }
     }
 
@@ -1486,7 +2192,11 @@ impl App {
 
     /// Whether the list still belongs to the track on screen.
     fn dialogue_is_current(&self) -> bool {
-        self.nav.track.is_some() && crate::dialogue::Source::selected(&self.engine) == self.nav.track
+        self.has_read(Slot::Subtitles)
+    }
+
+    fn has_read(&self, slot: Slot) -> bool {
+        self.nav.track.is_some() && Source::of(&self.engine, slot) == self.nav.track
     }
 
     fn jump_match(&mut self, backwards: bool) {
@@ -1573,82 +2283,216 @@ impl App {
         self.async_cmd(&["set", name, &value]);
     }
 
-    fn cycle_track(&mut self, kind: TrackKind) {
-        let tracks: Vec<&Track> = self.media.tracks.iter().filter(|t| t.kind == kind).collect();
-        if tracks.is_empty() {
-            self.say(
-                Tone::Info,
-                if kind == TrackKind::Audio {
-                    "No audio tracks"
-                } else {
-                    "No subtitles"
-                },
-            );
-            return;
-        }
-        let asked = self.asked(if kind == TrackKind::Audio { "aid" } else { "sid" });
-        let cur = match asked {
-            Some(id) => tracks.iter().position(|t| t.id == id as i64),
-            None => tracks.iter().position(|t| t.selected),
-        };
-        // Subtitles cycle through "off" after the last track.
-        let next = match (cur, kind) {
-            (Some(i), TrackKind::Sub) if i + 1 == tracks.len() => None,
-            (Some(i), _) => Some(tracks[(i + 1) % tracks.len()]),
-            (None, _) => Some(tracks[0]),
-        };
-        match next {
-            Some(t) => {
-                let label = t.label();
-                let id = t.id;
-                self.set_track(kind, Some(id));
-                self.say(
-                    Tone::Info,
-                    format!(
-                        "{} {label}",
-                        if kind == TrackKind::Audio { "Audio" } else { "Subtitles" }
-                    ),
-                );
-            }
-            None => {
-                self.set_track(kind, None);
-                self.say(Tone::Info, "Subtitles off");
-            }
+    /// The track in a slot, or the one asked for that mpv has yet to confirm.
+    fn chosen(&self, slot: Slot) -> Option<i64> {
+        match self.asked(slot.property()) {
+            Some(id) => Some(id as i64).filter(|id| *id != 0),
+            None => self.media.track(slot).map(|t| t.id),
         }
     }
 
-    fn pick_track(&mut self, kind: TrackKind, pick: &TrackPick) -> Result<(), String> {
-        match pick {
-            TrackPick::Next => {
-                self.cycle_track(kind);
-                Ok(())
-            }
-            TrackPick::Off => {
-                self.set_track(kind, None);
-                Ok(())
-            }
-            TrackPick::Id(id) => {
-                let found = self.media.tracks.iter().any(|t| t.kind == kind && t.id == *id);
-                if !found {
-                    return Err(format!("no track {id}"));
-                }
-                self.set_track(kind, Some(*id));
-                Ok(())
-            }
-            TrackPick::Lang(lang) => {
-                let id = self
-                    .media
-                    .tracks
-                    .iter()
-                    .find(|t| {
-                        t.kind == kind && (t.lang.eq_ignore_ascii_case(lang) || t.title.to_lowercase().contains(lang))
-                    })
-                    .map(|t| t.id)
-                    .ok_or_else(|| format!("no {lang} track"))?;
-                self.set_track(kind, Some(id));
-                Ok(())
-            }
+    /// Tracks a slot can take. mpv shows none in two slots.
+    fn offered(&self, slot: Slot) -> impl Iterator<Item = &Track> {
+        let first = (slot == Slot::Second).then(|| self.chosen(Slot::Subtitles)).flatten();
+        let tracks = self.media.tracks.iter();
+        tracks.filter(move |t| t.kind == slot.kind() && Some(t.id) != first)
+    }
+
+    fn cycle_track(&mut self, slot: Slot, forward: bool) {
+        let second = self.chosen(Slot::Second);
+        let taken = |t: &&Track| slot != Slot::Subtitles || Some(t.id) != second;
+        let mut choices: Vec<_> = self.offered(slot).filter(taken).map(|t| Some(t.id)).collect();
+        if choices.is_empty() {
+            let nothing = match slot {
+                Slot::Audio => "No audio tracks",
+                Slot::Subtitles if second.is_none() => "No subtitles",
+                Slot::Subtitles => "No other subtitles",
+                Slot::Second => "No other subtitles",
+            };
+            self.say(Tone::Info, nothing);
+            return;
         }
+        // Subtitles pass through "off" after the last track.
+        if slot != Slot::Audio {
+            choices.push(None);
+        }
+        let now = self.chosen(slot);
+        let next = match choices.iter().position(|c| *c == now) {
+            Some(i) if forward => choices[(i + 1) % choices.len()],
+            Some(i) => choices[(i + choices.len() - 1) % choices.len()],
+            None => choices[0],
+        };
+        let label = self
+            .media
+            .tracks
+            .iter()
+            .find(|t| t.kind == slot.kind() && Some(t.id) == next);
+        let label = label.map_or("off".into(), Track::label);
+        self.set_track(slot, next);
+        self.say(Tone::Info, format!("{} {label}", slot.name()));
+    }
+
+    /// The track a typed number or language means for a slot.
+    fn find_track(&self, slot: Slot, pick: &TrackPick) -> Result<Option<&Track>, String> {
+        // Of those that fit, one the slot can take, or else the one in the way.
+        let named = |fits: &dyn Fn(&Track) -> bool| {
+            let shown = || self.media.tracks.iter().find(|t| t.kind == slot.kind() && fits(t));
+            self.offered(slot).find(|t| fits(t)).ok_or_else(shown)
+        };
+        let found = match pick {
+            TrackPick::Next | TrackPick::Off => return Ok(None),
+            TrackPick::Id(id) => named(&|t| t.id == *id),
+            TrackPick::Lang(lang) => {
+                let same = |t: &Track| language(&t.lang).eq_ignore_ascii_case(language(lang));
+                named(&|t| same(t) || t.title.to_lowercase().contains(lang))
+            }
+        };
+        if let Err(Some(shown)) = found {
+            return Err(format!("{} is already shown", shown.label()));
+        }
+        found.ok().map(Some).ok_or_else(|| match pick {
+            TrackPick::Lang(lang) => format!("no {lang} track"),
+            TrackPick::Id(id) => format!("no track {id}"),
+            TrackPick::Next | TrackPick::Off => String::new(),
+        })
+    }
+
+    fn pick_track(&mut self, slot: Slot, pick: &TrackPick) -> Result<(), String> {
+        if *pick == TrackPick::Next {
+            self.cycle_track(slot, true);
+            return Ok(());
+        }
+        let id = self.find_track(slot, pick)?.map(|t| t.id);
+        self.set_track(slot, id);
+        Ok(())
+    }
+
+    /// Hear the line on the screen again, or the one before when that has only
+    /// begun. `lines` counts back from there.
+    fn replay(&mut self, lines: usize) {
+        if !self.media.can_seek() {
+            self.say(Tone::Info, self.cannot_seek());
+            return;
+        }
+        let slot = match (self.chosen(Slot::Subtitles), self.chosen(Slot::Second)) {
+            (Some(_), _) => Slot::Subtitles,
+            (None, Some(_)) => Slot::Second,
+            (None, None) => {
+                self.say(Tone::Info, "No subtitles selected");
+                return;
+            }
+        };
+        self.replay_from(slot, lines, self.cue_time());
+    }
+
+    /// `now` is when somebody asked, in the track's own clock.
+    fn replay_from(&mut self, slot: Slot, lines: usize, now: f64) {
+        let read;
+        let own = self.has_read(slot);
+        let known = if own {
+            &self.nav.transcript
+        } else {
+            let name = match slot {
+                Slot::Second => "secondary-sub-lines",
+                _ => "sub-lines",
+            };
+            let Some(text) = self.engine.property(name) else {
+                return self.replay_unseen(slot, lines, now);
+            };
+            read = Transcript::from_mpv(&text).unwrap_or_default();
+            &read
+        };
+        // mpv has a file beside the film as a whole, and a track inside it as
+        // far as the film has run.
+        let whole = own || self.media.track(slot).is_some_and(|t| t.external);
+        // It reads them where the film is, whatever delay they show with.
+        let from = if whole { f64::MIN } else { self.nav.heard.0 };
+        let beginning = known.first().filter(|t| whole && *t <= now);
+        if let Some(t) = known.back(now, lines, from).or(beginning) {
+            let t = (t + self.subtitle_delay()).max(0.0);
+            if self.move_to(t, Motion::Automatic, None).is_some() {
+                self.play_again(t);
+            }
+        } else if whole {
+            self.say(Tone::Info, "No line before this one");
+        } else if let Some(source) = Source::of(&self.engine, slot) {
+            self.read_dialogue(source, Then::Replay { slot, lines, now });
+        } else {
+            self.say(Tone::Info, UNREAD);
+        }
+    }
+
+    /// The same for lines that are pictures. mpv alone knows their times.
+    fn replay_unseen(&mut self, slot: Slot, lines: usize, now: f64) {
+        let (name, start) = match slot {
+            Slot::Second => ("secondary", "secondary-sub-start"),
+            _ => ("primary", "sub-start"),
+        };
+        let shown = self.engine.property(start).and_then(|t| t.parse::<f64>().ok());
+        // One that has only begun is not heard yet.
+        let begun = shown.is_some_and(|start| now - start < crate::cues::BEGUN);
+        let step = 1 - lines as i64 - i64::from(begun);
+        self.async_cmd(&["sub-seek", &step.to_string(), name]);
+        self.replaying = Some((Instant::now(), self.shown_time().unwrap_or_default()));
+    }
+
+    fn play_again(&mut self, from: f64) {
+        self.say(Tone::Info, format!("Again from {}", crate::text::clock(from)));
+        if self.media.paused {
+            self.set_prop("pause", "no".into());
+        }
+    }
+
+    /// Where `:w` would save the picture.
+    fn picture_file(&self, typed: &str, over: bool) -> Result<PathBuf, String> {
+        if self.media.width.is_none() || !self.media.ready() {
+            return Err("no picture to save".into());
+        }
+        self.new_file(Kind::Picture, typed, &[self.media.time.unwrap_or(0.0)], over)
+    }
+
+    /// Where something of the film is saved, named after it and its times.
+    fn new_file(&self, kind: Kind, typed: &str, times: &[f64], over: bool) -> Result<PathBuf, String> {
+        let file = Some(&self.media.path).filter(|p| **p != "-" && !p.contains("://"));
+        let stem = file.and_then(|p| Some(crate::text::to_path(p).file_stem()?.to_string_lossy().into_owned()));
+        let film = self.ctx.title.clone().or(stem).unwrap_or_else(|| self.display_title());
+        crate::save::target(kind, typed, &film, times, over, self.path_room())
+    }
+
+    /// How much of a path a message shows: there are words beside it.
+    fn path_room(&self) -> usize {
+        usize::from(self.ui.size.cols).saturating_sub(70).max(24)
+    }
+
+    fn save_picture(&mut self, typed: &str, over: bool, renderer: &Renderer) -> Result<(), String> {
+        let file = self.picture_file(typed, over)?;
+        let shown = |v: Option<f64>| v.unwrap_or_default();
+        let name = crate::save::shown(&file, self.path_room());
+        let (mut width, mut height) = render::still_size(shown(self.media.width), shown(self.media.height));
+        if self.media.turned {
+            std::mem::swap(&mut width, &mut height);
+        }
+        let tx = self.previews.tx.clone();
+        let wake = move || drop(tx.send(AppEvent::Saved));
+        let picture = Saving::picture(file, name, over, width, renderer.still((width, height)), wake);
+        let picture = picture.map_err(|e| e.to_string())?;
+        self.saving.push(picture);
+        self.say_saving();
+        Ok(())
+    }
+
+    /// Asked to leave with something still on its way.
+    fn wait_for_files(&mut self) {
+        if !std::mem::replace(&mut self.leaving, true) {
+            self.set_prop("pause", "yes".into());
+            self.say_saving();
+        }
+    }
+
+    /// Leave, the second time without waiting for anything.
+    fn quit(&mut self) {
+        self.hurried |= self.end.is_some();
+        self.end = Some((EndKind::Quit, None));
     }
 
     fn chapter_step(&mut self, forward: bool) {
@@ -1729,44 +2573,71 @@ impl App {
         s.origins.get(key).filter(|o| o.starts_with("profile ")).cloned()
     }
 
-    /// Write the current value of a setting to the settings file. False means
-    /// it lasts for this run: a caller session, a value a profile or the
-    /// command line decides, or a failed write.
-    fn save(&mut self, key: &str) -> bool {
+    /// Write the current value of a setting to the settings file. `None` means
+    /// it lasts for this run: a caller session, or a value a profile or the
+    /// command line decides. A write that fails is reported by `check_saved`.
+    fn save(&mut self, key: &'static str) -> Option<u64> {
         if self.ctx.is_session() {
-            return false;
+            return None;
         }
         if let Some(by) = self.controller(key) {
             self.say(Tone::Info, format!("For this run only: {by} sets {key}"));
-            return false;
+            return None;
         }
-        match config::save(self.config_file.as_deref(), key, config::saved(&self.settings, key)) {
-            Ok(()) => true,
-            Err(e) => {
-                self.say(Tone::Error, format!("Not saved: {e}"));
-                false
+        Some(self.saver.as_ref()?.set(key, config::saved(&self.settings, key)))
+    }
+
+    /// Hear what became of saved settings. `file_settings` follows the file and
+    /// not the wish, so a value that did not get there lasts for this run. True
+    /// when there was one.
+    fn check_saved(&mut self) -> bool {
+        let written = self.saver.as_ref().map(config::Saver::written).unwrap_or_default();
+        let mut failed = false;
+        for config::Written { key, id, error } in written {
+            let (heard, rest) = std::mem::take(&mut self.unconfirmed)
+                .into_iter()
+                .partition(|w: &Unconfirmed| w.key == key && w.id <= id);
+            self.unconfirmed = rest;
+            let Some(e) = error else {
+                if let Some(newest) = Vec::into_iter(heard).last() {
+                    (newest.apply)(&mut self.file_settings);
+                }
+                continue;
+            };
+            failed = true;
+            if key == "theme.name" {
+                let name = self.settings.theme.name.as_deref().unwrap_or("default");
+                self.overrides.push(theme_override(name));
+                self.theme_in_file = self.saved_theme();
             }
+            self.say(Tone::Error, format!("Not saved: {e}"));
+        }
+        failed
+    }
+
+    fn remember<T: Clone + 'static>(&mut self, key: &'static str, field: fn(&mut Settings) -> &mut T) {
+        if let Some(id) = self.save(key) {
+            let now = field(&mut self.settings).clone();
+            let apply = Box::new(move |s: &mut Settings| *field(s) = now);
+            self.unconfirmed.push(Unconfirmed { key, id, apply });
         }
     }
 
-    /// Save a setting and count it as the file's own, so reloading an
-    /// unchanged file keeps it.
-    fn remember<T: Clone>(&mut self, key: &str, field: fn(&mut Settings) -> &mut T) {
-        if self.save(key) {
-            let now = field(&mut self.settings).clone();
-            *field(&mut self.file_settings) = now;
-        }
+    /// The theme the file names. None when it cannot be read.
+    fn saved_theme(&self) -> Option<Option<String>> {
+        let own = config::load(self.profile_arg.as_deref(), &[], self.config_file.as_deref());
+        Some(own.ok()?.theme.name)
     }
 
     fn theme_choice(&self, index: usize) -> Result<(config::Theme, Vec<String>), String> {
         let mut overrides = self.overrides.clone();
         overrides.retain(|o| !o.starts_with("theme.name="));
         if index == 0 {
-            overrides.push("theme.name=default".into());
+            overrides.push(theme_override("default"));
             return Ok((config::Theme::default(), overrides));
         }
         let name = &self.ui.themes[index - 1];
-        overrides.push(format!("theme.name={}", toml::Value::String(name.clone())));
+        overrides.push(theme_override(name));
         let s = config::load(self.profile_arg.as_deref(), &overrides, self.config_file.as_deref())?;
         Ok((s.theme, overrides))
     }
@@ -1794,6 +2665,8 @@ impl App {
             return;
         }
         self.ui.prompt = None;
+        let soon = Instant::now() + Duration::from_secs(ERROR_SECS);
+        self.ui.message.take_if(|m| m.tone == Tone::Error && m.until <= soon);
         let cursor = ui::menu_rows(self, &kind)
             .iter()
             .position(|r| {
@@ -1828,6 +2701,8 @@ impl App {
     }
 
     pub fn run_action(&mut self, id: ActionId, io: &mut Io<'_>) {
+        // Somebody who goes on no longer waits for the line.
+        self.replaying = None;
         let prefix = self.nav.prefix.take();
         let count = match prefix {
             Some(Prefix::Count(n)) => Some(n),
@@ -1841,6 +2716,8 @@ impl App {
                 | ActionId::Precision
                 | ActionId::CycleAudio
                 | ActionId::CycleSub
+                | ActionId::CycleSecond
+                | ActionId::Replay
                 | ActionId::Frame
                 | ActionId::BackFrame
                 | ActionId::ChapterPrev
@@ -1885,8 +2762,10 @@ impl App {
             ActionId::VolumeUp => self.set_volume(self.volume() + p.volume_step * steps),
             ActionId::VolumeDown => self.set_volume(self.volume() - p.volume_step * steps),
             ActionId::Mute => self.async_cmd(&["cycle", "mute"]),
-            ActionId::CycleAudio => self.cycle_track(TrackKind::Audio),
-            ActionId::CycleSub => self.cycle_track(TrackKind::Sub),
+            ActionId::CycleAudio => self.cycle_track(Slot::Audio, true),
+            ActionId::CycleSub => self.cycle_track(Slot::Subtitles, true),
+            ActionId::CycleSecond => self.cycle_track(Slot::Second, true),
+            ActionId::Replay => self.replay(steps as usize),
             ActionId::SubDelayDown => self.set_sub_delay(self.subtitle_delay() - p.sub_delay_step * steps),
             ActionId::SubDelayUp => self.set_sub_delay(self.subtitle_delay() + p.sub_delay_step * steps),
             ActionId::UndoDelay => match self.ui.earlier_delays.pop() {
@@ -1960,11 +2839,18 @@ impl App {
                 }
             }
             ActionId::Loop => self.loop_point(),
+            ActionId::Clip => {
+                if let Err(e) = self.open_clip(String::new(), false, io) {
+                    let mut e = e;
+                    e[..1].make_ascii_uppercase();
+                    self.say(Tone::Info, e);
+                }
+            }
             ActionId::Dialogue => {
                 if self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue) {
                     self.ui.menus.pop();
                 } else {
-                    self.dialogue(String::new(), true);
+                    self.dialogue(Then::Browse(String::new()));
                 }
             }
             ActionId::MatchNext | ActionId::MatchPrev => self.jump_match(id == ActionId::MatchPrev),
@@ -1992,9 +2878,7 @@ impl App {
                     self.ui.reveal_until = None;
                 }
             }
-            ActionId::Quit => {
-                self.end = Some((EndKind::Quit, None));
-            }
+            ActionId::Quit => self.quit(),
         }
         self.reveal();
     }
@@ -2020,15 +2904,20 @@ impl App {
         if !done {
             return;
         }
-        let kind = match property {
+        let slot = match property {
             "sub-delay" => return self.media.sub_delay = v,
             "volume" => return self.media.volume = v,
             "speed" => return self.media.speed = v,
-            "aid" => TrackKind::Audio,
-            _ => TrackKind::Sub,
+            "aid" => Slot::Audio,
+            "sid" => Slot::Subtitles,
+            _ => Slot::Second,
         };
-        for track in self.media.tracks.iter_mut().filter(|t| t.kind == kind) {
-            track.selected = track.id == v as i64;
+        for track in self.media.tracks.iter_mut().filter(|t| t.kind == slot.kind()) {
+            if track.id == v as i64 {
+                track.slot = Some(slot);
+            } else if track.slot == Some(slot) {
+                track.slot = None;
+            }
         }
     }
 
@@ -2050,16 +2939,28 @@ impl App {
     }
 
     /// Select a track, or none.
-    fn set_track(&mut self, kind: TrackKind, id: Option<i64>) {
-        let property = if kind == TrackKind::Audio { "aid" } else { "sid" };
+    fn set_track(&mut self, slot: Slot, id: Option<i64>) {
+        // mpv refuses a track that shows in the other place already.
+        if slot == Slot::Subtitles && id.is_some() && id == self.chosen(Slot::Second) {
+            self.set_track(Slot::Second, None);
+        }
+        if slot == Slot::Second && id.is_some() {
+            self.delay_second(self.subtitle_delay());
+        }
         let text = id.map_or("no".into(), |id| id.to_string());
-        self.ask(property, id.unwrap_or(0) as f64, &text);
+        self.ask(slot.property(), id.unwrap_or(0) as f64, &text);
+    }
+
+    /// mpv keeps one delay for each slot. Here it belongs to the film.
+    fn delay_second(&mut self, v: f64) {
+        self.async_cmd(&["set", "secondary-sub-delay", &format!("{v:.3}")]);
     }
 
     fn set_sub_delay(&mut self, v: f64) {
         let v = (v * 1000.0).round() / 1000.0;
         let before = self.subtitle_delay();
         if self.ask("sub-delay", v, &format!("{v:.3}")) {
+            self.delay_second(v);
             self.ui.earlier_delays.push(before);
             self.say(Tone::Info, format!("Subtitle delay {v:+.3} s"));
         }
@@ -2077,8 +2978,17 @@ impl App {
         self.preview_command(command::resolve(line, &self.settings.aliases)?)
     }
 
+    /// What a command that changes a value starts from.
+    pub fn now_at(&self, command: &str) -> String {
+        match command {
+            "volume" => format!("   now {:.0}%", self.volume()),
+            "speed" => format!("   now {:.2}×", self.speed()),
+            "sub-delay" => format!("   now {}", crate::text::seconds(self.subtitle_delay())),
+            _ => String::new(),
+        }
+    }
+
     fn preview_command(&self, cmd: Command) -> Result<(String, Option<f64>), String> {
-        let is_audio = matches!(cmd, Command::Audio(_));
         let now = self.shown_time().unwrap_or(0.0);
         Ok(match cmd {
             Command::Seek(t) => {
@@ -2109,33 +3019,21 @@ impl App {
                     Some(ch.time),
                 )
             }
-            Command::Audio(p) | Command::Sub(p) => {
-                let kind = if is_audio { TrackKind::Audio } else { TrackKind::Sub };
-                match p {
-                    TrackPick::Off => ("off".into(), None),
-                    TrackPick::Next => ("next track".into(), None),
-                    TrackPick::Id(id) => {
-                        let t = self
-                            .media
-                            .tracks
-                            .iter()
-                            .find(|t| t.kind == kind && t.id == id)
-                            .ok_or("no such track")?;
-                        (t.label(), None)
-                    }
-                    TrackPick::Lang(l) => {
-                        let t = self
-                            .media
-                            .tracks
-                            .iter()
-                            .find(|t| {
-                                t.kind == kind
-                                    && (t.lang.eq_ignore_ascii_case(&l) || t.title.to_lowercase().contains(&l))
-                            })
-                            .ok_or_else(|| format!("no {l} track"))?;
-                        (t.label(), None)
-                    }
+            Command::Track(slot, pick) => {
+                let track = self.find_track(slot, &pick)?;
+                let next = if pick == TrackPick::Next { "next track" } else { "off" };
+                (track.map_or(next.into(), Track::label), None)
+            }
+            Command::Write(name, over) => {
+                let file = self.picture_file(&name, over)?;
+                (format!("save {}", crate::save::shown(&file, self.path_room())), None)
+            }
+            Command::Clip(name, over) => {
+                self.can_clip()?;
+                if !name.is_empty() {
+                    self.new_file(Kind::Clip, &name, &[], over)?;
                 }
+                ("cut a clip".into(), None)
             }
             Command::Profile(name) => (format!("profile {name}"), None),
             Command::Episode(ep) if !self.ctx.is_session() => {
@@ -2187,7 +3085,7 @@ impl App {
             return;
         }
         if self.ui.searching && !ed.text.trim().is_empty() {
-            self.dialogue(ed.text, false);
+            self.dialogue(Then::Find(ed.text));
             return;
         }
         if ed.text.trim().is_empty() {
@@ -2205,10 +3103,12 @@ impl App {
     }
 
     fn execute(&mut self, cmd: Command, target: Option<f64>, io: &mut Io<'_>) {
+        let saves = matches!(cmd, Command::Write(..) | Command::Clip(..));
+        let wrong = |e: String| if saves { format!("Not saved: {e}") } else { e };
         let preview = match self.preview_command(cmd.clone()) {
             Ok((_, t)) => t,
             Err(e) => {
-                self.say(Tone::Error, e);
+                self.say(Tone::Error, wrong(e));
                 return;
             }
         };
@@ -2241,8 +3141,9 @@ impl App {
                 }
                 Ok(())
             }
-            Command::Audio(p) => self.pick_track(TrackKind::Audio, &p),
-            Command::Sub(p) => self.pick_track(TrackKind::Sub, &p),
+            Command::Track(slot, pick) => self.pick_track(slot, &pick),
+            Command::Write(name, over) => self.save_picture(&name, over, io.renderer),
+            Command::Clip(name, over) => self.open_clip(name, over, io),
             Command::Mute => {
                 self.run_action(ActionId::Mute, io);
                 Ok(())
@@ -2294,15 +3195,23 @@ impl App {
                 Ok(())
             }
             Command::Quit => {
-                self.end = Some((EndKind::Quit, None));
+                self.quit();
                 Ok(())
             }
         };
         if let Err(e) = result {
-            self.say(Tone::Error, e);
+            self.say(Tone::Error, wrong(e));
         } else if !matches!(repeat, Command::Quit) {
             self.ui.last_command = Some(repeat);
         }
+    }
+
+    /// The value of a setting, or what the player would have started with.
+    fn option_or_default(&self, name: &str, value: Option<String>) -> String {
+        value
+            .or_else(|| self.settings.engine.options.get(name).cloned())
+            .or_else(|| self.engine.property(&format!("option-info/{name}/default-value")))
+            .unwrap_or_default()
     }
 
     /// Re-read settings. A broken file leaves the working settings in place.
@@ -2313,13 +3222,10 @@ impl App {
             if value == was || self.ctx.options.iter().any(|(k, _)| k == name) {
                 continue;
             }
-            // Back to what the player would have started with.
-            let value = value
-                .or_else(|| self.settings.engine.options.get(name).cloned())
-                .or_else(|| self.engine.property(&format!("option-info/{name}/default-value")))
-                .unwrap_or_default();
+            let value = self.option_or_default(name, value);
             match name {
                 "volume" => self.set_volume(value.parse().unwrap_or(100.0)),
+                "sub-scale" if !self.caption_size_given() => self.fit_captions(),
                 _ => self.set_prop(name, value),
             }
             if name == "sub-pos" {
@@ -2327,20 +3233,20 @@ impl App {
                 self.ui.subtitle_position = u32::MAX;
             }
         }
-        for (kind, was, now) in [
+        for (slot, was, now) in [
             (
-                TrackKind::Audio,
+                Slot::Audio,
                 &before.playback.audio_lang,
                 self.settings.playback.audio_lang.clone(),
             ),
             (
-                TrackKind::Sub,
+                Slot::Subtitles,
                 &before.playback.sub_lang,
                 self.settings.playback.sub_lang.clone(),
             ),
         ] {
             if *was != now && !now.is_empty() {
-                let _ = self.pick_track(kind, &TrackPick::Lang(now));
+                let _ = self.pick_track(slot, &TrackPick::Lang(now));
             }
         }
         let full = self.settings.ui.full_terminal;
@@ -2348,12 +3254,27 @@ impl App {
             self.toggle_full(io);
         }
         if !self.settings.ui.thumbnails {
-            self.previews.worker = None;
+            self.previews.close();
         }
+    }
+
+    fn no_theme(&self) -> Option<String> {
+        let name = self.settings.missing_theme.as_ref()?;
+        Some(format!("No theme named {name:?}; these are the default colours"))
     }
 
     fn reload(&mut self, profile: Option<String>, io: &mut Io<'_>) {
         let profile = profile.or_else(|| self.profile_arg.clone());
+        if let Some(saver) = &self.saver {
+            saver.flush();
+        }
+        let unsaved = self.check_saved();
+        // One the file did not take stays until somebody writes another there.
+        let now = self.saved_theme();
+        if self.theme_in_file.is_some() && now.is_some() && now != self.theme_in_file {
+            self.theme_in_file = None;
+            self.overrides.retain(|o| !o.starts_with("theme.name="));
+        }
         match config::load(profile.as_deref(), &self.overrides, self.config_file.as_deref()) {
             Ok(mut s) => {
                 let engine_changed = s.engine != self.settings.engine;
@@ -2368,7 +3289,11 @@ impl App {
                 } else {
                     ""
                 };
-                self.say(Tone::Info, format!("Settings reloaded{note}"));
+                // What went wrong a moment ago stays on the screen.
+                if !unsaved {
+                    let done = self.no_theme().unwrap_or_else(|| "Settings reloaded".into());
+                    self.say(Tone::Info, format!("{done}{note}"));
+                }
             }
             Err(e) => self.say(Tone::Error, format!("Kept the previous settings: {e}")),
         }
@@ -2387,6 +3312,7 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && k.code == KeyCode::Char('c') {
             self.end = Some((EndKind::Quit, None));
+            self.hurried = true;
             return;
         }
         if ctrl && k.code == KeyCode::Char('z') {
@@ -2402,9 +3328,13 @@ impl App {
             }
             return;
         }
+        if self.ui.clip.is_some() {
+            return self.clip_key(k, io);
+        }
         if let Some(mut p) = self.ui.precision {
             let duration = self.media.duration.unwrap_or_default();
-            let cell = duration / p.zoom / f64::from(self.ui.size.cols.saturating_sub(3).max(1));
+            let width = self.ui.layout.bar.map_or(self.ui.size.cols, |bar| bar.width);
+            let cell = crate::timeline::time_at(1, width.into(), duration / p.zoom);
             self.ui.message = None;
             match k.code {
                 KeyCode::Esc => return self.close_precision(io),
@@ -2441,7 +3371,15 @@ impl App {
             self.ui.precision = Some(p);
             return;
         }
-        if self.dialogue.is_some() {
+        // Read by now: what the key brings must not look like the cause.
+        let read = Instant::now() + Duration::from_secs(ERROR_SECS - 1);
+        self.ui.message.take_if(|m| m.tone == Tone::Error && m.until < read);
+        if let Some(job) = &self.dialogue {
+            let action = key_name(&k).and_then(|name| self.settings.keys.get(&name));
+            // The line is on its way.
+            if action == Some(ActionId::Replay) && matches!(job.then, Then::Replay { .. }) {
+                return;
+            }
             self.dialogue = None;
             self.ui.message = None;
             if k.code == KeyCode::Esc {
@@ -2687,6 +3625,8 @@ impl App {
                     self.ui.menus.pop();
                 }
             }
+            // It takes back the offer below, and the list stays.
+            KeyCode::Esc if menu.shift.is_some() => {}
             KeyCode::Esc | KeyCode::Backspace => {
                 self.ui.menus.pop();
             }
@@ -2765,13 +3705,12 @@ impl App {
         let up = dir >= 0;
         match r.action.clone() {
             ui::RowAction::None => {}
-            ui::RowAction::Track(kind, id) => {
-                self.set_track(kind, id);
-            }
+            ui::RowAction::Track(slot, id) => self.set_track(slot, id),
+            ui::RowAction::Second => self.cycle_track(Slot::Second, up),
             ui::RowAction::SubScale => {
                 let v = self.settings.subtitles.scale + if up { 0.1 } else { -0.1 };
                 self.settings.subtitles.scale = (v.clamp(0.3, 3.0) * 10.0).round() / 10.0;
-                self.set_prop("sub-scale", format!("{:.1}", self.settings.subtitles.scale));
+                self.fit_captions();
                 self.remember("subtitles.scale", |s| &mut s.subtitles.scale);
             }
             ui::RowAction::SubPos => {
@@ -2801,13 +3740,13 @@ impl App {
                 let s = self.settings.playback.speed_step;
                 self.set_speed(self.speed() + if up { s } else { -s });
             }
-            ui::RowAction::Language(kind) => {
+            ui::RowAction::Language(slot) => {
                 // Cycle the preferred language through those on offer.
                 let mut langs: Vec<String> = self
                     .media
                     .tracks
                     .iter()
-                    .filter(|t| t.kind == kind && !t.lang.is_empty())
+                    .filter(|t| t.kind == slot.kind() && !t.lang.is_empty())
                     .map(|t| t.lang.clone())
                     .collect();
                 langs.dedup();
@@ -2816,18 +3755,22 @@ impl App {
                 if langs.len() == 1 {
                     self.say(Tone::Info, "No tagged languages");
                 } else {
-                    let field = if kind == TrackKind::Audio {
+                    let field = if slot == Slot::Audio {
                         &mut self.settings.playback.audio_lang
                     } else {
                         &mut self.settings.playback.sub_lang
                     };
-                    let pos = langs.iter().position(|l| l == field).map(|p| p + 1).unwrap_or(0) % langs.len();
+                    let next = if up { 1 } else { langs.len() - 1 };
+                    let pos = langs
+                        .iter()
+                        .position(|l| l == field)
+                        .map_or(0, |p| (p + next) % langs.len());
                     *field = langs[pos].clone();
                     let value = field.clone();
                     if !value.is_empty() {
-                        let _ = self.pick_track(kind, &TrackPick::Lang(value.clone()));
+                        let _ = self.pick_track(slot, &TrackPick::Lang(value.clone()));
                     }
-                    if kind == TrackKind::Audio {
+                    if slot == Slot::Audio {
                         self.set_prop("alang", value);
                         self.remember("playback.audio_lang", |s| &mut s.playback.audio_lang);
                     } else {
@@ -2869,7 +3812,7 @@ impl App {
                     self.ui.menus.pop();
                     // A saved pick lives in the file; any other stays an
                     // override so that reloading keeps it for the run.
-                    if self.save("theme.name") {
+                    if self.save("theme.name").is_some() {
                         self.overrides.retain(|o| !o.starts_with("theme.name="));
                     } else {
                         self.overrides = overrides;
@@ -2885,17 +3828,16 @@ impl App {
                 self.remember("ui.glyphs", |s| &mut s.ui.glyphs);
             }
             ui::RowAction::Controls => {
-                self.settings.ui.controls = match self.settings.ui.controls {
-                    Controls::OnInput => Controls::Always,
-                    Controls::Always => Controls::Hidden,
-                    Controls::Hidden => Controls::OnInput,
-                };
+                let all = [Controls::OnInput, Controls::Always, Controls::Hidden];
+                let next = if up { 1 } else { all.len() - 1 };
+                let at = all.iter().position(|c| *c == self.settings.ui.controls);
+                self.settings.ui.controls = all[(at.unwrap_or(0) + next) % all.len()];
                 self.remember("ui.controls", |s| &mut s.ui.controls);
             }
             ui::RowAction::Thumbnails => {
                 self.settings.ui.thumbnails = !self.settings.ui.thumbnails;
                 if !self.settings.ui.thumbnails {
-                    self.previews.worker = None;
+                    self.previews.close();
                 }
                 self.remember("ui.thumbnails", |s| &mut s.ui.thumbnails);
             }
@@ -2916,7 +3858,11 @@ impl App {
     fn suspend(&mut self, io: &mut Io<'_>) {
         let was_paused = self.media.paused;
         let _ = self.engine.command(&["set", "pause", "yes"]);
-        let left = io.writer.hold(true) && io.session.suspend().is_ok();
+        let written = io.writer.hold();
+        if written {
+            io.writer.settle(io.tty);
+        }
+        let left = written && io.session.suspend().is_ok();
         if left {
             let mut asked;
             loop {
@@ -2944,7 +3890,8 @@ impl App {
         } else {
             self.say(Tone::Error, "The terminal is not taking output");
         }
-        io.writer.hold(false);
+        io.writer.release();
+        self.redraw_clip();
         io.renderer.redraw();
         if !was_paused {
             let _ = self.engine.command(&["set", "pause", "no"]);
@@ -2965,6 +3912,9 @@ impl App {
         if !self.settings.ui.mouse {
             return false;
         }
+        if self.ui.clip.is_some() {
+            return self.clip_mouse(m);
+        }
         if self.ui.precision.is_some() {
             if matches!(m.kind, MouseEventKind::Moved) {
                 return false;
@@ -2974,6 +3924,10 @@ impl App {
         }
         if !matches!(m.kind, MouseEventKind::Moved) {
             self.nav.prefix = None;
+            // Like a key it ends the wait for a line.
+            if !matches!(m.kind, MouseEventKind::Up(_)) && self.dialogue.take().is_some() {
+                self.ui.message = None;
+            }
         }
         let (col, row) = (m.column, m.row);
         let was_visible = self.controls_visible(Instant::now());
@@ -3012,7 +3966,7 @@ impl App {
                     Some(Hit::MenuBack) => {
                         self.ui.menus.pop();
                     }
-                    Some(Hit::Panel) => {}
+                    Some(Hit::Panel | Hit::ClipEnd(_) | Hit::ClipStrip) => {}
                     Some(Hit::Video) | None => {
                         if !self.ui.menus.is_empty() || self.ui.prompt.is_some() {
                             self.ui.menus.clear();
@@ -3045,6 +3999,7 @@ impl App {
                             .and_then(|s| s.last_sent)
                             .is_none_or(|l| now.duration_since(l) > Duration::from_millis(90));
                         if send {
+                            self.replaying = None;
                             self.async_cmd(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
                         }
                         let last_sent = if send {
@@ -3105,15 +4060,14 @@ impl App {
                 // Quantize so small moves reuse the picture in flight.
                 let dur = self.media.duration.unwrap_or(1.0);
                 let q = (dur / 400.0).max(1.0);
-                let exact = self.ui.precision.is_some();
                 let t = self.ui.precision.map_or_else(|| (t / q).round() * q, |p| p.cursor);
-                let asked = self.ui.thumb_asked.map(|a| a.0);
-                if asked != Some(t) {
-                    let (w, h) = ui::thumb_size(self);
-                    let Some(thumbs) = self.preview_worker() else { return };
-                    thumbs.request(t, w, h, exact);
-                    self.ui.thumb_asked = Some((t, Instant::now()));
+                // The picture goes along with the pointer until the next one
+                // is there. One from too far away would show another scene.
+                if self.ui.thumb_shown.is_some_and(|(shown, _)| self.far(t, shown)) {
+                    self.ui.thumb_shown = None;
+                    io.writer.remove(&[render::THUMB_ID]);
                 }
+                self.ask_preview(t);
             }
             None => {
                 let requested = self.ui.thumb_asked.take();
@@ -3122,28 +4076,102 @@ impl App {
                     if let Some(w) = &self.previews.worker {
                         w.cancel();
                     }
-                    let mut out = Vec::new();
-                    kitty::delete_image(&mut out, render::THUMB_ID);
-                    let _ = io.writer.sender().send(Out::Text(out));
+                    io.writer.remove(&[render::THUMB_ID]);
                 }
             }
+        }
+    }
+
+    /// Whether two times lie further apart on the timeline than half a preview.
+    fn far(&self, a: f64, b: f64) -> bool {
+        let film = self.media.duration.unwrap_or(1.0);
+        let width = f64::from(ui::thumb_size(self).0) / f64::from(self.ui.size.cell_w());
+        let span = self.ui.precision.map_or(film, |p| p.window(film).1);
+        let bar = self.ui.layout.bar.map_or(1.0, |bar| f64::from(bar.width));
+        (a - b).abs() / span * bar > width / 2.0
+    }
+
+    /// Bring the preview to the cursor.
+    fn follow_cursor(&mut self, io: &mut Io<'_>) {
+        let (width, height) = ui::thumb_size(self);
+        let place = ui::thumb_place(self, width, height);
+        if let (Some((_, at)), Some(place)) = (&mut self.ui.thumb_shown, place)
+            && *at != place
+        {
+            *at = place;
+            io.writer.place(render::THUMB_ID, place, THUMB_Z);
+        }
+    }
+
+    /// Ask once for the picture at `time`, in the shape the film has now.
+    fn ask_preview(&mut self, time: f64) {
+        let size = ui::thumb_size(self);
+        if self.ui.thumb_asked == Some((time, size)) {
+            return;
+        }
+        let exact = self.ui.precision.is_some();
+        let Some(thumbs) = self.preview_worker() else { return };
+        thumbs.request(Ask {
+            time,
+            size,
+            exact,
+            what: What::Preview,
+        });
+        self.ui.thumb_asked = Some((time, size));
+        self.survey();
+    }
+
+    /// Learn the colours of the whole film, once. Over a network it would be
+    /// fetched for it, so there only the previews teach them.
+    fn survey(&mut self) {
+        if self.previews.surveyed {
+            return;
+        }
+        // A list on this machine may name a film that is not.
+        let read = |name: &str| self.engine.property(name).unwrap_or_default();
+        let listed = ["hls", "dash", "concat"]
+            .iter()
+            .any(|list| read("file-format").contains(list));
+        let far = listed || read("demuxer-via-network") == "yes" || read("current-demuxer") == "timeline";
+        let p = &mut self.previews;
+        if far || !crate::text::to_path(&p.source).is_file() {
+            return;
+        }
+        if let (Some(worker), Some(duration)) = (&p.worker, self.media.duration) {
+            let look = |time| Ask {
+                time,
+                size: (32, 18),
+                exact: false,
+                what: What::Colour,
+            };
+            worker.look(crate::wave::moments(duration).into_iter().map(look).collect());
+            p.surveyed = true;
         }
     }
 
     /// The decoder for the item playing now, started on demand.
     fn preview_worker(&mut self) -> Option<&Thumbnailer> {
         let path = self.media.path.clone();
-        if path.is_empty() || path == "-" || path.starts_with("fd://") {
+        // An item that is still opening may yet be refused.
+        if !self.media.ready() || path.is_empty() || path == "-" || path.starts_with("fd://") {
             return None;
         }
         if self.previews.worker.is_none() || self.previews.source != path {
-            self.previews.worker = None;
-            let p = &self.previews;
-            let w = Thumbnailer::spawn(path.clone(), p.options.clone(), self.ctx.headers.clone(), p.tx.clone()).ok()?;
-            self.previews.worker = Some(w);
+            self.previews.close();
+            self.previews.worker = Some(self.decoder(false)?);
             self.previews.source = path;
+            self.previews.colours = Default::default();
+            self.previews.surveyed = false;
         }
         self.previews.worker.as_ref()
+    }
+
+    fn decoder(&self, fine: bool) -> Option<Thumbnailer> {
+        let path = self.media.path.clone();
+        let rules = self.rules.again(&self.engine, &path)?;
+        let p = &self.previews;
+        let (options, headers) = (p.options.clone(), self.ctx.headers.clone());
+        Thumbnailer::spawn(path, options, headers, rules, fine, p.tx.clone()).ok()
     }
 
     fn show_thumb(&mut self, t: Thumb, io: &mut Io<'_>) {
@@ -3151,20 +4179,33 @@ impl App {
         if t.source != self.previews.source {
             return;
         }
-        let Some((asked, _)) = self.ui.thumb_asked else { return };
-        if (asked - t.time).abs() > 0.01 {
-            return;
-        }
-        let Some(place) = ui::thumb_place(self, t.width, t.height) else {
+        let Ask {
+            time,
+            size: (width, height),
+            ..
+        } = t.ask;
+        self.previews.colours.learn(time, t.colour);
+        let Some((asked, size)) = self.ui.thumb_asked else {
             return;
         };
-        self.ui.thumb_shown = Some(t.time);
+        if size != t.ask.size || t.ask.what != What::Preview || self.far(asked, time) {
+            return;
+        }
+        // It can be there before the first draw with the cursor in it.
+        if self.ui.layout.hover_tip.is_none() {
+            self.relayout(Instant::now());
+        }
+        let Some(place) = ui::thumb_place(self, width, height) else {
+            return;
+        };
+        self.ui.thumb_shown = Some((time, place));
         let frame = Frame {
-            width: t.width,
-            height: t.height,
+            width,
+            height,
             pixels: FramePixels::Bytes(t.pixels),
             place,
-            z: 10,
+            stretch: None,
+            z: THUMB_Z,
             image_id: render::THUMB_ID,
             transient: self.ui.screen.transient,
         };
@@ -3189,6 +4230,7 @@ impl App {
             if s != self.ui.size {
                 self.ui.hover = None;
                 self.update_thumb(None, 0, io);
+                self.redraw_clip();
             }
             self.ui.size = s;
         }
@@ -3198,15 +4240,52 @@ impl App {
 
     fn update_target(&self, io: &mut Io<'_>) {
         let v = self.ui.layout.video_px;
+        let hidden = self.ui.clip.as_ref().is_some_and(|clip| !clip.playing);
+        io.writer.film(!hidden);
         io.renderer.set_target(Target {
             width: v.2,
             height: v.3,
             place: ui::pixel_place(self.ui.size, v.0, v.1),
-            visible: v.2 > 0 && v.3 > 0,
+            cell: (self.ui.size.cell_w(), self.ui.size.cell_h()),
+            visible: !hidden && v.2 > 0 && v.3 > 0,
         });
     }
 
-    fn draw(&mut self, io: &mut Io<'_>) -> anyhow::Result<()> {
+    /// Whether an mpv option decides how large the captions are.
+    fn caption_size_given(&self) -> bool {
+        ["sub-scale", "sub-font-size"].iter().any(|name| {
+            self.settings.engine.options.contains_key(*name) || self.ctx.options.iter().any(|(key, _)| key == name)
+        })
+    }
+
+    /// Captions shrink with the picture. Where they would end up smaller than
+    /// the text around it, or too coarse to read on a slow link, they grow.
+    /// What the settings say counts from there.
+    fn fit_captions(&mut self) {
+        // mpv draws a line 38 units high where the picture has 720.
+        let line = |height: u32| 38.0 * f64::from(height) / 720.0;
+        let (shown, sent) = (
+            self.ui.layout.video_px.3,
+            self.renderer_stats.size.load(Ordering::Relaxed) as u32,
+        );
+        let cell = 1.25 * f64::from(self.ui.size.cell_h());
+        let mut grown: f64 = 1.0;
+        if !self.caption_size_given() {
+            for (least, height) in [(cell, shown), (16.0, sent)] {
+                if height > 0 {
+                    grown = grown.max(least / line(height));
+                }
+            }
+        }
+        let scale = (self.settings.subtitles.scale * grown.min(3.0) * 100.0).round() / 100.0;
+        if scale != self.ui.caption_scale {
+            self.ui.caption_scale = scale;
+            self.set_prop("sub-scale", format!("{scale}"));
+        }
+    }
+
+    /// Returns whether the wave on the timeline is still moving.
+    fn draw(&mut self, io: &mut Io<'_>) -> anyhow::Result<bool> {
         let now = Instant::now();
         // A preview belongs to the visible timeline; it goes when that hides.
         if !self.controls_visible(now) || self.ui.prompt.is_some() || !self.ui.menus.is_empty() {
@@ -3220,42 +4299,85 @@ impl App {
             .as_ref()
             .filter(|_| !self.ui.searching)
             .and_then(|ed| Some((ed.text.clone(), self.preview(&ed.text).ok()?.1?)));
-        if let (Some(p), Some(d)) = (self.ui.precision, self.media.duration) {
-            let (start, span) = p.window(d);
-            self.ui.hover = Some((
-                1 + crate::timeline::column_at(p.cursor - start, self.ui.size.cols.saturating_sub(2).into(), span)
-                    as u16,
-                self.ui.size.rows.saturating_sub(3),
-            ));
-        }
         self.relayout(now);
-        if self.ui.precision.is_some()
-            && let Some((col, _)) = self.ui.hover
-        {
-            self.update_thumb(self.ui.layout.bar.map(|_| Hit::Timeline).as_ref(), col, io);
+        if self.settle_clip(io) {
+            self.relayout(now);
         }
+        if self.ui.precision.is_some() {
+            let before = self.ui.thumb_asked.is_some();
+            self.update_thumb(self.ui.layout.bar.map(|_| Hit::Timeline).as_ref(), 0, io);
+            // The captions make room for the preview from its first moment on.
+            if self.ui.thumb_asked.is_some() != before {
+                self.relayout(now);
+            }
+        }
+        let moves = self.settings.ui.glyphs == config::Glyphs::Unicode && !self.ui.no_color && {
+            let (bar, cursor) = (self.ui.layout.bar, self.ui.layout.cursor);
+            let before = self.ui.wave.at_rest();
+            let moves = self.ui.wave.step(bar.map_or(0, |bar| bar.width.into()), cursor, now);
+            if moves || !before {
+                self.relayout(now);
+            }
+            moves
+        };
+        self.fit_captions();
         // Respect explicit placement and authored ASS styling. Move only
         // default text captions, without changing the video viewport.
         if self.settings.subtitles.position.is_none()
             && !self.settings.engine.options.contains_key("sub-pos")
             && !self.ctx.options.iter().any(|(key, _)| key == "sub-pos")
         {
-            let position = self.ui.layout.subtitle_position();
+            // Its lines keep off the lower edge, by about 5 percent of the
+            // height at their usual size. Pictures of lines may go down to it.
+            let margin = "sub-margin-y";
+            let own = self.settings.engine.options.contains_key(margin)
+                || self.ctx.options.iter().any(|(key, _)| key == margin);
+            let pictures = self.media.track(Slot::Subtitles).is_some_and(Track::pictures);
+            let free = if own || pictures {
+                0.0
+            } else {
+                4.0 * self.ui.caption_scale.min(1.0)
+            };
+            let position = self.ui.layout.subtitle_position(free as u32);
             if position != self.ui.subtitle_position {
                 self.ui.subtitle_position = position;
                 self.set_prop("sub-pos", position.to_string());
             }
         }
         self.update_target(io);
+        self.follow_cursor(io);
         let app = &*self;
         io.terminal.draw(|f| ui::draw(f, app, &app.ui.layout))?;
-        Ok(())
+        Ok(moves)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_is_what_takes_longer_than_half_a_second() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut m = Media::default();
+        assert!(m.waiting(at(0)), "nothing is open yet");
+        m.loaded = true;
+        assert!(!m.waiting(at(0)));
+        // A held key: one seek after another, each with its picture.
+        m.seeking = Some(at(0));
+        for landed in [300, 600, 900, 1200] {
+            assert!(!m.waiting(at(landed)), "at {landed}");
+            m.landed(at(landed));
+        }
+        assert!(m.waiting(at(1700)));
+        m.seeking = None;
+        m.landed(at(1800));
+        assert!(m.seeking.is_none() && !m.waiting(at(5000)));
+        // The next item of a list.
+        m.opening = Some(at(6000));
+        assert!(!m.waiting(at(6400)) && m.waiting(at(6500)));
+    }
 
     #[test]
     fn key_names_match_binding_names() {

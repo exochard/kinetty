@@ -18,7 +18,7 @@ With `yt-dlp` installed, the address of a video page works as well. `kinetty -` 
 
 ## Install
 
-You need a terminal that speaks the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). kinetty is developed on Linux and tested in kitty 0.51. Other terminals, tmux and macOS are untested.
+You need a terminal that speaks the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). kinetty is developed on Linux and tested in kitty 0.51. Other terminals and macOS are untested. tmux, Zellij and GNU Screen keep the pictures to themselves, so play outside them.
 
 To build it, install Rust 1.88 or later and libmpv from mpv 0.38 or later. On Arch, libmpv is in the `mpv` package. Debian 13 has it in `libmpv-dev`, but its Rust is too old, so get that from [rustup](https://rustup.rs).
 
@@ -27,7 +27,7 @@ cargo install --locked --git https://github.com/exochard/kinetty
 kinetty --check
 ```
 
-From a clone, `make install` builds kinetty and puts it in `~/.local/bin`. Run it again after `git pull` to update; set `PREFIX` to install somewhere else.
+From a clone, `make install` builds kinetty and puts it in `~/.local/bin`, with Tab completion for bash, zsh and fish. Run it again after `git pull` to update; set `PREFIX` to install somewhere else.
 
 `--check` tests your terminal and libmpv without playing anything. Install FFmpeg too if you want to search subtitles embedded in a video.
 
@@ -47,9 +47,12 @@ In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip wi
 | `p` | preview another moment, then Enter to go there |
 | `/` `n` `N` | search the dialogue |
 | `D` | list the dialogue |
+| `r` | hear the line again |
+| `S` | second subtitles, at the top |
 | `y` | copy the playback time |
 | `Ma` `'a` | set mark `a` (capital M), return to it |
 | `v` | loop a section |
+| `c` | cut a clip |
 | `e` | playlist |
 | `Ctrl-Z` | back to the shell; `fg` returns |
 | `?` | everything else |
@@ -59,13 +62,20 @@ In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip wi
 ```
 :12:34     :+30      :50%      :1.25x
 :au jpn    :sub off  :vol 80   :theme
+:sub2 jpn  :w        :clip
 ```
 
-The mouse works on the timeline: hover to preview a frame, click to seek. Scrolling changes the volume.
+`:w` saves the frame as a PNG at the film's own size, with the subtitles that are on it.
+
+## Find a scene by its colour
+
+<img src="docs/images/wave.webp" width="960" alt="A pointer moves along the timeline of Sintel. Under it the thin line rises into a wave in the colours of the film: grey snow at the beginning, orange firelight, green bamboo, blue night. Above the crest stand the time, the chapter and the picture of that moment.">
+
+Move the pointer over the timeline and the line rises into a wave in the colours of the film. Snow, fire and night show before you get there, and the frame itself stands above the crest. Click to seek. Scrolling over the picture changes the volume.
 
 ## Read the dialogue
 
-<img src="docs/images/dialogue.webp" width="960" alt="The dialogue list open beside the film: each line with its time, and the line being spoken highlighted. The timeline below marks where the lines fall.">
+<img src="docs/images/dialogue.webp" width="960" alt="The dialogue list open beside the film: each line with its time, and the line being spoken lit. The lines are grouped by chapter. Under the film, the timeline with a tick wherever somebody speaks.">
 
 `D` lists every line with its time. Move with `j` and `k`, narrow the list with `/`, and press Enter to play from there.
 
@@ -73,15 +83,23 @@ The same list fixes subtitles that are out of step. Pause just as someone starts
 
 This needs text subtitles: a local SRT, VTT or ASS file, or a track inside a local video. Subtitles stored as images can't be searched.
 
+## Keep a moment
+
+<img src="docs/images/clip.webp" width="960" alt="The clip view with a scene from Sprite Fright: the first picture of the clip on the left and the last one on the right, each with its time and the line being spoken. Below them a strip of small pictures, bright inside the clip and dark outside, with the length of 3.750 seconds, and the keys.">
+
+`c` cuts a clip. It starts with the line being spoken, or with your loop, and shows the first and last frame side by side. Move an end by a frame with `h` and `l`, change to the other with `Tab`, and play the result with `Space`. Enter saves an MP4 with the subtitles in the picture; `s` leaves them out. The film goes on while the clip is written.
+
 ## Pick up where you stopped
 
-Local files keep their position and marks, even if you close the terminal while they play. `kinetty --resume` reopens your last playlist. `--no-history` plays without reading or saving any of it.
+Local files keep their position and marks, even if you close the terminal while they play. `kinetty -r` lists the films you played before and how far you got; `kinetty -r 2` or `kinetty -r steel` plays one on. `kinetty --resume` reopens your last playlist. `--no-history` plays without reading or saving any of it.
 
 ## Over SSH
 
-On your own machine, frames travel through shared memory. Over SSH they are sent uncompressed: 1280×720 at 24 frames a second is about 90 MB/s, most of a gigabit link. On anything slower, use a smaller terminal.
+On your own machine, frames travel through shared memory. Over SSH they go through the connection as PNG. kinetty measures how long each one takes and shrinks the next until every frame arrives; your terminal stretches it back to full size. Pause, and the picture turns sharp.
 
-Press `i` to see how it is going. The panel shows the source, the decoder and live frame counts. If `Replaced` climbs, the terminal isn't keeping up.
+In a 1280×720 terminal, a 24 fps film plays at 23 frames a second over a 3 MB/s link, sent at 320×180. It keeps its full rate at 538×303 over 12 MB/s and at 1076×605 over 40 MB/s.
+
+Press `i` to see the size it is sent at, the speed of the link and live frame counts.
 
 ## Themes and settings
 
@@ -106,10 +124,10 @@ Another program can start kinetty from a manifest file, follow it over a Unix so
 make check
 ```
 
-This runs the formatter, Clippy and the tests. The terminal tests play generated clips in a simulated terminal, so they need FFmpeg. `make dist` packs a release build for another Linux machine; the manual has the [install steps](docs/manual.md#install-from-an-archive).
+This runs the formatter, Clippy and the tests. The terminal tests play generated clips in a simulated terminal, so they need FFmpeg. `make bench` counts the frames that reach the terminal, with the time between them and the processor time and memory they cost. `make dist` packs a release build for another Linux machine; the manual has the [install steps](docs/manual.md#install-from-an-archive).
 
 Read [ARCHITECTURE.md](ARCHITECTURE.md) for the map and [CONVENTIONS.md](CONVENTIONS.md) before a change.
 
 ## License
 
-[MIT](LICENSE). The film in the captures is [Sintel](https://durian.blender.org/), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+[MIT](LICENSE). The films in the captures are [Sintel](https://durian.blender.org/), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), and [Sprite Fright](https://studio.blender.org/projects/sprite-fright/pages/about/), (CC) Blender Foundation | studio.blender.org, under the Creative Commons Attribution licence named on that page.

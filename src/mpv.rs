@@ -72,6 +72,7 @@ mod ffi {
     pub const FORMAT_FLAG: c_int = 3;
     pub const FORMAT_DOUBLE: c_int = 5;
 
+    pub const EVENT_NONE: c_int = 0;
     pub const EVENT_SHUTDOWN: c_int = 1;
     pub const EVENT_LOG_MESSAGE: c_int = 2;
     pub const EVENT_COMMAND_REPLY: c_int = 5;
@@ -83,6 +84,7 @@ mod ffi {
     pub const EVENT_PLAYBACK_RESTART: c_int = 21;
     pub const EVENT_PROPERTY_CHANGE: c_int = 22;
     pub const EVENT_HOOK: c_int = 25;
+    pub const ERROR_LOADING_FAILED: c_int = -13;
 
     pub const RENDER_PARAM_INVALID: c_int = 0;
     pub const RENDER_PARAM_API_TYPE: c_int = 1;
@@ -172,7 +174,7 @@ fn check(code: c_int, context: impl FnOnce() -> String) -> Result<(), Error> {
 }
 
 fn cstring(text: &str) -> Result<CString, Error> {
-    CString::new(text).map_err(|_| Error {
+    CString::new(crate::text::to_bytes(text)).map_err(|_| Error {
         context: format!("{:?}", text.replace('\0', "\\0")),
         message: "contains a NUL byte".into(),
     })
@@ -188,6 +190,7 @@ pub fn client_api_version() -> (u32, u32) {
 /// An initialized mpv core.
 pub struct Mpv {
     handle: NonNull<ffi::MpvHandle>,
+    options: Vec<(String, String)>,
 }
 
 // SAFETY: libmpv documents its client API as thread-safe, apart from
@@ -205,7 +208,10 @@ impl Mpv {
             context: "mpv_create".into(),
             message: "out of memory".into(),
         })?;
-        let mpv = Mpv { handle };
+        let mpv = Mpv {
+            handle,
+            options: options.to_vec(),
+        };
         for (name, value) in options {
             let n = cstring(name)?;
             let v = cstring(value)?;
@@ -226,6 +232,13 @@ impl Mpv {
         self.handle.as_ptr()
     }
 
+    /// An option as it was written when the core started, empty when it was not
+    /// set.
+    pub fn given(&self, name: &str) -> &str {
+        let last = self.options.iter().rev().find(|(option, _)| option == name);
+        last.map_or("", |(_, value)| value)
+    }
+
     fn with_args<R>(args: &[&str], f: impl FnOnce(*mut *const c_char) -> R) -> Result<R, Error> {
         let owned: Vec<CString> = args.iter().map(|a| cstring(a)).collect::<Result<_, _>>()?;
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
@@ -233,10 +246,22 @@ impl Mpv {
         Ok(f(ptrs.as_mut_ptr()))
     }
 
-    pub fn hook_preloaded(&self) -> Result<(), Error> {
-        // SAFETY: live handle, static hook name. The event loop continues each hook.
-        let code = unsafe { ffi::mpv_hook_add(self.raw(), 0, c"on_preloaded".as_ptr(), 0) };
-        check(code, || "on_preloaded".into())
+    /// Ask to be told before an item opens, when it did not and when it did.
+    /// The event loop continues each hook.
+    pub fn hook_opening(&self) -> Result<(), Error> {
+        // The yt-dlp script asks for 10, which mpv's Lua layer makes -40, and
+        // must find an address already decided about.
+        for (which, name, priority) in [
+            (HOOK_LOAD, c"on_load", -100),
+            (HOOK_FAILED, c"on_load_fail", -100),
+            (HOOK_GIVEN_UP, c"on_load_fail", 100),
+            (HOOK_PRELOADED, c"on_preloaded", 0),
+        ] {
+            // SAFETY: live handle, static hook name.
+            let code = unsafe { ffi::mpv_hook_add(self.raw(), which, name.as_ptr(), priority) };
+            check(code, || name.to_string_lossy().into_owned())?;
+        }
+        Ok(())
     }
 
     pub fn continue_hook(&self, id: u64) {
@@ -249,7 +274,7 @@ impl Mpv {
         // SAFETY: mpv returns an owned NUL-terminated string or NULL.
         unsafe {
             let ptr = NonNull::new(ffi::mpv_get_property_string(self.raw(), name.as_ptr()))?;
-            let value = CStr::from_ptr(ptr.as_ptr()).to_string_lossy().into_owned();
+            let value = crate::text::from_bytes(CStr::from_ptr(ptr.as_ptr()).to_bytes());
             ffi::mpv_free(ptr.as_ptr().cast());
             Some(value)
         }
@@ -296,8 +321,15 @@ impl Mpv {
         match ev.event_id {
             ffi::EVENT_HOOK => {
                 // SAFETY: MPV_EVENT_HOOK carries an mpv_event_hook.
-                Event::Preloaded(unsafe { (*ev.data.cast::<ffi::MpvEventHook>()).id })
+                let id = unsafe { (*ev.data.cast::<ffi::MpvEventHook>()).id };
+                match ev.reply_userdata {
+                    HOOK_LOAD => Event::Loading(id),
+                    HOOK_FAILED => Event::NotOpened(id),
+                    HOOK_GIVEN_UP => Event::GivenUp(id),
+                    _ => Event::Preloaded(id),
+                }
             }
+            ffi::EVENT_NONE => Event::Nothing,
             ffi::EVENT_SHUTDOWN => Event::Shutdown,
             ffi::EVENT_START_FILE => Event::StartFile,
             ffi::EVENT_FILE_LOADED => Event::FileLoaded,
@@ -315,10 +347,11 @@ impl Mpv {
                     0 => EndReason::Eof,
                     2 => EndReason::Stop,
                     3 => EndReason::Quit,
+                    4 if data.error == ffi::ERROR_LOADING_FAILED => EndReason::NotOpened(error_text(data.error)),
                     4 => EndReason::Error(error_text(data.error)),
                     _ => EndReason::Redirect,
                 };
-                Event::EndFile(reason)
+                Event::EndFile(reason, data.playlist_entry_id)
             }
             ffi::EVENT_LOG_MESSAGE => {
                 // SAFETY: LOG_MESSAGE carries an mpv_event_log_message whose
@@ -345,7 +378,7 @@ impl Mpv {
                         if s.is_null() {
                             PropValue::Unavailable
                         } else {
-                            PropValue::Text(unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned())
+                            PropValue::Text(crate::text::from_bytes(unsafe { CStr::from_ptr(s) }.to_bytes()))
                         }
                     }
                     _ => PropValue::Unavailable,
@@ -368,6 +401,11 @@ impl Drop for Mpv {
     }
 }
 
+const HOOK_LOAD: u64 = 1;
+const HOOK_FAILED: u64 = 2;
+const HOOK_GIVEN_UP: u64 = 3;
+const HOOK_PRELOADED: u64 = 0;
+
 #[derive(Clone, Copy, Debug)]
 pub enum PropKind {
     Flag,
@@ -389,16 +427,25 @@ pub enum EndReason {
     Stop,
     Quit,
     Error(String),
+    /// mpv says no more than that; the reason is in its log.
+    NotOpened(String),
     Redirect,
 }
 
 #[derive(Clone, Debug)]
 pub enum Event {
+    /// An item is about to open.
+    Loading(u64),
+    /// It did not open, and may be given another address.
+    NotOpened(u64),
+    /// Nothing more is tried, and the log tells why.
+    GivenUp(u64),
     Preloaded(u64),
     Shutdown,
     StartFile,
     FileLoaded,
-    EndFile(EndReason),
+    /// With the id of the item in mpv's playlist.
+    EndFile(EndReason, i64),
     VideoReconfig,
     Seek,
     PlaybackRestart,
@@ -415,6 +462,8 @@ pub enum Event {
         level: String,
         text: String,
     },
+    /// The queue is empty, and so is the log.
+    Nothing,
     Other,
 }
 

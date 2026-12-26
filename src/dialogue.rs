@@ -1,9 +1,10 @@
 //! Extract a selected text track off the playback thread. The child can
 //! only read a local container and writes WebVTT into a private pipe.
 use crate::cues::{Transcript, decode};
+use crate::engine::Slot;
 use crate::mpv::Mpv;
+use crate::text::to_path;
 use std::io::Read;
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,27 +17,48 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn selected(mpv: &Mpv) -> Option<Self> {
-        if let Some(path) = mpv
-            .property("current-tracks/sub/external-filename")
-            .filter(|p| !p.is_empty())
-        {
-            let meta = std::fs::metadata(&path).ok()?;
+    /// The track that shows in a slot.
+    pub fn of(mpv: &Mpv, slot: Slot) -> Option<Self> {
+        let track = if slot == Slot::Second { "sub2" } else { "sub" };
+        let about = |what: &str| mpv.property(&format!("current-tracks/{track}/{what}"));
+        if let Some(path) = about("external-filename").filter(|p| !p.is_empty()) {
+            let meta = std::fs::metadata(to_path(&path)).ok()?;
             return meta.is_file().then(|| Self::Sidecar(path, meta.modified().ok()));
         }
         let path = mpv.property("path")?;
-        if path.contains("://") || !Path::new(&path).is_file() {
+        if path.contains("://") || !to_path(&path).is_file() {
             return None;
         }
-        let index = mpv.property("current-tracks/sub/ff-index")?.parse().ok()?;
+        let index = about("ff-index")?.parse().ok()?;
         Some(Self::Embedded(path, index))
+    }
+}
+
+/// What the text is read for.
+pub enum Then {
+    /// Show the lines that hold this.
+    Browse(String),
+    /// Go to the next one of them.
+    Find(String),
+    /// Hear the last so many lines again, counted from when somebody asked, in
+    /// the track's own clock.
+    Replay { slot: Slot, lines: usize, now: f64 },
+    /// Show what is said at the ends of a clip.
+    Clip(Slot),
+}
+
+impl Then {
+    pub fn slot(&self) -> Slot {
+        match self {
+            Then::Replay { slot, .. } | Then::Clip(slot) => *slot,
+            Then::Browse(_) | Then::Find(_) => Slot::Subtitles,
+        }
     }
 }
 
 pub struct Load {
     pub source: Source,
-    pub query: String,
-    pub browse: bool,
+    pub then: Then,
     child: Option<Child>,
     reader: Option<JoinHandle<std::io::Result<Option<Transcript>>>>,
     done: Arc<AtomicBool>,
@@ -44,15 +66,14 @@ pub struct Load {
 
 impl Load {
     /// `wake` runs on the reader thread once the text is ready to collect.
-    pub fn start(
-        source: Source,
-        query: String,
-        browse: bool,
-        wake: impl FnOnce() + Send + 'static,
-    ) -> Result<Self, &'static str> {
+    pub fn start(source: Source, then: Then, wake: impl FnOnce() + Send + 'static) -> Result<Self, &'static str> {
         let mut child = None;
-        let mut input: Box<dyn Read + Send> = match &source {
-            Source::Sidecar(path, _) => Box::new(std::fs::File::open(path).map_err(|_| "Cannot read subtitles")?),
+        // The thread also opens the file, which a dead disk can hold up.
+        let bytes: Box<dyn FnOnce() -> std::io::Result<Vec<u8>> + Send> = match &source {
+            Source::Sidecar(path, _) => {
+                let path = to_path(path);
+                Box::new(move || std::fs::read(path))
+            }
             Source::Embedded(path, index) => {
                 let mut proc = Command::new("ffmpeg")
                     .args([
@@ -64,27 +85,25 @@ impl Load {
                         "-format_whitelist",
                         "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,ogg,mpeg,asf",
                         "-i",
-                        path,
-                        "-map",
-                        &format!("0:{index}"),
-                        "-f",
-                        "webvtt",
-                        "pipe:1",
                     ])
+                    .arg(to_path(path))
+                    .args(["-map", &format!("0:{index}"), "-f", "webvtt", "pipe:1"])
                     .stdin(Stdio::null())
                     .stderr(Stdio::null())
                     .stdout(Stdio::piped())
                     .spawn()
                     .map_err(|_| "Embedded dialogue needs ffmpeg")?;
-                let pipe = proc.stdout.take().expect("piped stdout");
+                let mut pipe = proc.stdout.take().expect("piped stdout");
                 child = Some(proc);
-                Box::new(pipe)
+                Box::new(move || {
+                    let mut bytes = Vec::new();
+                    pipe.read_to_end(&mut bytes).map(|_| bytes)
+                })
             }
         };
         let mut load = Self {
             source,
-            query,
-            browse,
+            then,
             child,
             reader: None,
             done: Arc::default(),
@@ -94,12 +113,10 @@ impl Load {
             std::thread::Builder::new()
                 .name("dialogue".into())
                 .spawn(move || {
-                    let mut bytes = Vec::new();
-                    let read = input.read_to_end(&mut bytes);
-                    let transcript = decode(bytes).map(|text| Transcript::parse(&text));
+                    let transcript = bytes().map(|b| decode(b).map(|text| Transcript::parse(&text)));
                     done.store(true, Ordering::SeqCst);
                     wake();
-                    read.map(|_| transcript)
+                    transcript
                 })
                 .map_err(|_| "Cannot start subtitle reader")?,
         );
@@ -139,12 +156,10 @@ impl Load {
 
 impl Drop for Load {
     fn drop(&mut self) {
+        // Whoever is still reading may be held up, and is not waited for.
         if let Some(mut proc) = self.child.take() {
             let _ = proc.kill();
-            let _ = proc.wait();
-        }
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+            std::thread::spawn(move || proc.wait());
         }
     }
 }
