@@ -100,7 +100,8 @@ impl Gate {
             Origin::Listed => !far && openable(&path) || self.in_typed_archive(&path, list.as_deref()),
         };
         let followed = origin == Origin::Typed || list.is_some_and(|list| self.pages.contains(&list));
-        if !allowed || only && !followed {
+        let trap = || local(&path).is_some_and(|folder| folder.is_dir() && is_trap(&folder));
+        if !allowed || only && !followed || trap() {
             return Some(refuse(mpv, &path));
         }
         match enter(mpv, &path, origin, &self.rules.sound) {
@@ -177,6 +178,10 @@ impl Gate {
 /// error, as any broken file does.
 fn refuse(mpv: &Mpv, path: &str) -> String {
     let _ = mpv.command(&["set", "stream-open-filename", "null://"]);
+    // mpv would still look through the folder for what belongs to it.
+    for name in BESIDE {
+        let _ = put(mpv, name, "no");
+    }
     let name = address_name(path);
     trace(&format!("refused {name}"));
     name
@@ -323,6 +328,13 @@ fn own_pair(address: &str) -> bool {
     })
 }
 
+/// Endings of films that mpv's own lists leave out.
+const FILMS: [&str; 34] = [
+    "264", "265", "3gpp", "amv", "asf", "avc", "divx", "dv", "evo", "f4v", "h264", "h265", "hevc", "m1v", "m2t", "m2v",
+    "mjpeg", "mjpg", "mk3d", "mod", "mpe", "mpv", "mts", "nut", "obu", "qt", "rm", "tod", "tp", "trp", "vob", "vro",
+    "wtv", "xvid",
+];
+
 /// What mpv looks for beside an item, by the option that says how.
 const BESIDE: [&str; 3] = ["sub-auto", "audio-file-auto", "cover-art-auto"];
 
@@ -372,8 +384,11 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
         _ if reach == Reach::Anything || network(path) => {}
         Some(folder) if folder.is_dir() => {}
         Some(file) if is_list(file) => put(mpv, "demuxer", "playlist")?,
-        // Linked chapters lie in other films of the same folder.
-        Some(file) if is_matroska(file) && !pipes => put(mpv, "demuxer", "mkv")?,
+        // Linked chapters lie in other films of the same folder. What lies
+        // beside the film opens at the same time and could reach as far.
+        Some(file) if is_matroska(file) && !pipes && !folders.iter().any(|f| holds_folders(mpv, f)) => {
+            put(mpv, "demuxer", "mkv")?;
+        }
         _ => {
             references = "no".into();
             put(mpv, "access-references", "no")?;
@@ -422,9 +437,13 @@ impl Opening {
 /// A film may have anything beside it. A list may name what it likes.
 fn is_film(mpv: &Mpv, file: &Path) -> bool {
     let ending = ending(file);
-    ["video-exts", "audio-exts"]
-        .iter()
-        .any(|list| option(mpv, list).split(',').any(|e| e == ending))
+    FILMS.contains(&ending.as_str()) || listed(mpv, &["video-exts", "audio-exts"], &ending)
+}
+
+/// Whether an ending is in one of mpv's lists.
+fn listed(mpv: &Mpv, lists: &[&str], ending: &str) -> bool {
+    let has = |list: &&str| option(mpv, list).split(',').any(|e| e.eq_ignore_ascii_case(ending));
+    lists.iter().any(has)
 }
 
 fn is_list(file: &Path) -> bool {
@@ -575,6 +594,53 @@ fn holds_pipes(folder: &Path) -> bool {
         .any(|e| e.path().extension().is_some())
 }
 
+/// Whether a folder has the name of captions or of sound. mpv opens one for
+/// the other, and looks for a disc in it.
+fn holds_folders(mpv: &Mpv, folder: &Path) -> bool {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.map(|e| e.path()).any(|path| {
+        let ending = ending(&path);
+        !ending.is_empty() && listed(mpv, &["sub-auto-exts", "audio-exts"], &ending) && path.is_dir()
+    })
+}
+
+/// Whether a folder has the names of a disc and more in it than files. mpv
+/// looks for a disc in each folder it opens, and reads what it finds there.
+fn is_trap(folder: &Path) -> bool {
+    let marks = [
+        ("VIDEO_TS", "VIDEO_TS.IFO"),
+        ("AUDIO_TS", "AUDIO_TS.IFO"),
+        ("BDMV", "MovieObject.bdmv"),
+    ];
+    let marked = |(part, mark): (&str, &str)| {
+        let there = |file: PathBuf| std::fs::symlink_metadata(file).is_ok();
+        there(folder.join(mark)) || there(folder.join(part).join(mark))
+    };
+    marks.into_iter().any(marked) && !only_files(folder)
+}
+
+/// Whether there are only files in a folder and in those inside it.
+fn only_files(folder: &Path) -> bool {
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok((path, kind)) = entry.and_then(|e| Ok((e.path(), e.file_type()?))) else {
+                return false;
+            };
+            let linked = || std::fs::metadata(&path).is_ok_and(|m| m.is_file()) && !leads_away(&path);
+            if kind.is_dir() {
+                folders.push(path);
+            } else if !(kind.is_file() || kind.is_symlink() && linked()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsRawFd;
@@ -620,6 +686,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_disc_with_more_than_files_in_it_is_a_trap() {
+        use std::os::unix::fs::symlink;
+        for (part, mark) in [
+            ("", "VIDEO_TS.IFO"),
+            ("VIDEO_TS", "VIDEO_TS.IFO"),
+            ("BDMV", "MovieObject.bdmv"),
+        ] {
+            let dir = folder("disc");
+            let inside = dir.join(part).join("more");
+            std::fs::create_dir_all(&inside).unwrap();
+            std::fs::write(dir.join("film.mkv"), "x").unwrap();
+            // A copy may be made of links, to files.
+            symlink(dir.join("film.mkv"), inside.join("00000.m2ts")).unwrap();
+            let marked = dir.join(part).join(mark);
+            std::fs::write(&marked, "x").unwrap();
+            assert!(!is_trap(&dir), "{part}/{mark}");
+            symlink("/dev/null", inside.join("00001.m2ts")).unwrap();
+            assert!(is_trap(&dir), "{part}/{mark} beside a device");
+            // Any other folder may hold what it likes.
+            std::fs::remove_file(&marked).unwrap();
+            assert!(!is_trap(&dir), "{part} without its mark");
+            symlink("/dev/null", &marked).unwrap();
+            assert!(is_trap(&dir), "{part}/{mark} is a device");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

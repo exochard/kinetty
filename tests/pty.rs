@@ -2679,8 +2679,8 @@ fn a_list_reaches_only_what_it_names_itself() {
         pipe.fill();
     }
     // Under a film's name nobody expects more than a film.
-    for file in &named[..2] {
-        let film = dir.join("disguised.mkv");
+    for (file, end) in named[..2].iter().zip(["mkv", "VOB"]) {
+        let film = dir.join(format!("disguised.{end}"));
         std::fs::copy(file, &film).unwrap();
         let mut t = Term::spawn(
             "reach-disguised",
@@ -2753,6 +2753,75 @@ fn a_caller_reaches_nothing_through_a_file_or_a_server() {
         assert_eq!(t.wait_exit(wait), Some(0));
         assert!(pipe.untouched(), "a track beside {source} read the pipe");
         pipe.fill();
+    }
+    for dir in [dir, other] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// The names under which mpv looks for a disc in a folder.
+const DISCS: [&str; 3] = ["VIDEO_TS.IFO", "VIDEO_TS/VIDEO_TS.IFO", "BDMV/MovieObject.bdmv"];
+
+#[test]
+fn a_folder_opens_nothing_under_the_names_of_a_disc() {
+    let (dir, other) = (scratch("folders"), scratch("folders-other"));
+    let part = other.join("part.ts");
+    let mut pipe = Marked::at(&part);
+    let wait = Duration::from_secs(8);
+    let mut count = 0;
+    let mut plays = |args: &[&str], what: &str| {
+        count += 1;
+        let mut t = Term::spawn(&format!("folders-{count}"), true, args, Stdio::null(), &[]);
+        let trace = || std::fs::read_to_string(&t.trace).unwrap();
+        assert!(t.playing(wait), "{what}: {}", trace());
+        t.send(b"q");
+        assert_eq!(t.wait_exit(wait), Some(0), "{what}");
+        assert!(pipe.untouched(), "{what} read the pipe");
+        pipe.fill();
+    };
+    let linked = |folder: &Path, name: &str| {
+        let place = folder.join(name);
+        std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&part, place).unwrap();
+    };
+    // Folders with the names of captions and of sound beside a film.
+    for (i, (beside, disc)) in ["film.srt", "film.en.idx", "film.mka"]
+        .into_iter()
+        .zip(DISCS)
+        .enumerate()
+    {
+        let home = dir.join(format!("beside-{i}"));
+        linked(&home.join(beside), disc);
+        let film = home.join("film.mkv");
+        std::fs::copy(clip(30), &film).unwrap();
+        let film = film.to_str().unwrap();
+        let sound = ["--set", "engine.options.audio-file-auto=exact"];
+        plays(&args(&[&[film][..], &sound].concat()), beside);
+        let list = home.join("list.m3u");
+        std::fs::write(&list, film).unwrap();
+        plays(&args(&[&[list.to_str().unwrap()][..], &sound].concat()), beside);
+        let (session, _) = manifest(&dir, film, "", None);
+        plays(&["--session", session.to_str().unwrap()], beside);
+    }
+    // The folder itself, typed or named by a caller. With files alone under
+    // these names it plays what lies in it.
+    for (i, disc) in DISCS.into_iter().enumerate() {
+        let home = dir.join(format!("disc-{i}"));
+        linked(&home, disc);
+        std::fs::copy(clip(30), home.join("film.mkv")).unwrap();
+        let folder = home.to_str().unwrap();
+        let (session, result) = manifest(&dir, folder, "", None);
+        let session = ["--session", session.to_str().unwrap()];
+        for args in [args(&[folder]), session.to_vec()] {
+            let mut t = Term::spawn(&format!("disc-refused-{i}"), true, &args, Stdio::null(), &[]);
+            assert_eq!(t.wait_exit(wait), Some(1), "{disc}");
+        }
+        let ended = std::fs::read_to_string(&result).unwrap();
+        assert!(ended.contains("is not a media file"), "{ended}");
+        std::fs::remove_file(home.join(disc)).unwrap();
+        std::fs::write(home.join(disc), "nothing of a disc").unwrap();
+        plays(&args(&[folder]), disc);
+        plays(&session, disc);
     }
     for dir in [dir, other] {
         std::fs::remove_dir_all(dir).unwrap();
@@ -3142,8 +3211,8 @@ fn an_archive_plays_for_who_typed_it() {
 
 #[test]
 fn a_queue_keeps_no_file_a_server_named() {
-    let dir = scratch("served");
-    let (named, typed) = (dir.join("named.mkv"), dir.join("typed.mkv"));
+    let (dir, private) = (scratch("served"), scratch("served-private"));
+    let (named, typed) = (private.join("named.mkv"), dir.join("typed.mkv"));
     for film in [&named, &typed] {
         std::fs::copy(clip(30), film).unwrap();
     }
@@ -3155,6 +3224,13 @@ fn a_queue_keeps_no_file_a_server_named() {
     let state = dir.join("state");
     let env = [("XDG_STATE_HOME", state.to_str().unwrap())];
     let args = args(&[list, typed.to_str().unwrap()]);
+    let watched = std::ffi::CString::new(private.to_str().unwrap()).unwrap();
+    // SAFETY: a new descriptor and a NUL-terminated path.
+    let mut opened = unsafe {
+        let watch = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+        assert!(libc::inotify_add_watch(watch, watched.as_ptr(), libc::IN_OPEN) >= 0);
+        std::fs::File::from_raw_fd(watch)
+    };
     let mut t = Term::spawn("served-tty", true, &args, Stdio::null(), &env);
     wait_for_trace(&t.trace, "file loaded", 1);
     // Not even the player has a look at it.
@@ -3164,7 +3240,16 @@ fn a_queue_keeps_no_file_a_server_named() {
     assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));
     let queue = std::fs::read_to_string(state.join("kinetty/queue.json")).unwrap();
     assert!(queue.contains("typed.mkv") && !queue.contains("named.mkv"), "{queue}");
-    std::fs::remove_dir_all(dir).unwrap();
+    // Nor at what lies beside it.
+    let looks = opened.read(&mut [0; 512]).map_err(|e| e.kind());
+    assert_eq!(
+        looks,
+        Err(std::io::ErrorKind::WouldBlock),
+        "somebody looked through the folder"
+    );
+    for dir in [dir, private] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]

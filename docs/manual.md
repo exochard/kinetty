@@ -185,9 +185,9 @@ An untitled stream shows its file name, or its host when the address names no me
 
 A web page typed on the command line goes to `yt-dlp` when mpv cannot play it, and so do the videos `yt-dlp` finds there. Addresses in your own playlists do not, nor does anything a caller sends. Set `ytdl = "yes"` under `[engine.options]` if your playlists hold video pages.
 
-An entry of a playlist or a folder may be a file, a folder, another playlist or an address on the network. Devices, pipes and mpv's own schemes are skipped. A file that is played this way opens nothing else: edit lists, cue sheets, archives and stream lists saved to disk do not play from a list. Type the name of one yourself and it plays, unless it has a film's ending such as `.mkv`. Captions, sound and cover art beside a film are read as that and nothing else. In a folder with a pipe or a device in it they stay closed. An index of picture captions opens the `.sub` beside it, and only there.
+An entry of a playlist or a folder may be a file, a folder, another playlist or an address on the network. Devices, pipes and mpv's own schemes are skipped. A file that is played this way opens nothing else: edit lists, cue sheets, archives and stream lists saved to disk do not play from a list. Type the name of one yourself and it plays, unless it has a film's ending such as `.mkv`. Captions, sound and cover art beside a film are read as that and nothing else. In a folder with a pipe or a device in it they stay closed. A folder with the names of a disc in it, `VIDEO_TS` or `BDMV`, opens only when it holds nothing but files, also when you type its name. An index of picture captions opens the `.sub` beside it, and only there.
 
-Two things reach further. A Matroska film with linked chapters finds the parts in its own folder, unless that folder holds a pipe or a device. A stream or a list from the network may name more addresses there, but no file on your machine.
+Two things reach further. A Matroska film with linked chapters finds the parts in its own folder, unless that folder holds a pipe, a device, or a folder with the name of captions or sound, such as `film.srt`. A stream or a list from the network may name more addresses there, but no file on your machine.
 
 After `--resume`, whatever came out of a list or a folder keeps these limits.
 
