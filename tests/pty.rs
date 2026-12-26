@@ -728,6 +728,60 @@ fn picture(t: &Term) -> (u32, u32) {
     (field("s="), field("v="))
 }
 
+/// The size of the preview a line of the trace tells of.
+fn preview_size(line: &str) -> Option<(u32, u32)> {
+    let (w, h) = line.strip_prefix("thumbnail ")?.split_once(' ')?.1.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+#[test]
+fn a_preview_on_the_screen_follows_a_film_that_changes_its_shape() {
+    let dir = scratch("reshaped-film");
+    let film = dir.join("film.ts");
+    let mut parts = Vec::new();
+    for (size, offset) in [("320x180", "0"), ("180x320", "1.6")] {
+        let source = format!("testsrc2=size={size}:rate=25:duration=1.6");
+        let made = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &source,
+                "-c:v",
+                "mpeg2video",
+                "-g",
+                "5",
+            ])
+            .args(["-output_ts_offset", offset, "-f", "mpegts", "-"])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        parts.extend(made.stdout);
+    }
+    std::fs::write(&film, parts).unwrap();
+    let film = film.to_str().unwrap();
+    let mut t = Term::spawn("reshaped", true, &args(&[film]), Stdio::null(), &[]);
+    assert!(t.playing(Duration::from_secs(5)));
+    // The pointer comes to rest and stays until the controls hide.
+    t.send(b"\x1b[<35;42;39M");
+    wait_for_trace(&t.trace, "thumbnail ", 1);
+    let start = Instant::now();
+    loop {
+        let log = std::fs::read_to_string(&t.trace).unwrap();
+        let sizes: Vec<_> = log.lines().filter_map(preview_size).collect();
+        assert!(sizes[0].0 > sizes[0].1, "{sizes:?}");
+        if sizes.iter().any(|(w, h)| w < h) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8), "{sizes:?}\n{log}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+}
+
 #[test]
 fn a_film_shot_upright_stands_upright_in_every_renderer() {
     let dir = scratch("turned");
@@ -777,11 +831,12 @@ fn a_film_shot_upright_stands_upright_in_every_renderer() {
         t.send(b" ");
         t.sees("PAUSE");
         t.send(b"\x1b[<35;42;39M");
-        wait_for_trace(&t.trace, "thumbnail ", 1);
-        let log = log();
-        let size = log.lines().find(|l| l.starts_with("thumbnail ")).unwrap();
-        let (w, h) = size.rsplit(' ').next().unwrap().split_once('x').unwrap();
-        assert!(w.parse::<u32>().unwrap() < h.parse().unwrap(), "{size}");
+        let start = Instant::now();
+        let upright = || log().lines().filter_map(preview_size).any(|(w, h)| w < h);
+        while !upright() {
+            assert!(start.elapsed() < wait, "{name}\n{}", log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
         t.send(b"q");
         assert_eq!(t.wait_exit(wait), Some(0));
     };

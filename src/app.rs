@@ -300,7 +300,8 @@ pub struct Ui {
     pub layout: Layout,
     pub precision: Option<crate::timeline::Precision>,
     pub thumb_shown: Option<f64>,
-    pub thumb_asked: Option<(f64, Instant)>,
+    /// The time and size of the preview under the pointer.
+    pub thumb_asked: Option<(f64, (u32, u32))>,
     pub no_color: bool,
     /// What the terminal can do and how it looks.
     pub screen: kitty::Answers,
@@ -1376,6 +1377,11 @@ impl App {
                 }
                 if relayout {
                     self.refresh_layout(io);
+                    // Width, height and turn arrive one by one, and a film may
+                    // change its shape while a preview of it is on the screen.
+                    if let Some((time, _)) = self.ui.thumb_asked {
+                        self.ask_preview(time);
+                    }
                 }
                 true
             }
@@ -3308,15 +3314,8 @@ impl App {
                 // Quantize so small moves reuse the picture in flight.
                 let dur = self.media.duration.unwrap_or(1.0);
                 let q = (dur / 400.0).max(1.0);
-                let exact = self.ui.precision.is_some();
                 let t = self.ui.precision.map_or_else(|| (t / q).round() * q, |p| p.cursor);
-                let asked = self.ui.thumb_asked.map(|a| a.0);
-                if asked != Some(t) {
-                    let (w, h) = ui::thumb_size(self);
-                    let Some(thumbs) = self.preview_worker() else { return };
-                    thumbs.request(t, w, h, exact);
-                    self.ui.thumb_asked = Some((t, Instant::now()));
-                }
+                self.ask_preview(t);
             }
             None => {
                 let requested = self.ui.thumb_asked.take();
@@ -3329,6 +3328,18 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Ask once for the picture at `time`, in the shape the film has now.
+    fn ask_preview(&mut self, time: f64) {
+        let size = ui::thumb_size(self);
+        if self.ui.thumb_asked == Some((time, size)) {
+            return;
+        }
+        let exact = self.ui.precision.is_some();
+        let Some(thumbs) = self.preview_worker() else { return };
+        thumbs.request(time, size.0, size.1, exact);
+        self.ui.thumb_asked = Some((time, size));
     }
 
     /// The decoder for the item playing now, started on demand.
@@ -3355,8 +3366,10 @@ impl App {
         if t.source != self.previews.source {
             return;
         }
-        let Some((asked, _)) = self.ui.thumb_asked else { return };
-        if (asked - t.time).abs() > 0.01 {
+        let Some((asked, size)) = self.ui.thumb_asked else {
+            return;
+        };
+        if (asked - t.time).abs() > 0.01 || size != (t.width, t.height) {
             return;
         }
         let Some(place) = ui::thumb_place(self, t.width, t.height) else {
