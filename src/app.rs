@@ -1,7 +1,7 @@
 //! The event loop. One thread owns all state: it applies input, engine
 //! events and timers, sends commands to mpv and redraws.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +26,7 @@ use crate::link::Link;
 use crate::mpv::EndReason;
 use crate::navigation::Prefix;
 use crate::opening::{self, Captions, Rules};
-use crate::playlist::{self, Edit};
+use crate::playlist::{self, Edit, Item};
 use crate::render::{self, Renderer, Target};
 use crate::session::{EndKind, Events, Manifest, Outcome, Skip};
 use crate::term::{self, Out, TextSink};
@@ -68,7 +68,8 @@ pub struct Media {
     pub paused: bool,
     pub time: Option<f64>,
     pub duration: Option<f64>,
-    pub seeking: bool,
+    /// Since when mpv looks for the picture to go on from.
+    pub seeking: Option<Instant>,
     pub buffering: bool,
     pub seekable: bool,
     /// Nominal length of one frame, when the file declares a rate.
@@ -89,6 +90,8 @@ pub struct Media {
     pub idle: bool,
     pub playlist_pos: Option<usize>,
     pub playlist_count: usize,
+    /// Items of the playlist that did not play, by mpv's ids.
+    pub failed: BTreeSet<i64>,
     pub path: String,
 }
 
@@ -107,6 +110,14 @@ impl Media {
     /// The item on screen is open. Between items the old values linger.
     pub fn ready(&self) -> bool {
         self.loaded && !self.opening
+    }
+
+    /// Nothing moves until more of the file arrives. mpv tells so for a film
+    /// that runs dry, and not for a seek to a part it does not have.
+    pub fn waiting(&self, now: Instant) -> bool {
+        const LONG: Duration = Duration::from_millis(500);
+        let stuck = self.seeking.is_some_and(|since| now.duration_since(since) >= LONG);
+        self.buffering || !self.ready() || stuck
     }
 
     /// Seeking makes sense: a known duration and a seekable stream.
@@ -307,6 +318,8 @@ pub struct Ui {
     pub prompt_target: Option<(String, f64)>,
     pub menus: Vec<Menu>,
     pub reveal_until: Option<Instant>,
+    /// What [`Media::waiting`] said at the last look.
+    pub waiting: bool,
     pub hover: Option<(u16, u16)>,
     pub scrub: Option<Scrub>,
     /// Values asked of mpv and not confirmed yet, by property name. The next
@@ -1052,6 +1065,7 @@ impl App {
                 prompt_target: None,
                 menus: Vec::new(),
                 reveal_until: Some(Instant::now() + Duration::from_secs(3)),
+                waiting: true,
                 hover: None,
                 scrub: None,
                 asked: BTreeMap::new(),
@@ -1122,11 +1136,7 @@ impl App {
             Controls::Always => true,
             Controls::Hidden => layered,
             Controls::OnInput => {
-                layered
-                    || self.media.paused
-                    || self.media.buffering
-                    || !self.media.ready()
-                    || self.ui.reveal_until.is_some_and(|t| now < t)
+                layered || self.media.paused || self.ui.waiting || self.ui.reveal_until.is_some_and(|t| now < t)
             }
         }
     }
@@ -1311,6 +1321,8 @@ impl App {
             self.ui.reveal_until = None;
             dirty = true;
         }
+        let waiting = self.media.waiting(now);
+        dirty |= std::mem::replace(&mut self.ui.waiting, waiting) != waiting;
         if self.on_gpu && self.renderer_stats.gpu_failed.load(Ordering::SeqCst) {
             self.on_gpu = false;
             self.between_renderers = true;
@@ -1351,7 +1363,7 @@ impl App {
             if wanted
                 && !self.skipped[active.index]
                 && self.ui.pending_seek.is_none()
-                && !self.media.seeking
+                && self.media.seeking.is_none()
                 && self.media.can_seek()
                 && let Some(id) = self.move_to(active.end, Motion::Automatic, None)
             {
@@ -1525,7 +1537,7 @@ impl App {
                         }
                     }
                     Prop::Duration(v) => m.duration = v,
-                    Prop::Seeking(v) => m.seeking = v,
+                    Prop::Seeking(v) => m.seeking = v.then(|| m.seeking.unwrap_or_else(Instant::now)),
                     Prop::Buffering(v) => m.buffering = v,
                     Prop::Seekable(v) => m.seekable = v,
                     Prop::Volume(v) => m.volume = v,
@@ -1622,6 +1634,9 @@ impl App {
                     }
                 }
                 self.media.loaded = true;
+                if let Some(item) = playlist::playing(&self.engine) {
+                    self.media.failed.remove(&item);
+                }
                 // Their change events are still on the way, and a key may not be.
                 self.media.seekable = self.engine.property("seekable").as_deref() == Some("yes");
                 self.media.frame = self
@@ -1650,7 +1665,7 @@ impl App {
                 PendingSeek::restarted(&mut self.ui.pending_seek);
                 true
             }
-            EngineEvent::EndFile(reason) => {
+            EngineEvent::EndFile(reason, item) => {
                 if let Some(store) = &mut self.ctx.store {
                     let pos = if matches!(reason, EndReason::Eof) {
                         None
@@ -1663,8 +1678,16 @@ impl App {
                     self.media.time = None;
                 }
                 match reason {
-                    EndReason::Error(e) => {
-                        let msg = self.refused.take().unwrap_or_else(|| format!("Playback failed: {e}"));
+                    EndReason::Error(e) | EndReason::NotOpened(e) => {
+                        self.media.failed.insert(item);
+                        // Among others the item needs its name: the next one is on the screen by now.
+                        let items = playlist::read(&self.engine).unwrap_or_default();
+                        let label = items.iter().find(|i| i.id == item).filter(|_| items.len() > 1);
+                        let msg = match (self.refused.take(), label) {
+                            (Some(refused), _) => refused,
+                            (_, Some(Item { label, .. })) => format!("{label} did not play: {e}"),
+                            _ => format!("Playback failed: {e}"),
+                        };
                         self.last_error = Some(msg.clone());
                         self.say(Tone::Error, msg.clone());
                         if self.ctx.is_session() || !self.has_next() {
@@ -1812,7 +1835,13 @@ impl App {
             return;
         }
         let Some(source) = crate::dialogue::Source::selected(&self.engine) else {
-            self.say(Tone::Info, "Select a local text subtitle track");
+            let none = self.offered(Slot::Subtitles).next().is_none();
+            let nothing = match self.chosen(Slot::Subtitles) {
+                _ if none => "No subtitles",
+                None => "No subtitles selected",
+                Some(_) => "Dialogue reads only local files",
+            };
+            self.say(Tone::Info, nothing);
             return;
         };
         if self.nav.track.as_ref() == Some(&source) {

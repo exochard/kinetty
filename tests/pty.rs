@@ -2207,6 +2207,148 @@ fn a_playlist_with_a_device_in_it_goes_on_to_the_next_item() {
     assert_eq!(t.wait_exit(wait), Some(0));
 }
 
+/// Serve a film whose last tenth, where its index is, and first half arrive.
+/// The part between them never does, and the server keeps the connection.
+fn serve_with_a_gap(film: &str) -> String {
+    use std::io::BufRead;
+    let body = Arc::new(std::fs::read(film).unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/film.mkv", listener.local_addr().unwrap());
+    let answer = move |mut stream: std::net::TcpStream, body: Arc<Vec<u8>>| {
+        let mut lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+        let head = lines.by_ref().map_while(Result::ok).take_while(|l| !l.is_empty());
+        let from = head
+            .filter_map(|l| {
+                let range = l.to_lowercase().strip_prefix("range: bytes=")?.to_owned();
+                range.split('-').next()?.parse().ok()
+            })
+            .last()
+            .unwrap_or(0usize);
+        let size = body.len();
+        let to = if from >= size / 10 * 9 {
+            size
+        } else {
+            from.max(size / 2)
+        };
+        let length = size - from;
+        let range = format!(
+            "Content-Range: bytes {from}-{}/{size}\r\nAccept-Ranges: bytes",
+            size - 1
+        );
+        let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\n{range}\r\n\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&body[from..to]);
+        // Ends when the player hangs up.
+        let _ = lines.next();
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let body = body.clone();
+            std::thread::spawn(move || answer(stream, body));
+        }
+    });
+    base
+}
+
+#[test]
+fn a_seek_to_what_has_not_arrived_says_that_it_waits() {
+    let film = serve_with_a_gap(&clip(30));
+    let hide = ["--set", "ui.hide_after=1"];
+    let mut t = Term::spawn(
+        "gap",
+        true,
+        &args(&[&[film.as_str()][..], &hide].concat()),
+        Stdio::null(),
+        &[],
+    );
+    assert!(t.playing(Duration::from_secs(8)), "{}", t.output());
+    let state = |screen: &[String]| screen.iter().any(|row| row.trim_start().starts_with("WAIT"));
+    t.see("the end of the opening", |screen| !state(screen));
+    t.send(b"70%");
+    t.see("WAIT", state);
+    // It stays for as long as nothing comes, whatever the controls do.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(state(&t.screen()), "{}", t.screen().join("\n"));
+    // Back where the film is there, the controls go as they always do.
+    t.send(b"gg");
+    t.see("no controls", |screen| screen.iter().all(|row| !row.contains("0:30")));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));
+}
+
+#[test]
+fn an_item_that_did_not_play_is_named_and_marked() {
+    let dir = scratch("unplayable");
+    let notes = dir.join("notes.mp4");
+    std::fs::write(&notes, "not a film").unwrap();
+    let film = clip(30);
+    let mut t = Term::spawn(
+        "unplayable-tty",
+        true,
+        &args(&[notes.to_str().unwrap(), &film]),
+        Stdio::null(),
+        &[],
+    );
+    t.sees("notes.mp4 did not play: unrecognized file format");
+    t.send(b"e");
+    t.see("the mark", |rows| {
+        rows.iter().any(|r| r.contains("notes.mp4") && r.ends_with("failed"))
+    });
+    // Once it plays the mark goes.
+    std::fs::copy(&film, &notes).unwrap();
+    t.send(b"e<");
+    wait_for_trace(&t.trace, "file loaded", 2);
+    t.send(b">");
+    wait_for_trace(&t.trace, "file loaded", 3);
+    t.send(b"e");
+    let list = t.see("the list", |rows| rows.iter().any(|r| r.ends_with("playing")));
+    assert!(!list.iter().any(|r| r.ends_with("failed")), "{}", list.join("\n"));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_address_that_does_not_open_says_why() {
+    let dir = scratch("nothing-here");
+    let (base, _) = serve(dir.clone());
+    let (path, _) = ytdlp("nothing-here", None);
+    let address = format!("{base}/film.mkv?key=secret");
+    let mut t = Term::spawn(
+        "nothing-tty",
+        true,
+        &args(&[&address]),
+        Stdio::null(),
+        &[("PATH", &path)],
+    );
+    assert_eq!(t.wait_exit(Duration::from_secs(10)), Some(1));
+    let told = t.stderr();
+    assert!(
+        told.contains("Playback failed: HTTP error 404") && !told.contains("secret"),
+        "{told}"
+    );
+    // In a list the next item plays.
+    let list = dir.join("list.m3u");
+    std::fs::write(&list, format!("{address}\n{}\n", clip(30))).unwrap();
+    let list = args(&[list.to_str().unwrap()]);
+    let mut t = Term::spawn("nothing-next", true, &list, Stdio::null(), &[("PATH", &path)]);
+    t.sees("film.mkv did not play: HTTP error 404");
+    assert!(t.playing(Duration::from_secs(8)));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dialogue_says_when_there_is_none() {
+    let mut t = Term::spawn("no-dialogue", true, &args(&[&clip(30)]), Stdio::null(), &[]);
+    assert!(t.playing(Duration::from_secs(8)));
+    t.send(b"D");
+    wait_for_trace(&t.trace, "say No subtitles", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));
+}
+
 /// A yt-dlp of our own. `found` is what it prints for the page `/watch`; it
 /// fails on others. Returns the PATH that finds it and the file it notes its
 /// questions in.

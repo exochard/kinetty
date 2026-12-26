@@ -39,6 +39,7 @@ pub enum Role {
     /// The row under the cursor, and the edge and words that stand out on it.
     Row,
     RowAccent,
+    RowDanger,
     /// Waiting for data, or a doubtful state.
     Warning,
     Danger,
@@ -398,7 +399,7 @@ fn layout_status(
     g: &Glyph,
 ) {
     let cols = app.ui.size.cols;
-    let (state, tone) = if app.media.buffering || !app.media.ready() {
+    let (state, tone) = if app.ui.waiting {
         ("WAIT", Role::Warning)
     } else if app.media.paused {
         ("PAUSE", Role::RowAccent)
@@ -670,6 +671,8 @@ pub struct Row {
     pub action: RowAction,
     pub adjustable: bool,
     pub active: bool,
+    /// Its value tells of an error.
+    pub failed: bool,
     pub heading: bool,
 }
 
@@ -705,6 +708,7 @@ fn row(label: impl Into<String>, value: impl Into<String>, action: RowAction, ad
         action,
         adjustable,
         active: false,
+        failed: false,
         heading: false,
     }
 }
@@ -716,6 +720,7 @@ fn heading(label: &str) -> Row {
         action: RowAction::None,
         adjustable: false,
         active: false,
+        failed: false,
         heading: true,
     }
 }
@@ -763,11 +768,16 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 let active = Some(i) == app.media.playlist_pos;
                 let mut r = row(
                     format!("{}  {}", i + 1, item.label),
-                    if active { "playing" } else { "" },
+                    match app.media.failed.contains(&item.id) {
+                        _ if active => "playing",
+                        true => "failed",
+                        false => "",
+                    },
                     RowAction::PlayItem,
                     false,
                 );
                 r.active = active;
+                r.failed = !active && !r.value.is_empty();
                 r
             })
             .collect(),
@@ -1230,14 +1240,20 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
             Some(c) => (if g.ell { "* " } else { "■ " }.to_string(), Role::Swatch(c)),
             None => (if r.active { "* " } else { "  " }.to_string(), role),
         };
-        let plain = !selectable && !r.label.starts_with(':');
+        let value_role = match r.failed {
+            true if focused => Role::RowDanger,
+            true => Role::Danger,
+            // The list of keys: words on the left, keys on the right.
+            false if !selectable && !r.label.starts_with(':') => Role::Accent,
+            false => role,
+        };
         l.items.push(Item {
             rect: Rect::new(x, yy, w, 1),
             spans: vec![
                 (edge.0.into(), edge.1),
                 mark,
                 (format!("{label}{pad}"), role),
-                (format!("{value} "), if plain { Role::Accent } else { role }),
+                (format!("{value} "), value_role),
             ],
             hit: selectable.then_some(Hit::MenuRow(i)),
             panel: true,
@@ -1269,7 +1285,7 @@ fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
     if nc {
         let plain = Style::default();
         return match role {
-            Role::Row | Role::RowAccent | Role::Played => plain.add_modifier(Modifier::REVERSED),
+            Role::Row | Role::RowAccent | Role::RowDanger | Role::Played => plain.add_modifier(Modifier::REVERSED),
             Role::Loop => plain.add_modifier(Modifier::REVERSED | Modifier::UNDERLINED),
             Role::Buffered => plain.add_modifier(Modifier::UNDERLINED),
             Role::Accent | Role::Warning | Role::Danger | Role::Mark | Role::Head => plain.add_modifier(Modifier::BOLD),
@@ -1294,6 +1310,7 @@ fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
         Role::Danger => base(p.danger),
         Role::Row => on(p.text, p.row),
         Role::RowAccent => on(p.accent, p.row),
+        Role::RowDanger => on(p.danger, p.row),
         Role::Played => on(p.text, mix(p.accent, p.panel, 3, 8)),
         Role::Loop => on(p.panel, mix(p.accent, p.text, 1, 2)),
         Role::Buffered => on(p.text, mix(p.muted, p.panel, 1, 4)),

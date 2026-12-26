@@ -268,7 +268,8 @@ pub enum EngineEvent {
     Opening(u64, Vec<String>),
     FileLoaded,
     Restarted,
-    EndFile(EndReason),
+    /// Why an item ended, and its id in mpv's playlist.
+    EndFile(EndReason, i64),
     Reply {
         id: u64,
         error: Option<String>,
@@ -496,7 +497,19 @@ fn title(property: impl Fn(&str) -> Option<String>) -> Option<String> {
     (property("path").as_ref() == Some(&path)).then(|| media_name(&title, &path))
 }
 
+/// A line of mpv's log. The first error after an item starts is what stopped
+/// it; those that follow say it again in other words.
+fn noted(reason: &mut Option<String>, prefix: &str, level: &str, text: &str) -> EngineEvent {
+    let text = text.trim_end();
+    if matches!(level, "error" | "fatal") && reason.is_none() {
+        let told = text.strip_prefix("error: ").unwrap_or(text);
+        *reason = Some(told.trim_end_matches('.').to_owned());
+    }
+    EngineEvent::Log(format!("[{prefix}] {level}: {text}"))
+}
+
 fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, mut gate: Gate, stop: &AtomicBool, tx: &Sender<T>) {
+    let mut reason = None;
     while !stop.load(Ordering::SeqCst) {
         let ev = mpv.wait_event(1.0);
         let out = match ev {
@@ -523,14 +536,20 @@ fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, mut gate: Gate, st
                 }
                 EngineEvent::Opening(id, unopened)
             }
-            Event::StartFile => EngineEvent::Starting,
+            Event::StartFile => {
+                reason = None;
+                EngineEvent::Starting
+            }
             Event::Other | Event::Seek | Event::VideoReconfig => continue,
             Event::Shutdown => EngineEvent::Shutdown,
             Event::FileLoaded => EngineEvent::FileLoaded,
             Event::PlaybackRestart => EngineEvent::Restarted,
-            Event::EndFile(r) => EngineEvent::EndFile(r),
+            Event::EndFile(EndReason::NotOpened(told), item) => {
+                EngineEvent::EndFile(EndReason::Error(reason.take().unwrap_or(told)), item)
+            }
+            Event::EndFile(why, item) => EngineEvent::EndFile(why, item),
             Event::CommandReply { id, error } => EngineEvent::Reply { id, error },
-            Event::Log { prefix, level, text } => EngineEvent::Log(format!("[{prefix}] {level}: {}", text.trim_end())),
+            Event::Log { prefix, level, text } => noted(&mut reason, &prefix, &level, &text),
             Event::Property { id, value } => {
                 let Some((which, _, _)) = WATCHED.get((id as usize).wrapping_sub(1)) else {
                     continue;

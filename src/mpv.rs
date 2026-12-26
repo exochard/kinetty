@@ -83,6 +83,7 @@ mod ffi {
     pub const EVENT_PLAYBACK_RESTART: c_int = 21;
     pub const EVENT_PROPERTY_CHANGE: c_int = 22;
     pub const EVENT_HOOK: c_int = 25;
+    pub const ERROR_LOADING_FAILED: c_int = -13;
 
     pub const RENDER_PARAM_INVALID: c_int = 0;
     pub const RENDER_PARAM_API_TYPE: c_int = 1;
@@ -342,10 +343,11 @@ impl Mpv {
                     0 => EndReason::Eof,
                     2 => EndReason::Stop,
                     3 => EndReason::Quit,
+                    4 if data.error == ffi::ERROR_LOADING_FAILED => EndReason::NotOpened(error_text(data.error)),
                     4 => EndReason::Error(error_text(data.error)),
                     _ => EndReason::Redirect,
                 };
-                Event::EndFile(reason)
+                Event::EndFile(reason, data.playlist_entry_id)
             }
             ffi::EVENT_LOG_MESSAGE => {
                 // SAFETY: LOG_MESSAGE carries an mpv_event_log_message whose
@@ -420,6 +422,8 @@ pub enum EndReason {
     Stop,
     Quit,
     Error(String),
+    /// mpv says no more than that; the reason is in its log.
+    NotOpened(String),
     Redirect,
 }
 
@@ -433,7 +437,8 @@ pub enum Event {
     Shutdown,
     StartFile,
     FileLoaded,
-    EndFile(EndReason),
+    /// With the id of the item in mpv's playlist.
+    EndFile(EndReason, i64),
     VideoReconfig,
     Seek,
     PlaybackRestart,

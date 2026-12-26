@@ -132,7 +132,7 @@ fn run<T: From<Thumb>>(
                 crate::engine::turn_for_software(&mpv, None);
                 mpv.continue_hook(id);
             }
-            Event::EndFile(_) | Event::Shutdown => return Ok(()),
+            Event::EndFile(..) | Event::Shutdown => return Ok(()),
             _ => {}
         }
     }
@@ -196,7 +196,7 @@ fn run<T: From<Thumb>>(
             match mpv.wait_event(0.02) {
                 Event::Seek => seeking = true,
                 Event::PlaybackRestart if seeking => restarted = true,
-                Event::EndFile(_) | Event::Shutdown => return Ok(()),
+                Event::EndFile(..) | Event::Shutdown => return Ok(()),
                 _ => {}
             }
         }

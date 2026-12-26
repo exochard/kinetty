@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
-    id: i64,
+    pub id: i64,
     pub label: String,
 }
 
@@ -63,6 +63,12 @@ pub enum Edit {
 
 pub fn position(engine: &Mpv) -> Option<usize> {
     engine.property("playlist-pos")?.parse().ok()
+}
+
+/// The id of the item that is open or opening.
+pub fn playing(engine: &Mpv) -> Option<i64> {
+    let at = engine.property("playlist-playing-pos")?;
+    engine.property(&format!("playlist/{at}/id"))?.parse().ok()
 }
 
 pub fn apply(engine: &Mpv, shown: &[Item], index: usize, edit: Edit) -> Result<usize, &'static str> {
