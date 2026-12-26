@@ -1016,12 +1016,14 @@ pub fn key_name(k: &KeyEvent) -> Option<String> {
 }
 
 /// The caller's captions, and sound that is on this machine when the source is
-/// not, or the other way round, or waits for a sender. The first of each plays when nothing else was
-/// chosen.
+/// not, or the other way round, or that needs limits of its own. The first of
+/// each plays when nothing else was chosen.
 fn extras(ctx: &mut Context, settings: &Settings) -> Vec<Extra> {
     let far = ctx.sources.iter().any(|s| opening::network(s));
     // Sound that waits for its sender would take a film's own parts from it.
-    let own = |s: &mut String| opening::network(s) == far && !opening::waits_by_nature(s);
+    // What comes over the network with it could have such parts as well.
+    let late = ctx.audio_files.iter().any(|s| opening::needs_own_limits(s));
+    let own = |s: &mut String| opening::network(s) == far && !(far && late) && !opening::needs_own_limits(s);
     let apart: Vec<String> = ctx.audio_files.extract_if(.., |s| !own(s)).collect();
     let free = |option: &str| {
         let own = ctx.options.iter().find(|(k, _)| k == option).map(|(_, v)| v);

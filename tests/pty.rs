@@ -5545,6 +5545,26 @@ fn a_server_never_says_where_to_listen() {
         let asked = std::mem::take(&mut *asked.lock().unwrap());
         assert!(!asked.iter().any(|t| t.contains("multicast")), "{by}: {asked:?}");
     }
+    // Nor does one that sends the sound for a caller's film. It is asked for
+    // packets, as the setting says.
+    let sound = format!(r#","audio_files":["{camera}"]"#);
+    let (session, _) = manifest(&dir, &clip(30), &sound, None);
+    let option = "engine.options.rtsp-transport=\"lavf\"";
+    let own = ["--session", session.to_str().unwrap(), "--set", option];
+    let mut t = Term::spawn("inner-sound-tty", true, &own, Stdio::null(), &[]);
+    let start = Instant::now();
+    while asked.lock().unwrap().len() < 2 {
+        assert!(start.elapsed() < PATIENCE, "{:?}", asked.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b"q");
+    t.wait_exit(PATIENCE);
+    let asked = asked.lock().unwrap();
+    assert!(
+        asked[0].contains("client_port") && asked[1].contains("TCP") && asked.len() == 2,
+        "{asked:?}"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

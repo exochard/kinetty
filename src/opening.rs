@@ -153,15 +153,15 @@ impl Gate {
             .collect();
         // Those on the network follow while the film plays. They name nothing
         // further, but the parts of a film made of several may open as late as
-        // they do, and so may those of the sound that came with it.
-        let waiting = extras.iter().any(|c| waits_by_nature(&c.path));
+        // they do, and so may those of sound from the network that came with it.
+        let rtsp = extras.iter().any(|c| is_rtsp(&c.path));
+        let waiting = extras.iter().any(|c| waits_by_nature(&c.path)) || rtsp && in_packets(mpv);
         let whole = mpv.property("current-demuxer").is_some_and(|d| d != "timeline");
-        let reach = if waiting && whole && self.rules.sound.is_empty() {
+        let reach = if waiting && whole && !self.rules.sound.iter().any(|s| network(s)) {
             Reach::Waiting
         } else {
             Reach::Network
         };
-        let rtsp = extras.iter().any(|c| is(&c.path, &["rtsp", "rtsps"]));
         let follow = || {
             limit(mpv, reach, false)?;
             streams(mpv, reach)?;
@@ -352,6 +352,11 @@ fn hold(mpv: &Mpv, name: &str, limits: &[(&'static str, String)]) -> Result<(), 
     put(mpv, name, &extended(mpv.given(name), &more))
 }
 
+/// Whether RTSP may bring its stream in packets, which need a port here.
+fn in_packets(mpv: &Mpv) -> bool {
+    !["tcp", "http"].contains(&option(mpv, "rtsp-transport").as_str())
+}
+
 /// RTSP to the player alone. For a transmission to a group the server says
 /// where to listen, and it may name any port of this machine.
 fn one_to_one(mpv: &Mpv) -> Result<Limits, Error> {
@@ -443,10 +448,9 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
     let file = file.as_deref().map(to_path);
     let film = || file.as_deref().is_some_and(|f| f.is_file() && is_film(mpv, f));
     // RTSP comes over TCP, unless the viewer's settings say otherwise.
-    let rtsp = is(path, &["rtsp", "rtsps"]);
+    let rtsp = is_rtsp(path);
     let waiting = waits_by_nature(path);
-    let packets = || !["tcp", "http"].contains(&option(mpv, "rtsp-transport").as_str());
-    let reach = if waiting || rtsp && (typed || packets()) {
+    let reach = if waiting || rtsp && (typed || in_packets(mpv)) {
         Reach::Waiting
     } else if typed && is_sdp(path) {
         Reach::Described
@@ -546,6 +550,15 @@ fn is_film(mpv: &Mpv, file: &Path) -> bool {
 fn listed(mpv: &Mpv, lists: &[&str], ending: &str) -> bool {
     let has = |list: &&str| option(mpv, list).split(',').any(|e| e.eq_ignore_ascii_case(ending));
     lists.iter().any(has)
+}
+
+fn is_rtsp(address: &str) -> bool {
+    is(address, &["rtsp", "rtsps"])
+}
+
+/// Whether sound from here cannot share the limits of the film beside it.
+pub fn needs_own_limits(address: &str) -> bool {
+    waits_by_nature(address) || is_rtsp(address)
 }
 
 /// Whether an address names a description of a stream that arrives elsewhere.
@@ -649,7 +662,7 @@ pub fn network(address: &str) -> bool {
 
 /// Whether an address waits for what it plays, or may be told to. It opens with
 /// limits of its own.
-pub fn waits_by_nature(address: &str) -> bool {
+fn waits_by_nature(address: &str) -> bool {
     is(address, &WAITING)
 }
 
