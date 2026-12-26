@@ -4984,6 +4984,219 @@ fn a_key_before_the_media_opens_says_so() {
     assert_eq!(t.wait_exit(wait), Some(0));
 }
 
+/// Run the player away from a terminal, with its history in `state`.
+fn told(state: &Path, args: &[&str]) -> (String, String) {
+    let mut cmd = Command::new(BIN);
+    let out = cmd.env("XDG_STATE_HOME", state).args(args).output().unwrap();
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    (text(out.stdout), text(out.stderr))
+}
+
+#[test]
+fn the_films_played_before_are_listed_and_play_on() {
+    let dir = scratch("recent");
+    let (state, films) = (dir.join("state"), dir.join("films"));
+    std::fs::create_dir(&films).unwrap();
+    assert!(told(&state, &["-r"]).1.contains("No films to list yet"));
+    let wait = Duration::from_secs(8);
+    let env = [("XDG_STATE_HOME", state.to_str().unwrap())];
+    let play = |name: &str, what: &[&str], keys: &[u8]| {
+        let mut t = Term::spawn(name, true, &args(what), Stdio::null(), &env);
+        assert!(t.playing(wait), "{what:?}: {}", t.output());
+        t.send(keys);
+        assert_eq!(t.wait_exit(wait), Some(0));
+        std::fs::read_to_string(&t.trace).unwrap()
+    };
+    let titled = |file: &str, seconds: u32, title: &str| {
+        let film = films.join(file);
+        let mut ffmpeg = Command::new("ffmpeg");
+        ffmpeg.args(["-v", "error", "-i", &clip(seconds), "-c", "copy", "-metadata"]);
+        assert!(
+            ffmpeg
+                .arg(format!("title={title}"))
+                .arg(&film)
+                .status()
+                .unwrap()
+                .success()
+        );
+        film.to_str().unwrap().to_owned()
+    };
+    let short = titled("short.mkv", 6, "Short \x1b]0;owned\x07$(touch owned)");
+    let long = titled("long.mkv", 30, "The Long One");
+    // Seen to its end, and then one left in the middle of a folder.
+    play("recent-end", &["--start", "5", &short], b"");
+    std::fs::remove_file(&short).unwrap();
+    std::fs::copy(clip(6), &short).unwrap();
+    play("recent-end-2", &["--start", "5", &short], b"");
+    std::thread::sleep(Duration::from_millis(20));
+    play("recent-left", &["--start", "15", films.to_str().unwrap()], b" q");
+    let (list, _) = told(&state, &["-r"]);
+    let rows: Vec<&str> = list.lines().collect();
+    assert_eq!(rows.len(), 2, "the replaced film is gone: {list}");
+    assert!(
+        rows[0].starts_with(" 1  The Long One  0:15 of 0:30  ━━━━━━──────  today"),
+        "{list}"
+    );
+    assert!(
+        rows[1].starts_with(" 2  short.mkv  ") && rows[1].contains("  seen, 0:06  ━━━━━━━━━━━━  "),
+        "{list}"
+    );
+    // By a part of its name it plays from where it was left, from anywhere.
+    let log = play("recent-part", &["-r", "long", "one"], b" q");
+    assert!(log.contains("resume at 15."), "{log}");
+    assert!(play("recent-number", &["-r", "2"], b" q").contains("file loaded"));
+    let (list, more) = told(&state, &["-r", "mkv"]);
+    assert_eq!(list.lines().count(), 2);
+    assert!(list.starts_with(" 1  short.mkv"), "the one played last leads: {list}");
+    assert!(more.contains("2 films match"), "{more}");
+    assert!(told(&state, &["-r", "nothing"]).1.contains("not among the films"));
+    // A shell completes the names, one film a line.
+    let (names, _) = told(&state, &["--complete-recent"]);
+    assert_eq!(names.lines().nth(1), Some("The Long One\t0:15 of 0:30"), "{names}");
+    std::fs::remove_file(&long).unwrap();
+    assert_eq!(told(&state, &["-r"]).0.lines().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_film_out_of_a_folder_keeps_its_limits_in_the_list() {
+    let dir = scratch("recent-reach");
+    let (state, films) = (dir.join("state"), dir.join("films"));
+    std::fs::create_dir(&films).unwrap();
+    let film = films.join("film.mkv");
+    std::fs::copy(clip(6), &film).unwrap();
+    // What this names plays only when somebody typed it.
+    let parts = dir.join("parts.txt");
+    std::fs::write(&parts, "ffconcat version 1.0\nfile films/film.mkv\n").unwrap();
+    let wait = Duration::from_secs(8);
+    let env = [("XDG_STATE_HOME", state.to_str().unwrap())];
+    let run = |name: &str, what: &[&str]| {
+        let mut t = Term::spawn(name, true, &args(what), Stdio::null(), &env);
+        let played = t.playing(wait);
+        t.send(b" q");
+        t.wait_exit(wait);
+        played
+    };
+    assert!(run("reach-folder", &[films.to_str().unwrap()]));
+    assert!(run("reach-parts", &[parts.to_str().unwrap()]));
+    assert!(run("reach-again", &["-r", "parts"]));
+    let records: Vec<PathBuf> = std::fs::read_dir(state.join("kinetty"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let record = |name: &str| {
+        let holds = |p: &&PathBuf| !p.ends_with("queue.json") && std::fs::read_to_string(p).unwrap().contains(name);
+        let path = records.iter().find(holds).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        (path, saved)
+    };
+    assert_eq!(record("film.mkv").1["film"]["typed"], false);
+    let (path, mut saved) = record("parts.txt");
+    assert_eq!(saved["film"]["typed"], true);
+    saved["film"]["typed"] = false.into();
+    std::fs::write(path, saved.to_string()).unwrap();
+    assert!(!run("reach-listed", &["-r", "parts"]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_list_of_films_fits_the_terminal_it_is_printed_to() {
+    let dir = scratch("recent-fits");
+    let records = dir.join("state/kinetty");
+    std::fs::create_dir_all(&records).unwrap();
+    for i in 0..60 {
+        use std::os::unix::fs::MetadataExt;
+        let film = dir.join(format!("{i}.mkv"));
+        std::fs::write(&film, "x").unwrap();
+        let m = std::fs::metadata(&film).unwrap();
+        let name = format!("{}-{}-{}-{}.json", m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        let title = match i {
+            0 => "Film \x1b[31m\nred".to_owned(),
+            1 => "--config=Film 1".to_owned(),
+            _ => format!("Film {i}"),
+        };
+        let about = serde_json::json!({"path": film, "title": title, "duration": 100});
+        let saved = serde_json::json!({"position": 50, "marks": {}, "film": about});
+        std::fs::write(records.join(name), saved.to_string()).unwrap();
+    }
+    let state = dir.join("state");
+    let print = |name: &str, more: &[(&str, &str)]| {
+        let mut env = vec![
+            ("XDG_STATE_HOME", state.to_str().unwrap()),
+            (SHELL_JOB, "exec \"$0\" -r > /dev/tty"),
+        ];
+        env.extend(more);
+        let mut t = Term::spawn(name, true, &[], Stdio::null(), &env);
+        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+        assert!(t.wait_for("more", Duration::from_secs(5)));
+        t.output()
+    };
+    let out = print("recent-tty", &[]);
+    assert_eq!(out.lines().filter(|l| l.contains("Film ")).count(), 37, "{out}");
+    assert!(
+        out.contains("23 more: kinetty -r | less") && out.contains("\x1b[38;2;95;135;175m━"),
+        "{out}"
+    );
+    let plain = print("recent-plain", &[("NO_COLOR", "1")]);
+    assert!(!plain.contains('\x1b') && plain.contains("━━━━━━──────"), "{plain}");
+    let (list, _) = told(&state, &["-r"]);
+    assert_eq!(list.lines().count(), 60);
+    assert!(list.contains("Film [31m red") && !list.contains('\x1b'), "{list}");
+    // As an option of its own the name of a film would do something else.
+    let (names, _) = told(&state, &["--complete-recent"]);
+    assert_eq!(names.lines().count(), 59);
+    assert!(!names.contains("--config"), "{names}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn every_option_can_be_completed() {
+    let read = |file: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("completions").join(file);
+        std::fs::read_to_string(path).unwrap()
+    };
+    let help = Command::new(BIN).arg("--help").output().unwrap();
+    let help = String::from_utf8(help.stdout).unwrap();
+    let words = help.split(|c: char| c.is_whitespace() || c == ',');
+    let options: Vec<&str> = words.filter_map(|w| w.strip_prefix("--")).collect();
+    assert!(options.len() > 15, "{options:?}");
+    for (file, before) in [("kinetty.bash", "--"), ("_kinetty", "--"), ("kinetty.fish", " -l ")] {
+        let text = read(file);
+        for option in &options {
+            let named = |(at, _): (usize, &str)| {
+                let rest = &text[at + before.len() + option.len()..];
+                !rest.starts_with(|c: char| c.is_alphanumeric() || c == '-')
+            };
+            let found = text.match_indices(&format!("{before}{option}")).any(named);
+            assert!(found, "{file} lacks --{option}");
+        }
+    }
+    // Bash hands over a title as one word and runs nothing that is in it.
+    let dir = scratch("complete");
+    let fake = "printf 'Show 2: $(touch owned) `touch owned`;x\\t0:01 of 0:02\\nOther\\tseen\\n'";
+    std::fs::write(dir.join("kinetty"), format!("#!/bin/sh\n{fake}\n")).unwrap();
+    let script = "compopt() { :; }; . \"$1\"; shift; COMP_WORDS=(\"$@\"); COMP_CWORD=$(($# - 1))
+        _kinetty \"$1\"; printf '%s\\n' \"${COMPREPLY[@]}\"";
+    let complete = |words: &[&str]| {
+        let mut bash = Command::new("bash");
+        bash.args(["--norc", "-c", script, "bash"]);
+        bash.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("completions/kinetty.bash"));
+        let out = bash.arg("./complete").args(words).current_dir(&dir).output().unwrap();
+        assert!(out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    };
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::rename(dir.join("kinetty"), dir.join("complete")).unwrap();
+    std::fs::set_permissions(dir.join("complete"), PermissionsExt::from_mode(0o755)).unwrap();
+    let rest = r"\ \$\(touch\ owned\)\ \`touch\ owned\`\;x";
+    assert_eq!(complete(&["-r", "sho"]), format!(r"Show\ 2:{rest}"));
+    assert_eq!(complete(&["-r", r"Show\ 2", ":"]), rest);
+    assert_eq!(complete(&["-r", "zzz"]), "");
+    assert_eq!(complete(&["--rec"]), "--recent");
+    assert!(!dir.join("owned").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_film_without_an_end_plays_like_one_of_unknown_length() {
     let dir = scratch("endless");

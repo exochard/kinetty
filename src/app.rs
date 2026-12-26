@@ -26,16 +26,17 @@ use crate::kitty::{self, Frame, FramePixels};
 use crate::link::Link;
 use crate::mpv::EndReason;
 use crate::navigation::Prefix;
-use crate::opening::{self, Extra, Rules};
+use crate::opening::{self, Extra, Origin, Rules};
 use crate::playlist::{self, Edit, Item};
 use crate::render::{self, Renderer, Target};
 use crate::save::Saving;
 use crate::session::{EndKind, Events, Manifest, Outcome, Skip};
 use crate::term::{self, Out, TextSink};
-use crate::text::language;
+use crate::text::{language, media_name};
 use crate::thumbs::{Thumb, Thumbnailer};
 use crate::timeline::{Motion, PendingSeek, Scrub};
 use crate::ui::{self, Hit, Layout};
+use crate::watch::{Film, Left};
 
 pub enum AppEvent {
     Input(TermEvent),
@@ -487,8 +488,8 @@ impl Last {
                 if let Some(path) = &result {
                     let _ = crate::session::write_result(path, &outcome);
                 }
-                let place = store
-                    .map(|(mut store, opened)| store.finish(outcome.position.or(store.left), &opened, &outcome.marks));
+                let place =
+                    store.map(|(mut store, opened)| store.finish(Left::At(outcome.position), &opened, &outcome.marks));
                 for part in &parts {
                     let _ = std::fs::remove_file(part);
                 }
@@ -687,7 +688,7 @@ pub fn run(
 
     let backend = CrosstermBackend::new(TextSink::new(writer.sender()));
     let mut terminal = Terminal::new(backend)?;
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let no_color = term::no_color();
     ctx.events.send(&serde_json::json!({"event": "started"}));
     let mut app = App::new(
         settings,
@@ -764,7 +765,7 @@ pub fn run(
     app.set_prop("pause", "yes".into());
     let place = app.ctx.store.as_mut().map(|store| {
         // Leaving before the first picture keeps the place.
-        store.finish(app.media.time.or(store.left), &app.nav.marks, &app.nav.changed)
+        store.finish(Left::At(app.media.time), &app.nav.marks, &app.nav.changed)
     });
     // From here on mpv has to answer. The place needs only the disk, however
     // slow that is.
@@ -1522,6 +1523,9 @@ impl App {
         {
             self.last_progress = Some(now);
             self.send_progress();
+            if let (Some(store), Some(length)) = (&mut self.ctx.store, self.media.duration) {
+                store.lasts(length);
+            }
             let last = Last {
                 outcome: self.outcome(),
                 store: self.ctx.store.clone().map(|store| (store, self.nav.marks.clone())),
@@ -1803,8 +1807,16 @@ impl App {
                 self.ui.scrub = None;
                 self.offered = None;
                 if let Some(store) = &mut self.ctx.store {
-                    let path = self.engine.property("path").unwrap_or_default();
-                    match store.open(&path) {
+                    let read = |name: &str| self.engine.property(name);
+                    let path = read("path").unwrap_or_default();
+                    let index = read("playlist-playing-pos").unwrap_or_default();
+                    let film = Film {
+                        title: media_name(&read("media-title").unwrap_or_default(), &path),
+                        duration: read("duration").and_then(|d| d.parse().ok()).filter(lasting),
+                        typed: self.rules.origin(&self.engine, &index, &path) == Origin::Typed,
+                        path,
+                    };
+                    match store.open(film) {
                         Ok(saved) => {
                             self.nav.marks = saved.marks;
                         }
@@ -1864,12 +1876,11 @@ impl App {
                     None => reason,
                 };
                 if let Some(store) = &mut self.ctx.store {
-                    let pos = if matches!(reason, EndReason::Eof) {
-                        None
-                    } else {
-                        self.media.time.or(store.left)
+                    let left = match reason {
+                        EndReason::Eof => Left::Seen,
+                        _ => Left::At(self.media.time),
                     };
-                    if store.finish(pos, &self.nav.marks, &self.nav.changed).is_err() {
+                    if store.finish(left, &self.nav.marks, &self.nav.changed).is_err() {
                         self.say(Tone::Error, "Cannot save local history");
                     }
                     self.media.time = None;

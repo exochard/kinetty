@@ -27,7 +27,7 @@ cargo install --locked --git https://github.com/exochard/kinetty
 kinetty --check
 ```
 
-From a clone, `make install` builds kinetty and puts it in `~/.local/bin`. Run it again after `git pull` to update; set `PREFIX` to install somewhere else.
+From a clone, `make install` builds kinetty and puts it in `~/.local/bin`, with Tab completion for bash, zsh and fish. Run it again after `git pull` to update; set `PREFIX` to install somewhere else.
 
 `--check` tests your terminal and libmpv without playing anything. Install FFmpeg too if you want to search subtitles embedded in a video.
 
@@ -80,7 +80,7 @@ This needs text subtitles: a local SRT, VTT or ASS file, or a track inside a loc
 
 ## Pick up where you stopped
 
-Local files keep their position and marks, even if you close the terminal while they play. `kinetty --resume` reopens your last playlist. `--no-history` plays without reading or saving any of it.
+Local files keep their position and marks, even if you close the terminal while they play. `kinetty -r` lists the films you played before and how far you got; `kinetty -r 2` or `kinetty -r steel` plays one on. `kinetty --resume` reopens your last playlist. `--no-history` plays without reading or saving any of it.
 
 ## Over SSH
 

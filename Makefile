@@ -19,6 +19,9 @@ bench: build
 
 install: build
 	install -Dm755 "$(BIN)" "$(DESTDIR)$(PREFIX)/bin/kinetty"
+	install -Dm644 completions/kinetty.bash "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/kinetty"
+	install -Dm644 completions/_kinetty "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_kinetty"
+	install -Dm644 completions/kinetty.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/kinetty.fish"
 
 dist:
 	RUSTFLAGS="$${RUSTFLAGS:-} --remap-path-prefix=$$HOME=~ --remap-path-prefix=$$PWD=." $(CARGO) build --locked --release

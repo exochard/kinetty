@@ -22,7 +22,7 @@ def package(binary, host):
         *[(Path(p), p) for p in (
             "LICENSE", "README.md", "CONVENTIONS.md", "ARCHITECTURE.md", "docs/manual.md", "docs/images/demo.webp",
             "docs/images/dialogue.webp", "src/session.rs", "examples/review.py",
-            "examples/demo.sh",
+            "examples/demo.sh", "completions/kinetty.bash", "completions/_kinetty", "completions/kinetty.fish",
         )],
     ]
     with archive.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as stream:

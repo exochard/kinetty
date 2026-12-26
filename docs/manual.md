@@ -111,13 +111,29 @@ install -Dm755 kinetty-*/bin/kinetty "$HOME/.local/bin/kinetty"
 kinetty --check
 ```
 
+The archive also holds a completion file for bash, zsh and fish under `completions`; the next section says where each belongs.
+
+## Completion
+
+`make install` puts these under `share` in its `PREFIX`:
+
+| Shell | File |
+| --- | --- |
+| bash | `share/bash-completion/completions/kinetty` |
+| zsh | `share/zsh/site-functions/_kinetty` |
+| fish | `share/fish/vendor_completions.d/kinetty.fish` |
+
+bash (with the bash-completion package) and fish look in `~/.local/share` by themselves. zsh needs `fpath=(~/.local/share/zsh/site-functions $fpath)` before `compinit` in `.zshrc`. After `kinetty -r`, Tab completes the names of the films you played.
+
 ## Resume local playback
 
 Open a local file again to continue where you left off. When you reach the end, the next play starts from the beginning. Letter marks survive both quitting and finishing. Use `--start 0` to start at the beginning without losing your marks.
 
+Run `kinetty -r` for a table of the films you played, the latest first, with how far you got in each. Add its number to play one on, as in `kinetty -r 2`, or any part of its title or file name, as in `kinetty -r steel`. When several fit, the table shows those, with the same numbers. Two films with one title go by their file names. A terminal gets as many rows as it has room for; `kinetty -r | less` has them all. Films that were moved, changed or deleted are left out.
+
 Run `kinetty --resume` to reopen the last local queue with your edits. Missing files are skipped. If the current file is gone, playback starts with the next available item or the last remaining one.
 
-The queue contains absolute paths. Kinetty writes it on exit under `$XDG_STATE_HOME/kinetty` (default `~/.local/state/kinetty`). Each local file has a separate record for its marks and position. Replacing the file or changing its modification time starts a fresh record.
+The queue contains absolute paths. Kinetty writes it on exit under `$XDG_STATE_HOME/kinetty` (default `~/.local/state/kinetty`). Each local file has a separate record for its marks and position, its path, title and length. Replacing the file or changing its modification time starts a fresh record.
 
 Use `--no-history` to leave saved playback state untouched and start without it. URLs and standard input on the command line disable history for that run. Caller sessions keep their own state.
 
@@ -193,7 +209,7 @@ Two things reach further. A Matroska film with linked chapters finds the parts i
 
 An address that waits for somebody to send, rather than asking for the film, plays only when you type it: `srt://` and `rist://` as listeners, and `udp://` and `rtp://` unless they name a multicast group.
 
-After `--resume`, whatever came out of a list or a folder keeps these limits.
+After `--resume` or `-r`, whatever came out of a list or a folder keeps these limits.
 
 ## Callers
 

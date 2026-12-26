@@ -35,7 +35,11 @@ impl Size {
     }
 }
 
-pub fn size(tty: &File) -> io::Result<Size> {
+pub fn no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+pub fn size(tty: &impl AsRawFd) -> io::Result<Size> {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: TIOCGWINSZ fills a winsize we own.
     if unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) } != 0 {

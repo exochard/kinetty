@@ -1,0 +1,31 @@
+#compdef kinetty
+
+_kinetty_recent() {
+    local -a names shown
+    local name left
+    while IFS=$'\t' read -r name left; do
+        names+=("$name") shown+=("$name  $left")
+    done < <(${(Q)words[1]} --complete-recent 2>/dev/null)
+    # Any part of a name, whatever its case.
+    compadd -M 'm:{[:lower:][:upper:]}={[:upper:][:lower:]} l:|=* r:|=*' -l -d shown -a -- names
+}
+
+_arguments -s \
+    '(-r --recent)'{-r,--recent}'[list the films played before, or play one]:film:_kinetty_recent' \
+    '--resume[reopen the last local queue]' \
+    '--no-history[play without local history]' \
+    '--session[play the session of a manifest]:manifest:_files' \
+    '--capabilities[print the caller contract as JSON]' \
+    '--list-marks[print the saved marks of a file as JSON]:file:_files' \
+    '--profile[settings profile]:profile:' \
+    '--config[settings file]:file:_files' \
+    '*--set[override a setting]:key=value:' \
+    '--print-config[print the effective settings]' \
+    '--sample-config[print a sample settings file]' \
+    '--check[check the terminal and the engine]' \
+    '--report[print checks that can be shared]' \
+    '--start[start position]:time:' \
+    '--title[title to show]:title:' \
+    '(- *)'{-h,--help}'[print the options]' \
+    '(- *)'{-V,--version}'[print the version]' \
+    '*:media:_files'

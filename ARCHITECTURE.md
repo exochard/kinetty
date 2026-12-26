@@ -37,6 +37,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `timeline.rs` maps media time to terminal columns and tracks jumps and pending seeks.
 - `schedule.rs` chooses the next redraw and wake-up deadlines.
 - `watch.rs` saves standalone local playback under the XDG state directory. Caller sessions bypass this store.
+- `recent.rs` prints the films of that store for `kinetty -r`, picks one by number or name, and feeds the shell completions in `completions/`. Titles come out of film files: every reader treats them as text and never lets a shell evaluate one.
 - `app.rs`: the event loop, actions, the command line, mouse handling.
 - `ui.rs`: the ruler, the status line and the panels. An open panel is a split: the picture gets the cells beside or above it. `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
 - `actions.rs`: the action registry used by bindings, help and the config sample.

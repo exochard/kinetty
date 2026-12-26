@@ -18,6 +18,7 @@ mod navigation;
 mod opening;
 mod playlist;
 mod png;
+mod recent;
 mod render;
 mod save;
 mod schedule;
@@ -45,6 +46,13 @@ struct Cli {
     /// Reopen the last local queue at the playing item.
     #[arg(long, conflicts_with_all = ["session","media","no_history"])]
     resume: bool,
+    /// List the films played before, or play one by its number or a part of its name.
+    #[arg(short, long, value_name = "FILM", num_args = 0..)]
+    #[arg(conflicts_with_all = ["session", "media", "resume", "no_history"])]
+    recent: Option<Vec<OsString>>,
+    /// Print the films `-r` can play, for the completion of a shell.
+    #[arg(long, exclusive = true, hide = true)]
+    complete_recent: bool,
     /// Play without reading or updating local history.
     #[arg(long, conflicts_with = "session")]
     no_history: bool,
@@ -99,19 +107,19 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let prints = cli.report || cli.check || cli.capabilities || cli.sample_config || cli.print_config;
-    if prints || cli.list_marks.is_some() {
-        // `kinetty --print-config | head` ends as quietly as `cat` does.
-        // SAFETY: no other thread runs yet, and the default action is valid.
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    if prints || cli.list_marks.is_some() || cli.complete_recent {
+        end_with_the_pipe();
+    }
+    if cli.complete_recent {
+        return recent::complete().map(|()| ExitCode::SUCCESS);
     }
     if let Some(path) = &cli.list_marks {
         let path = text::from_bytes(path.as_bytes());
         anyhow::ensure!(text::to_path(&path).is_file(), "expected a local file");
-        let mut store = watch::Store::new().ok_or_else(|| anyhow::anyhow!("no state directory"))?;
-        let saved = store.open(&path)?;
+        let store = watch::Store::new().ok_or_else(|| anyhow::anyhow!("no state directory"))?;
         println!(
             "{}",
-            serde_json::json!({"contract":session::CONTRACT,"marks":saved.marks})
+            serde_json::json!({"contract":session::CONTRACT,"marks":store.marks(&path)?})
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -144,6 +152,17 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         return check(false);
     }
 
+    let chosen = match &cli.recent {
+        None => None,
+        Some(words) => {
+            let words: Vec<String> = words.iter().map(|w| text::from_bytes(w.as_bytes())).collect();
+            match recent::choose(&words.join(" "), &settings().unwrap_or_default())? {
+                Some(film) => Some(film),
+                None => return Ok(ExitCode::SUCCESS),
+            }
+        }
+    };
+
     // The caller waits for a result file, so from here on every end writes one,
     // and a signal must not end the player before it could.
     let signals = term::Signals::install()?;
@@ -163,7 +182,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     };
     let play = || {
         let settings = settings()?;
-        let ctx = context(&cli, manifest)?;
+        let ctx = context(&cli, manifest, chosen)?;
         app::run(
             settings,
             ctx,
@@ -186,6 +205,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::from(outcome.exit_code()))
 }
 
+/// `kinetty --print-config | head` ends as quietly as `cat` does.
+fn end_with_the_pipe() {
+    // SAFETY: no other thread runs yet, and the default action is valid.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+}
+
 /// Tell the caller why nothing was played.
 fn report_failure(result: Option<&std::path::Path>, error: &anyhow::Error) {
     let Some(path) = result else { return };
@@ -195,16 +220,27 @@ fn report_failure(result: Option<&std::path::Path>, error: &anyhow::Error) {
     }
 }
 
-/// What to play: the caller's session, the last queue, or what was typed.
-fn context(cli: &Cli, manifest: Option<session::Manifest>) -> anyhow::Result<app::Context> {
-    let mut ctx = match manifest {
-        Some(m) => {
+/// What to play: the caller's session, a film from before, the last queue, or
+/// what was typed.
+fn context(
+    cli: &Cli,
+    manifest: Option<session::Manifest>,
+    chosen: Option<watch::Film>,
+) -> anyhow::Result<app::Context> {
+    let mut ctx = match (manifest, chosen) {
+        (Some(m), _) => {
             if m.source == "-" {
                 stdin_holds_media()?;
             }
             app::Context::from_manifest(m).map_err(anyhow::Error::msg)?
         }
-        None if cli.resume => {
+        (None, Some(film)) => {
+            let listed = (!film.typed).then(|| film.path.clone());
+            let mut ctx = app::Context::standalone(vec![film.path]);
+            ctx.listed = listed.into_iter().collect();
+            ctx
+        }
+        (None, None) if cli.resume => {
             let queue = watch::resume()?;
             let listed = queue.listed();
             let mut ctx = app::Context::standalone(queue.files);
@@ -212,7 +248,7 @@ fn context(cli: &Cli, manifest: Option<session::Manifest>) -> anyhow::Result<app
             ctx.queue_start = Some(queue.index);
             ctx
         }
-        None => {
+        (None, None) => {
             if cli.media.is_empty() {
                 anyhow::bail!("nothing to play. Give a file, a URL or - for standard input (see --help).");
             }
