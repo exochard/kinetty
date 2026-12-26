@@ -1,7 +1,7 @@
 //! The event loop. One thread owns all state: it applies input, engine
 //! events and timers, sends commands to mpv and redraws.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -32,6 +32,7 @@ use crate::render::{self, Renderer, Target};
 use crate::save::Saving;
 use crate::session::{EndKind, Events, Manifest, Outcome, Skip};
 use crate::term::{self, Out, TextSink};
+use crate::text::language;
 use crate::thumbs::{Thumb, Thumbnailer};
 use crate::timeline::{Motion, PendingSeek, Scrub};
 use crate::ui::{self, Hit, Layout};
@@ -95,7 +96,7 @@ pub struct Media {
     pub playlist_pos: Option<usize>,
     pub playlist_count: usize,
     /// Items of the playlist that did not play, by mpv's ids.
-    pub failed: BTreeSet<i64>,
+    pub failed: BTreeMap<i64, String>,
     pub path: String,
 }
 
@@ -335,6 +336,8 @@ pub struct Ui {
     kept_filter: Option<String>,
     pub pending_seek: Option<PendingSeek>,
     subtitle_position: u32,
+    /// Size of the captions as mpv has it, see `fit_captions`.
+    caption_scale: f64,
     pub message: Option<Message>,
     pub full_terminal: bool,
     pub layout: Layout,
@@ -817,7 +820,7 @@ fn line_shader(mpv: &crate::mpv::Mpv) -> anyhow::Result<std::fs::File> {
 }
 
 /// The mpv options the settings decide, unset where they leave mpv's own.
-fn player_options(s: &Settings) -> [(&'static str, Option<String>); 8] {
+fn player_options(s: &Settings) -> [(&'static str, Option<String>); 9] {
     let text = |t: &String| Some(t.clone()).filter(|t| !t.is_empty());
     let sub = &s.subtitles;
     let scaled = (sub.scale - 1.0).abs() > f64::EPSILON;
@@ -826,6 +829,8 @@ fn player_options(s: &Settings) -> [(&'static str, Option<String>); 8] {
         ("sub-font", text(&sub.font)),
         ("sub-border-size", sub.border.map(|b| format!("{b}"))),
         ("sub-pos", sub.position.map(|p| format!("{}", p.clamp(0.0, 150.0)))),
+        // One line then keeps about the distance from its edge of the one below, and two still clear it.
+        ("secondary-sub-pos", Some("12".into())),
         (
             "sub-ass-override",
             Some(if sub.keep_ass_style { "no" } else { "force" }.into()),
@@ -1080,6 +1085,7 @@ impl App {
         screen: kitty::Answers,
     ) -> Self {
         let full = settings.ui.full_terminal;
+        let caption_scale = settings.subtitles.scale;
         let on_gpu = renderer_stats.gpu.load(Ordering::SeqCst);
         let skipped = vec![false; ctx.skips.len()];
         App {
@@ -1120,6 +1126,7 @@ impl App {
                 kept_filter: None,
                 pending_seek: None,
                 subtitle_position: 100,
+                caption_scale,
                 message: None,
                 full_terminal: full,
                 layout: Layout::default(),
@@ -1781,7 +1788,7 @@ impl App {
                 }
                 match reason {
                     EndReason::Error(e) | EndReason::NotOpened(e) => {
-                        self.media.failed.insert(item);
+                        self.media.failed.insert(item, e.clone());
                         // Among others the item needs its name: the next one is on the screen by now.
                         let items = playlist::read(&self.engine).unwrap_or_default();
                         let label = items.iter().find(|i| i.id == item).filter(|_| items.len() > 1);
@@ -2134,7 +2141,8 @@ impl App {
             TrackPick::Next | TrackPick::Off => return Ok(None),
             TrackPick::Id(id) => named(&|t| t.id == *id),
             TrackPick::Lang(lang) => {
-                named(&|t| t.lang.eq_ignore_ascii_case(lang) || t.title.to_lowercase().contains(lang))
+                let same = |t: &Track| language(&t.lang).eq_ignore_ascii_case(language(lang));
+                named(&|t| same(t) || t.title.to_lowercase().contains(lang))
             }
         };
         if let Err(Some(shown)) = found {
@@ -2732,6 +2740,16 @@ impl App {
         self.preview_command(command::resolve(line, &self.settings.aliases)?)
     }
 
+    /// What a command that changes a value starts from.
+    pub fn now_at(&self, command: &str) -> String {
+        match command {
+            "volume" => format!("   now {:.0}%", self.volume()),
+            "speed" => format!("   now {:.2}×", self.speed()),
+            "sub-delay" => format!("   now {}", crate::text::seconds(self.subtitle_delay())),
+            _ => String::new(),
+        }
+    }
+
     fn preview_command(&self, cmd: Command) -> Result<(String, Option<f64>), String> {
         let now = self.shown_time().unwrap_or(0.0);
         Ok(match cmd {
@@ -2770,7 +2788,8 @@ impl App {
             }
             Command::Write(name, over) => {
                 let file = self.picture_file(&name, over)?;
-                (format!("save {}", crate::text::clean(&file.to_string_lossy())), None)
+                let whole = std::path::absolute(&file).unwrap_or(file);
+                (format!("save {}", crate::text::from_home(&whole)), None)
             }
             Command::Profile(name) => (format!("profile {name}"), None),
             Command::Episode(ep) if !self.ctx.is_session() => {
@@ -2955,6 +2974,7 @@ impl App {
                 .unwrap_or_default();
             match name {
                 "volume" => self.set_volume(value.parse().unwrap_or(100.0)),
+                "sub-scale" if !self.caption_size_given() => self.fit_captions(),
                 _ => self.set_prop(name, value),
             }
             if name == "sub-pos" {
@@ -3425,7 +3445,7 @@ impl App {
             ui::RowAction::SubScale => {
                 let v = self.settings.subtitles.scale + if up { 0.1 } else { -0.1 };
                 self.settings.subtitles.scale = (v.clamp(0.3, 3.0) * 10.0).round() / 10.0;
-                self.set_prop("sub-scale", format!("{:.1}", self.settings.subtitles.scale));
+                self.fit_captions();
                 self.remember("subtitles.scale", |s| &mut s.subtitles.scale);
             }
             ui::RowAction::SubPos => {
@@ -3875,6 +3895,39 @@ impl App {
         });
     }
 
+    /// Whether an mpv option decides how large the captions are.
+    fn caption_size_given(&self) -> bool {
+        ["sub-scale", "sub-font-size"].iter().any(|name| {
+            self.settings.engine.options.contains_key(*name) || self.ctx.options.iter().any(|(key, _)| key == name)
+        })
+    }
+
+    /// Captions shrink with the picture. Where they would end up smaller than
+    /// the text around it, or too coarse to read on a slow link, they grow.
+    /// What the settings say counts from there.
+    fn fit_captions(&mut self) {
+        // mpv draws a line 38 units high where the picture has 720.
+        let line = |height: u32| 38.0 * f64::from(height) / 720.0;
+        let (shown, sent) = (
+            self.ui.layout.video_px.3,
+            self.renderer_stats.size.load(Ordering::Relaxed) as u32,
+        );
+        let cell = 1.25 * f64::from(self.ui.size.cell_h());
+        let mut grown: f64 = 1.0;
+        if !self.caption_size_given() {
+            for (least, height) in [(cell, shown), (16.0, sent)] {
+                if height > 0 {
+                    grown = grown.max(least / line(height));
+                }
+            }
+        }
+        let scale = (self.settings.subtitles.scale * grown.min(3.0) * 100.0).round() / 100.0;
+        if scale != self.ui.caption_scale {
+            self.ui.caption_scale = scale;
+            self.set_prop("sub-scale", format!("{scale}"));
+        }
+    }
+
     fn draw(&mut self, io: &mut Io<'_>) -> anyhow::Result<()> {
         let now = Instant::now();
         // A preview belongs to the visible timeline; it goes when that hides.
@@ -3915,6 +3968,7 @@ impl App {
                 self.set_prop("sub-pos", position.to_string());
             }
         }
+        self.fit_captions();
         self.update_target(io);
         let app = &*self;
         io.terminal.draw(|f| ui::draw(f, app, &app.ui.layout))?;

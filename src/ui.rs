@@ -33,13 +33,21 @@ pub enum Hit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Swatch(Color),
+    /// The cells beside the picture.
+    Matte,
     Text,
     Muted,
     Accent,
+    /// The first row of a panel, the name of a group of rows, and what a
+    /// search found in a line.
+    Title,
+    Heading,
+    Match,
     /// The row under the cursor, and the edge and words that stand out on it.
     Row,
     RowAccent,
     RowDanger,
+    RowMatch,
     /// Waiting for data, or a doubtful state.
     Warning,
     Danger,
@@ -77,6 +85,8 @@ pub struct Layout {
     pub menu_first: usize,
     menu_rows: usize,
     pub video_cells: Option<Rect>,
+    /// Cells around the picture that it leaves free, wholly or in part.
+    matte: Vec<Rect>,
 }
 
 impl Layout {
@@ -124,9 +134,20 @@ impl Layout {
 
 // The cell rectangle of the video, kept beside the pixel one for hit tests.
 impl Layout {
-    fn set_video(&mut self, size: Size, px: (u32, u32, u32, u32)) {
+    fn set_video(&mut self, size: Size, area: Rect, px: (u32, u32, u32, u32)) {
         self.video_px = px;
         let (cw, ch) = (size.cell_w(), size.cell_h());
+        // The cells the picture covers whole, and what is left on each side.
+        let left = (px.0.div_ceil(cw) as u16).clamp(area.x, area.right());
+        let right = (((px.0 + px.2) / cw) as u16).clamp(left, area.right());
+        let top = (px.1.div_ceil(ch) as u16).clamp(area.y, area.bottom());
+        let bottom = (((px.1 + px.3) / ch) as u16).clamp(top, area.bottom());
+        self.matte = vec![
+            Rect::new(area.x, area.y, area.width, top - area.y),
+            Rect::new(area.x, bottom, area.width, area.bottom() - bottom),
+            Rect::new(area.x, top, left - area.x, bottom - top),
+            Rect::new(right, top, area.right() - right, bottom - top),
+        ];
         self.video_cells = Some(Rect::new(
             (px.0 / cw) as u16,
             (px.1 / ch) as u16,
@@ -137,10 +158,14 @@ impl Layout {
 }
 
 struct Glyph {
-    /// Start of a chapter on the ruler, and the play head.
+    /// On the ruler: the start of a chapter, the play head and the rest of the
+    /// film where no colour tells them apart, a line that was found, and the
+    /// line under the cursor.
     chapter: char,
     head: char,
+    rest: char,
     line: char,
+    chosen: char,
     split: &'static str,
     /// Left edge of the row under the cursor.
     edge: &'static str,
@@ -150,7 +175,9 @@ struct Glyph {
 const UNICODE: Glyph = Glyph {
     chapter: '▏',
     head: '┃',
+    rest: '─',
     line: '·',
+    chosen: '▾',
     split: "│",
     edge: "▎",
     ell: false,
@@ -159,7 +186,9 @@ const UNICODE: Glyph = Glyph {
 const ASCII: Glyph = Glyph {
     chapter: '|',
     head: '#',
+    rest: '-',
     line: '.',
+    chosen: 'v',
     split: "|",
     edge: ">",
     ell: true,
@@ -291,7 +320,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
     // Without colour the cells of the status rows cannot cover a picture.
     let under = if app.ui.no_color && rows >= 6 { 2 } else { 0 };
     let whole = Rect::new(0, 0, cols, rows - under);
-    l.set_video(s, video_rect(s, whole, app.ui.full_terminal, aspect));
+    l.set_video(s, whole, video_rect(s, whole, app.ui.full_terminal, aspect));
     if cols < 10 || rows < 2 {
         return l;
     }
@@ -388,6 +417,17 @@ fn status_note(app: &App, g: &Glyph) -> Option<(String, Role)> {
     Some((own(g, m.text.clone()), role))
 }
 
+/// Why nothing moves.
+fn waits_for(app: &App, t: f64) -> String {
+    if !app.media.ready() {
+        "opening".into()
+    } else if app.media.seeking.is_some() {
+        format!("seeking to {}", clock(t))
+    } else {
+        "buffering".into()
+    }
+}
+
 /// One row: the state, the clock, what plays, and what differs from normal.
 fn layout_status(
     app: &App,
@@ -402,7 +442,7 @@ fn layout_status(
     let (state, tone) = if app.ui.waiting {
         ("WAIT", Role::Warning)
     } else if app.media.paused {
-        ("PAUSE", Role::RowAccent)
+        ("PAUSE", Role::Mark)
     } else {
         ("PLAY", Role::RowAccent)
     };
@@ -461,9 +501,11 @@ fn layout_status(
         };
         right.push((format!("subs {text}"), Role::Muted, tracks));
     }
-    // The time comes first; what does not fit beside it goes, languages before the rest.
+    // The time comes first, then a message. What does not fit beside them goes,
+    // languages before the rest.
     let wide = |right: &[(String, Role, Option<Hit>)]| right.iter().map(|(t, ..)| width(t) as u16 + 2).sum::<u16>();
-    while x + wide(&right) > cols && right.pop().is_some() {}
+    let said = note.as_ref().map_or(0, |(text, _)| width(text));
+    while usize::from(x + wide(&right)) + said > cols.into() && right.pop().is_some() {}
     if app.ui.precision.is_some() {
         // The keys of the precise seek need the row.
         right.clear();
@@ -471,16 +513,27 @@ fn layout_status(
     let mut rx = cols - wide(&right);
     let room = rx.saturating_sub(x) as usize;
     if room >= 6 {
-        let (text, role) = note.unwrap_or_else(|| {
-            let title = app.display_title();
-            let chapter = app.current_chapter_title(t);
-            let chapter = chapter.filter(|c| l.bar.is_none() && room > width(&title) + width(c) + 3);
-            (
-                title + &chapter.map(|c| format!("  {c}")).unwrap_or_default(),
-                Role::Text,
-            )
-        });
-        push(&mut l.items, x, y, vec![(fit(&text, room, g.ell), role)], None, true);
+        let mut title = app.display_title();
+        let note = note.or_else(|| app.ui.waiting.then(|| (waits_for(app, t), Role::Warning)));
+        let spans = match note {
+            // What it says goes after the title, or in its place when only one fits.
+            Some((text, role)) => {
+                let both = app.ui.precision.is_none() && width(&title) + 3 + width(&text) <= room;
+                let mut spans = vec![(fit(&text, room, g.ell), role)];
+                if both && !title.is_empty() {
+                    spans.insert(0, (title + "   ", Role::Muted));
+                }
+                spans
+            }
+            None => {
+                let chapter = app.current_chapter_title(t);
+                if let Some(c) = chapter.filter(|c| l.bar.is_none() && room > width(&title) + width(c) + 3) {
+                    title = format!("{title}  {c}");
+                }
+                vec![(fit(&title, room, g.ell), Role::Text)]
+            }
+        };
+        push(&mut l.items, x, y, spans, None, true);
     }
     for (text, role, hit) in right {
         rx = push(&mut l.items, rx, y, vec![(text, role)], hit, true) + 2;
@@ -494,14 +547,23 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, y: u16,
     let half = (cols / 2) as usize;
     let mut hint: Spans = Vec::new();
     if app.ui.searching {
-        hint.push(("Find dialogue".into(), Role::Muted));
+        hint.push(("Search dialogue".into(), Role::Muted));
     } else {
         match app.preview(&ed.text) {
-            Ok((text, _)) if !text.is_empty() => hint.push((own(g, text), Role::Accent)),
+            Ok((text, _)) if !text.is_empty() => {
+                // The end of a long path says more than its beginning.
+                let room = usize::from(cols.saturating_sub(x + 4));
+                hint.push((crate::text::fit_end(&own(g, text), room, g.ell), Role::Accent));
+            }
             Ok(_) => {}
             Err(_) if !ed.text.contains(' ') => {
                 let names: Vec<&str> = crate::command::names(&ed.text, &app.settings.aliases);
-                hint.push((fit(&names.join("  "), half, g.ell), Role::Muted));
+                let found = crate::command::complete(&ed.text);
+                let text = match (names.as_slice(), found.as_slice()) {
+                    ([_], [one]) => format!("{}{}", one.usage, app.now_at(one.name)),
+                    _ => names.join("  "),
+                };
+                hint.push((fit(&own(g, text), half, g.ell), Role::Muted));
                 if !names.is_empty() {
                     hint.push(("   Tab ".into(), Role::Text));
                     hint.push(("complete".into(), Role::Muted));
@@ -549,6 +611,7 @@ fn layout_tip(app: &App, l: &mut Layout, bar: Rect) {
 }
 
 fn short_lang(id: i64, lang: &str, title: &str) -> String {
+    let lang = crate::text::language(lang);
     if !lang.is_empty() {
         crate::text::clean(lang)
     } else if !title.is_empty() {
@@ -569,7 +632,23 @@ pub fn key_label(k: &str) -> String {
         "right" => "→".into(),
         "up" => "↑".into(),
         "down" => "↓".into(),
-        other => other.replace("shift-left", "Shift ←").replace("shift-right", "Shift →"),
+        other => {
+            let words = [("shift-", "Shift-"), ("alt-", "Alt-"), ("ctrl-", "Ctrl-")];
+            let arrows = [("left", "←"), ("right", "→"), ("up", "↑"), ("down", "↓")];
+            let (mut held, mut key) = (String::new(), other);
+            while let Some((rest, word)) = words
+                .iter()
+                .find_map(|(name, word)| Some((key.strip_prefix(name)?, word)))
+            {
+                held.push_str(word);
+                key = rest;
+            }
+            let key = arrows
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map_or(key, |(_, arrow)| arrow);
+            held + key
+        }
     }
 }
 
@@ -594,7 +673,8 @@ fn ruler_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Spans {
             } else {
                 Role::Rest
             };
-            (" ".to_string(), role)
+            let plain = app.ui.no_color && role == Role::Rest;
+            (if plain { g.rest } else { ' ' }.to_string(), role)
         })
         .collect();
     // Names from the file, or the parts a caller marked when it has none.
@@ -602,8 +682,9 @@ fn ruler_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Spans {
     if parts.is_empty() {
         parts = app.skip_ranges().iter().map(|s| (s.start, s.kind.clone())).collect();
     }
-    if app.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue) {
-        let delay = app.subtitle_delay();
+    let delay = app.subtitle_delay();
+    let list = app.ui.menus.last().filter(|m| m.kind == MenuKind::Dialogue);
+    if list.is_some() && !app.nav.query.is_empty() {
         for cue in (0..app.nav.matches.len()).filter_map(|i| app.nav.cue(i)) {
             if inside(cue.start + delay) {
                 cells[col_of(cue.start + delay)].0 = g.line.into();
@@ -640,8 +721,7 @@ fn ruler_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Spans {
     let marks = app.nav.marks.iter().map(|(name, time)| (*name, *time));
     let ends = [('A', app.nav.loop_start), ('B', app.nav.loop_end)];
     let ends = ends.into_iter().filter_map(|(name, time)| Some((name, time?)));
-    let head_at = std::iter::once((g.head, start + crate::timeline::time_at(head, w, d)));
-    for (name, time) in marks.chain(ends).chain(head_at).filter(|(_, time)| inside(*time)) {
+    for (name, time) in marks.chain(ends).filter(|(_, time)| inside(*time)) {
         let i = col_of(time);
         // Overwriting half of a wide character leaves the other half blank.
         if cells[i].0.is_empty() && i > 0 {
@@ -650,7 +730,21 @@ fn ruler_spans(app: &App, w: usize, t: f64, g: &Glyph) -> Spans {
         if cells.get(i + 1).is_some_and(|c| c.0.is_empty()) {
             cells[i + 1].0 = " ".into();
         }
-        cells[i] = (name.into(), if name == g.head { Role::Head } else { Role::Mark });
+        cells[i] = (name.into(), Role::Mark);
+    }
+    // These two move about, so they colour the letter they stand on and leave it readable.
+    let chosen = list.and_then(|m| app.nav.cue(m.cursor)).map(|cue| cue.start + delay);
+    let chosen = chosen
+        .filter(|at| inside(*at))
+        .map(|at| (col_of(at), Role::Mark, g.chosen));
+    let bare = if app.ui.no_color { g.head } else { ' ' };
+    for (i, role, alone) in chosen.into_iter().chain([(head, Role::Head, bare)]) {
+        // The second half of a wide character goes with the first.
+        let i = if cells[i].0.is_empty() { i.saturating_sub(1) } else { i };
+        if [" ", "─", "-"].contains(&cells[i].0.as_str()) {
+            cells[i].0 = alone.into();
+        }
+        cells[i].1 = role;
     }
     // Merge equal neighbours into spans.
     let mut out: Vec<(String, Role)> = Vec::new();
@@ -725,12 +819,38 @@ fn heading(label: &str) -> Row {
     }
 }
 
+/// Start a group of rows, apart from the one above.
+fn section(rows: &mut Vec<Row>, label: &str) {
+    if !rows.is_empty() {
+        rows.push(heading(""));
+    }
+    rows.push(heading(label));
+}
+
+/// The keys as somebody presses them for one action.
+fn pressed(app: &App, id: ActionId) -> String {
+    let keys = app.settings.keys.keys_for(id);
+    let after = |k: &str| match id {
+        ActionId::Beginning => k.to_owned() + k,
+        ActionId::Repeat => {
+            let command = app.settings.keys.keys_for(ActionId::Command);
+            k.to_owned() + command.first().map_or("", |c| c)
+        }
+        ActionId::Percent => format!("35{k}"),
+        ActionId::Mark | ActionId::Jump => format!("{k} a-z"),
+        _ => key_label(k),
+    };
+    let keys: Vec<String> = keys.iter().map(|k| after(k)).collect();
+    keys.join(" / ")
+}
+
 pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
     let on = |b: bool| if b { "on" } else { "off" }.to_string();
     match kind {
         MenuKind::Dialogue => vec![],
         MenuKind::Tracks => {
-            let mut rows = vec![heading("Audio")];
+            let mut rows = Vec::new();
+            section(&mut rows, "Audio");
             for t in app.media.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
                 let mut r = row(
                     t.label(),
@@ -741,14 +861,18 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 r.active = t.slot.is_some();
                 rows.push(r);
             }
-            rows.push(heading("Subtitles"));
+            section(&mut rows, "Subtitles");
             let mut off = row("Off", "", RowAction::Track(Slot::Subtitles, None), false);
             off.active = app.media.track(Slot::Subtitles).is_none();
             rows.push(off);
             for t in app.media.tracks.iter().filter(|t| t.kind == TrackKind::Sub) {
                 let mut r = row(
                     t.label(),
-                    t.codec.clone(),
+                    match (t.pictures(), t.external) {
+                        (true, _) => "pictures",
+                        (_, true) => "file",
+                        _ => "",
+                    },
                     RowAction::Track(Slot::Subtitles, Some(t.id)),
                     false,
                 );
@@ -757,7 +881,8 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             }
             if app.media.tracks.iter().filter(|t| t.kind == TrackKind::Sub).count() > 1 {
                 let second = app.media.track(Slot::Second).map_or("off".into(), |t| t.label());
-                rows.push(row("At the top", second, RowAction::Second, true));
+                section(&mut rows, "At the top of the picture");
+                rows.push(row("Second subtitles", second, RowAction::Second, true));
             }
             rows
         }
@@ -766,18 +891,15 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             .enumerate()
             .map(|(i, item)| {
                 let active = Some(i) == app.media.playlist_pos;
+                let failed = app.media.failed.get(&item.id).filter(|_| !active);
                 let mut r = row(
                     format!("{}  {}", i + 1, item.label),
-                    match app.media.failed.contains(&item.id) {
-                        _ if active => "playing",
-                        true => "failed",
-                        false => "",
-                    },
+                    failed.map(|why| format!("failed: {why}")).unwrap_or_default(),
                     RowAction::PlayItem,
                     false,
                 );
                 r.active = active;
-                r.failed = !active && !r.value.is_empty();
+                r.failed = failed.is_some();
                 r
             })
             .collect(),
@@ -787,12 +909,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             .iter()
             .map(|(ep, title)| {
                 let active = Some(ep) == app.ctx.episode.as_ref();
-                let mut r = row(
-                    format!("{ep}  {title}"),
-                    if active { "playing" } else { "" },
-                    RowAction::Episode(ep.clone()),
-                    false,
-                );
+                let mut r = row(format!("{ep}  {title}"), "", RowAction::Episode(ep.clone()), false);
                 r.active = active;
                 r
             })
@@ -801,12 +918,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             .chain(app.ui.themes.iter().map(Some))
             .map(|name| {
                 let active = name == app.settings.theme.name.as_ref();
-                let mut r = row(
-                    name.map_or("default", String::as_str),
-                    if active { "active" } else { "" },
-                    RowAction::PickTheme,
-                    false,
-                );
+                let mut r = row(name.map_or("default", String::as_str), "", RowAction::PickTheme, false);
                 r.active = active;
                 r
             })
@@ -815,21 +927,21 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             let s = &app.settings;
             let mut rows = vec![
                 heading("Subtitles"),
-                row("Size", format!("{:.1}×", s.subtitles.scale), RowAction::SubScale, true),
+                row("Size", format!("{:.2}×", s.subtitles.scale), RowAction::SubScale, true),
                 row(
                     "Position",
-                    format!("{:.0}", s.subtitles.position.unwrap_or(100.0)),
+                    format!("{:.0}%", s.subtitles.position.unwrap_or(100.0)),
                     RowAction::SubPos,
                     true,
                 ),
                 row(
                     "Delay",
-                    format!("{:+.3} s", app.subtitle_delay()),
+                    crate::text::seconds(app.subtitle_delay()),
                     RowAction::SubDelay,
                     true,
                 ),
                 row(
-                    "Authored style",
+                    "Style from the file",
                     on(s.subtitles.keep_ass_style),
                     RowAction::SubStyle,
                     false,
@@ -844,6 +956,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                     RowAction::Language(Slot::Subtitles),
                     false,
                 ),
+                heading(""),
                 heading("Playback"),
                 row("Speed", format!("{:.2}×", app.speed()), RowAction::Speed, true),
                 row(
@@ -880,7 +993,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                     false,
                 ));
             }
-            rows.push(heading("Appearance"));
+            section(&mut rows, "Appearance");
             rows.push(row(
                 "Theme",
                 s.theme.name.clone().unwrap_or_else(|| "default".into()),
@@ -888,7 +1001,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 false,
             ));
             rows.push(row(
-                "Symbols",
+                "Characters",
                 if s.ui.glyphs == Glyphs::Unicode {
                     "unicode"
                 } else {
@@ -898,23 +1011,28 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 false,
             ));
             rows.push(row(
-                "Controls",
+                "Show controls",
                 match s.ui.controls {
-                    Controls::OnInput => "on input",
+                    Controls::OnInput => "on key or mouse",
                     Controls::Always => "always",
                     Controls::Hidden => "hidden",
                 },
                 RowAction::Controls,
                 false,
             ));
-            rows.push(row("Previews", on(s.ui.thumbnails), RowAction::Thumbnails, false));
+            rows.push(row(
+                "Timeline previews",
+                on(s.ui.thumbnails),
+                RowAction::Thumbnails,
+                false,
+            ));
             rows.push(row(
                 "Fill terminal",
                 on(app.ui.full_terminal),
                 RowAction::FullTerminal,
                 false,
             ));
-            rows.push(row("Playback inspector", "", RowAction::Stats, false));
+            rows.push(row("Playback inspector", "›", RowAction::Stats, false));
             rows
         }
         MenuKind::Quality => app
@@ -928,19 +1046,23 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
             })
             .collect(),
         MenuKind::Help => {
-            let mut rows = vec![heading(""), heading("Keys")];
-            for spec in ACTIONS {
-                let keys = app.settings.keys.keys_for(spec.id);
-                if keys.is_empty() {
-                    continue;
+            let mut rows = Vec::new();
+            for group in crate::actions::GROUPS {
+                section(&mut rows, group);
+                for spec in ACTIONS.iter().filter(|spec| spec.id.group() == *group) {
+                    let keys = pressed(app, spec.id);
+                    if !keys.is_empty() {
+                        rows.push(row(keys, spec.help, RowAction::None, false));
+                    }
                 }
-                let k: Vec<String> = keys.iter().map(|k| key_label(k)).collect();
-                rows.push(row(spec.help, k.join(" "), RowAction::None, false));
+                if *group == ActionId::SeekBack.group() {
+                    rows.push(row("0-9", "Count for the next step", RowAction::None, false));
+                }
+                if *group == ActionId::Command.group() {
+                    rows.push(row("Ctrl-R", "Search command history", RowAction::None, false));
+                }
             }
-            rows.push(heading(""));
-            rows.push(row("Count before a step", "digits", RowAction::None, false));
-            rows.push(row("Search command history", "Ctrl-R", RowAction::None, false));
-            rows.push(heading("Commands"));
+            section(&mut rows, "Commands");
             for c in crate::command::COMMANDS {
                 let usage = if app.settings.aliases.contains_key(c.short) {
                     c.usage.replacen(c.short, c.name, 1)
@@ -950,18 +1072,16 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 rows.push(row(format!(":{usage}"), c.help, RowAction::None, false));
             }
             if !app.settings.aliases.is_empty() {
-                rows.push(heading(""));
-                rows.push(heading("Aliases"));
+                section(&mut rows, "Aliases");
                 for (name, target) in &app.settings.aliases {
                     rows.push(row(format!(":{name}"), target, RowAction::None, false));
                 }
             }
-            rows.push(heading(""));
-            rows.push(heading("Mouse"));
-            rows.push(row("Click the picture", "pause", RowAction::None, false));
-            rows.push(row("Double-click", "fill or fit", RowAction::None, false));
-            rows.push(row("Drag the timeline", "seek", RowAction::None, false));
-            rows.push(row("Scroll", "volume", RowAction::None, false));
+            section(&mut rows, "Mouse");
+            rows.push(row("Click the picture", "Play or pause", RowAction::None, false));
+            rows.push(row("Double-click", "Fill or fit", RowAction::None, false));
+            rows.push(row("Drag the timeline", "Seek", RowAction::None, false));
+            rows.push(row("Scroll", "Volume", RowAction::None, false));
             rows
         }
         MenuKind::Stats => {
@@ -971,7 +1091,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 if let Some(value) = value {
                     rows.push(row(*label, value, RowAction::None, false));
                 } else {
-                    rows.push(heading(label));
+                    section(&mut rows, label);
                     if *label == "Output" {
                         rows.push(row("Viewport", format!("{w}×{h} px"), RowAction::None, false));
                     }
@@ -987,14 +1107,16 @@ fn menu_words(app: &App, menu: &crate::app::Menu) -> (&'static str, String, &'st
     match menu.kind {
         MenuKind::Dialogue => {
             let count = match (menu.shift, app.nav.matches.len()) {
-                (Some(shift), _) => format!("delay {shift:+.3} s"),
+                (Some(shift), _) => format!("delay {}", crate::text::seconds(shift)),
                 (None, 0) => String::new(),
                 (None, n) => format!("{} of {n}", menu.cursor + 1),
             };
-            let keys = if menu.shift.is_some() {
+            let keys = if app.ui.searching && app.ui.prompt.is_some() {
+                "Enter keep  Esc back"
+            } else if menu.shift.is_some() {
                 "= apply  j k withdraw  u undo"
             } else {
-                "/ filter  = sync here  l go  h close"
+                "/ search  = starts now  l play  h close"
             };
             ("Dialogue", count, keys)
         }
@@ -1002,11 +1124,65 @@ fn menu_words(app: &App, menu: &crate::app::Menu) -> (&'static str, String, &'st
         MenuKind::Episodes => ("Episodes", String::new(), "l play  h close"),
         MenuKind::Playlist(_) => ("Playlist", String::new(), "l play  J K move  d remove  h close"),
         MenuKind::Themes => ("Theme", String::new(), "l use  h back"),
-        MenuKind::Settings => ("Settings", String::new(), "h l change  Esc close"),
+        MenuKind::Settings => ("Settings", String::new(), "j k move  h l change  Esc close"),
         MenuKind::Quality => ("Quality", String::new(), "l switch  h back"),
         MenuKind::Help => ("Keys and commands", String::new(), "j k scroll  l page  h close"),
         MenuKind::Stats => ("Playback inspector", String::new(), "j k scroll  l page  h close"),
     }
+}
+
+/// Keys in the text colour, what they do beside them.
+fn hint_spans(hints: &str) -> Spans {
+    let key = |word: &str| word.chars().count() == 1 || ["Enter", "Esc", "Tab"].contains(&word);
+    let mut spans = Vec::new();
+    for hint in hints.split("  ") {
+        let mut words = hint.split(' ').peekable();
+        while let Some(word) = words.next_if(|w| key(w)) {
+            spans.push((format!("{word} "), Role::Text));
+        }
+        spans.push((words.collect::<Vec<_>>().join(" ") + "  ", Role::Muted));
+    }
+    spans
+}
+
+/// Width of the first column in the list of keys: one for all the keys, one for
+/// the commands and one for the mouse.
+fn key_columns(rows: &[Row]) -> Vec<usize> {
+    let groups = rows.chunk_by(|_, next| !(next.heading && ["Commands", "Mouse"].contains(&next.label.as_str())));
+    let widest = |g: &[Row]| g.iter().filter(|r| !r.heading).map(|r| width(&r.label)).max();
+    groups
+        .flat_map(|g| std::iter::repeat_n(widest(g).unwrap_or(0), g.len()))
+        .collect()
+}
+
+/// A line of dialogue with what the search found in it marked.
+fn found_spans(text: &str, query: &str, role: Role) -> Spans {
+    let mark = if matches!(role, Role::Row | Role::RowAccent) {
+        Role::RowMatch
+    } else {
+        Role::Match
+    };
+    let same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+    let query: Vec<char> = query.chars().collect();
+    let chars: Vec<char> = text.chars().collect();
+    let mut spans: Spans = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let end = i + query.len();
+        let hit =
+            !query.is_empty() && end <= chars.len() && chars[i..end].iter().zip(&query).all(|(a, b)| same(*a, *b));
+        let (piece, role) = if hit {
+            (&chars[i..end], mark)
+        } else {
+            (&chars[i..=i], role)
+        };
+        match spans.last_mut() {
+            Some(last) if last.1 == role => last.0.extend(piece),
+            _ => spans.push((piece.iter().collect(), role)),
+        }
+        i += piece.len();
+    }
+    spans
 }
 
 /// Break text into lines of at most `w` columns, between words where it can.
@@ -1086,15 +1262,12 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         return;
     }
     let dialogue = menu.kind == MenuKind::Dialogue;
-    let want = match menu.kind {
-        MenuKind::Dialogue => (s.cols / 4).clamp(46, 72),
-        MenuKind::Help => 60,
-        _ => 46,
-    };
+    // The same for every panel, so the picture keeps its size from one to the next.
+    let want = (s.cols / 5).clamp(46, 60);
     let tall = if dialogue { s.rows } else { rows.len() as u16 + 2 };
     let (video, pane) = split(s.cols, bottom, want, tall);
     let aspect = app.media.aspect().unwrap_or(16.0 / 9.0);
-    l.set_video(s, video_rect(s, video, app.ui.full_terminal, aspect));
+    l.set_video(s, video, video_rect(s, video, app.ui.full_terminal, aspect));
     if pane.x > 0 {
         for y in 0..bottom {
             push(
@@ -1114,28 +1287,24 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         ..blank(pane)
     });
     let (x, w) = (pane.x, pane.width);
-    let (title, count, keys) = menu_words(app, menu);
+    let (title, count, mut keys) = menu_words(app, menu);
     let title = fit(title, w.saturating_sub(2).into(), g.ell);
     let gap = usize::from(w).saturating_sub(width(&title) + width(&count) + 2);
     let count = if gap > 0 { count } else { String::new() };
     let heading = vec![
-        (format!(" {title}"), Role::Accent),
-        (format!("{}{count} ", " ".repeat(gap)), Role::Muted),
+        (format!(" {title}"), Role::Title),
+        (format!("{}{count} ", " ".repeat(gap)), Role::Title),
     ];
     push(&mut l.items, x, pane.y, heading, Some(Hit::MenuBack), true);
     let hints = pane.height >= 6;
-    if hints {
-        let keys = format!(" {}", fit(keys, w.saturating_sub(2).into(), g.ell));
-        push(
-            &mut l.items,
-            x,
-            pane.bottom() - 1,
-            vec![(keys, Role::Muted)],
-            None,
-            true,
-        );
-    }
     let body = usize::from(pane.height) - 1 - usize::from(hints);
+    if matches!(menu.kind, MenuKind::Help | MenuKind::Stats) && rows.len() <= body {
+        keys = "h close";
+    }
+    if hints {
+        let keys = hint_spans(&fit(keys, w.saturating_sub(2).into(), g.ell));
+        push(&mut l.items, x + 1, pane.bottom() - 1, keys, None, true);
+    }
     l.menu_rows = body;
     let y = pane.y + 1;
 
@@ -1169,10 +1338,9 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
             for (n, text) in lines.into_iter().enumerate().take_while(|(n, _)| line + n < body) {
                 let time = if n == 0 { at.as_str() } else { "" };
                 let pad = " ".repeat(text_w.saturating_sub(width(&text)));
-                let spans = vec![
-                    (format!("{edge}{time:>clock_w$}  "), time_role),
-                    (format!("{text}{pad} "), role),
-                ];
+                let mut spans = vec![(format!("{edge}{time:>clock_w$}  "), time_role)];
+                spans.extend(found_spans(&text, &app.nav.query, role));
+                spans.push((format!("{pad} "), role));
                 push(
                     &mut l.items,
                     x,
@@ -1203,13 +1371,32 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         }
     }
     l.menu_first = first;
+    let help = menu.kind == MenuKind::Help;
+    let columns = if help { key_columns(&rows) } else { Vec::new() };
     for (i, r) in rows.iter().enumerate().skip(first).take(body) {
         let yy = y + (i - first) as u16;
         let inner = usize::from(w) - 4;
         let focused = selectable && i == menu.cursor && !r.heading;
         if r.heading {
             let label = fit(&r.label, inner + 2, g.ell);
-            push(&mut l.items, x + 1, yy, vec![(label, Role::Accent)], None, true);
+            push(&mut l.items, x + 1, yy, vec![(label, Role::Heading)], None, true);
+            continue;
+        }
+        if help {
+            // What to press, then what it does, in two columns.
+            let room = inner + 2;
+            let first = columns[i].min(room * 3 / 5);
+            let key = fit(&r.label, first, g.ell);
+            let pad = " ".repeat(first - width(&key) + 2);
+            let does = fit(&r.value, room.saturating_sub(first + 2), g.ell);
+            push(
+                &mut l.items,
+                x + 1,
+                yy,
+                vec![(key + &pad, Role::Heading), (does, Role::Text)],
+                None,
+                true,
+            );
             continue;
         }
         let swatch = if menu.kind == MenuKind::Themes && !app.ui.no_color && !focused {
@@ -1243,8 +1430,6 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
         let value_role = match r.failed {
             true if focused => Role::RowDanger,
             true => Role::Danger,
-            // The list of keys: words on the left, keys on the right.
-            false if !selectable && !r.label.starts_with(':') => Role::Accent,
             false => role,
         };
         l.items.push(Item {
@@ -1293,10 +1478,14 @@ fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
         let plain = Style::default();
         return match role {
             Role::Row | Role::RowAccent | Role::RowDanger | Role::Played => plain.add_modifier(Modifier::REVERSED),
+            Role::RowMatch => plain.add_modifier(Modifier::REVERSED | Modifier::BOLD | Modifier::UNDERLINED),
+            Role::Title | Role::Match | Role::Head => plain.add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             Role::Loop => plain.add_modifier(Modifier::REVERSED | Modifier::UNDERLINED),
             Role::Buffered => plain.add_modifier(Modifier::UNDERLINED),
-            Role::Accent | Role::Warning | Role::Danger | Role::Mark | Role::Head => plain.add_modifier(Modifier::BOLD),
-            Role::Text | Role::Muted | Role::Rest | Role::Swatch(_) => plain,
+            Role::Accent | Role::Warning | Role::Danger | Role::Mark | Role::Heading => {
+                plain.add_modifier(Modifier::BOLD)
+            }
+            Role::Text | Role::Muted | Role::Rest | Role::Swatch(_) | Role::Matte => plain,
         };
     }
     let rgb = |[r, g, b]: Rgb| TColor::Rgb(r, g, b);
@@ -1311,19 +1500,24 @@ fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
     match role {
         Role::Swatch(Color::Rgb(r, g, b)) => base([r, g, b]),
         Role::Swatch(Color::Terminal) | Role::Text => base(p.text),
+        Role::Matte => Style::default().bg(rgb([0, 0, 0])),
         Role::Muted => base(p.muted),
         Role::Accent => base(p.accent),
+        Role::Title => on(p.text, mix(p.muted, p.panel, 1, 4)).add_modifier(Modifier::BOLD),
+        Role::Heading => base(p.text).add_modifier(Modifier::BOLD),
+        Role::Match => base(p.accent).add_modifier(Modifier::UNDERLINED),
         Role::Warning => base(p.warning),
         Role::Danger => base(p.danger),
         Role::Row => on(p.text, p.row),
         Role::RowAccent => on(p.accent, p.row),
         Role::RowDanger => on(p.danger, p.row),
+        Role::RowMatch => on(p.accent, p.row).add_modifier(Modifier::UNDERLINED),
         Role::Played => on(p.text, mix(p.accent, p.panel, 3, 8)),
         Role::Loop => on(p.panel, mix(p.accent, p.text, 1, 2)),
         Role::Buffered => on(p.text, mix(p.muted, p.panel, 1, 4)),
         Role::Rest => on(p.muted, mix(p.muted, p.panel, 1, 9)),
         Role::Mark => on(p.panel, p.accent).add_modifier(Modifier::BOLD),
-        Role::Head => on(p.accent, mix(p.muted, p.panel, 1, 9)),
+        Role::Head => on(p.panel, p.text),
     }
 }
 
@@ -1334,6 +1528,12 @@ pub fn draw(f: &mut Frame, app: &App, l: &Layout) {
     // Blank everything first: cells over the video must stay empty so the
     // picture shows through.
     f.render_widget(Clear, area);
+    if app.media.width.is_some() && !nc {
+        for rect in &l.matte {
+            let black = Block::default().style(style(Role::Matte, true));
+            f.render_widget(black, rect.intersection(area));
+        }
+    }
     for item in &l.items {
         let r = item.rect.intersection(area);
         if r.width == 0 || r.height == 0 {
@@ -1429,6 +1629,75 @@ mod tests {
         for aspect in [1e-7, 1e-3, 0.2, 5.0, 1e3, 1e7] {
             let (w, h) = preview_size(2560, 1440, aspect);
             assert!((4..=360).contains(&w) && (2..=720).contains(&h), "{aspect}: {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn hints_tell_keys_from_what_they_do() {
+        let words = |hints: &str| -> Vec<(String, bool)> {
+            let spans = hint_spans(hints).into_iter();
+            spans
+                .map(|(text, role)| (text.trim().to_owned(), role == Role::Text))
+                .collect()
+        };
+        let pair = |text: &str, key: bool| (text.to_owned(), key);
+        assert_eq!(
+            words("h l change  Esc close  = starts now"),
+            [
+                pair("h", true),
+                pair("l", true),
+                pair("change", false),
+                pair("Esc", true),
+                pair("close", false),
+                pair("=", true),
+                pair("starts now", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn what_a_search_found_is_marked_in_any_case() {
+        let marked = |text: &str, query: &str| -> String {
+            let spans = found_spans(text, query, Role::Text).into_iter();
+            spans
+                .map(|(t, role)| if role == Role::Match { format!("[{t}]") } else { t })
+                .collect()
+        };
+        assert_eq!(marked("The tide turns the TIDE", "tide"), "The [tide] turns the [TIDE]");
+        assert_eq!(marked("葬送のフリーレン", "フリー"), "葬送の[フリー]レン");
+        assert_eq!(marked("tide", ""), "tide");
+        assert_eq!(marked("ti", "tide"), "ti");
+        assert_eq!(found_spans("tide", "tide", Role::Row)[0].1, Role::RowMatch);
+    }
+
+    #[test]
+    fn all_keys_share_one_width_for_their_first_column() {
+        let keys = |k: &str| row(k, "", RowAction::None, false);
+        let rows = [
+            heading("Move"),
+            keys("h / ←"),
+            heading(""),
+            heading("Dialogue"),
+            keys("r"),
+            heading(""),
+            heading("Commands"),
+            keys(":vol 80"),
+            heading("Mouse"),
+            keys("Scroll"),
+        ];
+        assert_eq!(key_columns(&rows), [5, 5, 5, 5, 5, 5, 7, 7, 6, 6]);
+    }
+
+    #[test]
+    fn keys_are_written_as_somebody_presses_them() {
+        for (key, label) in [
+            ("shift-left", "Shift-←"),
+            ("ctrl-alt-up", "Ctrl-Alt-↑"),
+            ("alt-h", "Alt-h"),
+            ("esc", "Esc"),
+            ("G", "G"),
+        ] {
+            assert_eq!(key_label(key), label);
         }
     }
 

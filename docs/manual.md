@@ -50,7 +50,7 @@ The row above the status line is the timeline. It fills as the file plays, names
 
 Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
 
-Press `D` to open the dialogue at the line being spoken, or at the next one during a silence. Type `/` and a phrase to narrow the list as you type. Enter keeps the filter and Esc brings back the previous one. Move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Files in an older encoding use the text mpv decoded, which needs a libmpv with the `sub-lines` property. Image subtitles and text burned into the picture have no searchable cues.
+Press `D` to open the dialogue at the line being spoken, or at the next one during a silence. Type `/` and a phrase to narrow the list as you type. The phrase is marked in every line, and dots on the timeline show where the matches are. Enter keeps the filter and Esc brings back the previous one. Move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Files in an older encoding use the text mpv decoded, which needs a libmpv with the `sub-lines` property. Image subtitles and text burned into the picture have no searchable cues.
 
 If a matching track is out of sync, pause at the first voice after a silence. Press D, select the line that should start there and press =. The heading shows the resulting delay. Press = again to apply it to the whole track, or move the cursor to withdraw it. Press u to go back. Use z for earlier or x for later. The command :delay 0 restores the original timing. If the lines describe another scene throughout the episode, switch tracks or sources.
 
@@ -82,11 +82,11 @@ A sign moves relative to the playhead. A clock time or percentage picks a positi
 ```
 :+30       :-1:30       :12:34      :50%
 :1x        :1.25x       :+0.1x
-:vol 80    :sd +0.2     :au jpn     :sub off
-:sub2 jpn  :w           :w! shot.png
+:vol 80    :sd +0.2     :au ja      :sub off
+:sub2 ja   :w           :w! shot.png
 ```
 
-`:sub2` shows a second track of subtitles at the top of the picture. It takes the same words as `:sub`: a language, a track number, `next` or `off`. The track panel has a row for it. A track shows in one place at a time, so picking it with `:sub` frees the top.
+`:sub2` shows a second track of subtitles at the top of the picture. It takes the same words as `:sub`: a language, a track number, `next` or `off`. A language can be written with two letters or three, so `ja` and `jpn` pick the same track. The track panel has a row for it. A track shows in one place at a time, so picking it with `:sub` frees the top.
 
 `:w` saves the frame as a PNG at the size of the film, with the subtitles that are on it. Without a name, the file goes to the folder you started in and is called after the film and the time, as in `film-00.12.34.567.png`. A folder with a `/` at the end gets the same name. A file that exists stays as it is unless you write `:w!`. Quitting waits for a picture on its way; a second `q` leaves without it.
 
@@ -145,6 +145,8 @@ Software decoding uses four threads below 4K. UHD and tracks with unknown dimens
 
 Playback fits the entire picture by default, keeping its aspect ratio as you resize. Controls lie over the picture without taking space from it; with `NO_COLOR` set, two rows are kept free for them. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
 
+In a small window the captions grow until they are about as tall as the terminal's own text. The size you choose counts from there. A `sub-scale` or `sub-font-size` under `[engine.options]` turns this off.
+
 Open `:theme` or choose Theme in settings. Preview palettes with `j` and `k`. Enter applies the highlighted theme and saves it to `config.toml`, so the next launch opens with it. Esc restores the previous one.
 
 ```toml
@@ -152,7 +154,7 @@ Open `:theme` or choose Theme in settings. Preview palettes with `j` and `k`. En
 name = "tokyo-night"
 ```
 
-The settings panel saves its choices the same way: glyphs, controls, previews, fill mode, subtitle size, position and style, preferred languages and automatic skips. Choosing default, auto or the bottom position removes the line again. Only the changed value is rewritten, and the comments around it stay. Volume, speed, subtitle delay, track picks and the `f` key apply to what is playing and are not saved. When a profile or `--set` gives a value, a change to it lasts for the run and the player says so. During a caller session the player never writes the file.
+The settings panel saves its choices the same way: theme, characters, controls, previews, fill mode, subtitle size, position and style, preferred languages and automatic skips. Choosing default, auto or the bottom position removes the line again. Only the changed value is rewritten, and the comments around it stay. Volume, speed, subtitle delay, track picks and the `f` key apply to what is playing and are not saved. When a profile or `--set` gives a value, a change to it lasts for the run and the player says so. During a caller session the player never writes the file.
 
 A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bundled palette of the same name. `NO_COLOR` uses reverse video for focus.
 

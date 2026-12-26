@@ -133,8 +133,9 @@ impl Track {
     /// Short human label: language and title, cleaned for display.
     pub fn label(&self) -> String {
         let mut parts = Vec::new();
-        if !self.lang.is_empty() {
-            parts.push(self.lang.clone());
+        let lang = crate::text::language(&self.lang);
+        if !lang.is_empty() {
+            parts.push(lang.to_owned());
         }
         if !self.title.is_empty() && self.title != self.lang {
             parts.push(self.title.clone());
@@ -143,6 +144,11 @@ impl Track {
             parts.push(format!("#{}", self.id));
         }
         crate::text::clean(&parts.join(" · "))
+    }
+
+    /// Subtitles drawn as pictures, which hold no text to search.
+    pub fn pictures(&self) -> bool {
+        ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"].contains(&self.codec.as_str())
     }
 }
 
@@ -176,7 +182,7 @@ fn track_title(title: &str, file: &str) -> String {
     match title.rsplit_once('.') {
         _ if file.is_empty() => redact(&title),
         Some((stem, ext)) if caption(ext) && !stem.is_empty() => stem.into(),
-        None if caption(&title) => "file".into(),
+        None if caption(&title) => crate::text::address_name(file),
         _ => title,
     }
 }
@@ -647,13 +653,13 @@ mod tests {
         assert_eq!(parse_tracks(signed)[0].label(), "cdn.x");
         for (title, file, shown) in [
             ("English (2).vtt", "/run/subs/English (2).vtt", "English (2)"),
-            ("srt", "/films/film.srt", "file"),
+            ("srt", "/films/film.srt", "film.srt"),
             ("Vol. 2.ass notes", "/films/x.ass", "Vol. 2.ass notes"),
             ("Signs.ass", "", "Signs.ass"),
         ] {
             assert_eq!(track_title(title, file), shown);
         }
-        assert_eq!(t[1].label(), "jpn · Japanese");
+        assert_eq!(t[1].label(), "ja · Japanese");
         assert!(t[2].external && t[2].kind == TrackKind::Sub);
     }
 

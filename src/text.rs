@@ -92,6 +92,65 @@ pub fn fit(s: &str, max: usize, ascii: bool) -> String {
     out
 }
 
+/// Cut to at most `max` columns from the front, so that the end stays.
+pub fn fit_end(s: &str, max: usize, ascii: bool) -> String {
+    if width(s) <= max {
+        return s.to_string();
+    }
+    let ell = if ascii { "..." } else { "…" };
+    let mut used = width(ell);
+    let mut from = s.len();
+    for (i, c) in s.char_indices().rev() {
+        used += c.width().unwrap_or(0);
+        if used > max {
+            break;
+        }
+        from = i;
+    }
+    if max >= width(ell) {
+        format!("{ell}{}", &s[from..])
+    } else {
+        String::new()
+    }
+}
+
+/// -1.25 -> "-1.25 s", 0.1 -> "+0.1 s", 0 -> "0 s".
+pub fn seconds(v: f64) -> String {
+    let text = format!("{v:+.3}");
+    match text.trim_end_matches('0').trim_end_matches('.') {
+        "+0" | "-0" => "0 s".into(),
+        short => format!("{short} s"),
+    }
+}
+
+/// The two-letter code of a language that a file names with three, as Matroska
+/// does. Other tags stay as they are, and "und" says nothing.
+pub fn language(tag: &str) -> &str {
+    const SHORT: &str = "ara ar bel be ben bn bul bg cat ca ces cs cze cs cym cy wel cy dan da deu de ger de ell el \
+        gre el eng en est et eus eu baq eu fas fa per fa fin fi fra fr fre fr gle ga glg gl guj gu heb he hin hi hrv hr \
+        hun hu hye hy arm hy ind id isl is ice is ita it jpn ja kan kn kat ka geo ka kaz kk khm km kor ko lat la lav lv \
+        lit lt mal ml mar mr mkd mk mac mk mon mn msa ms may ms mya my bur my nep ne nld nl dut nl nob nb nno nn nor no \
+        pan pa pol pl por pt ron ro rum ro rus ru sin si slk sk slo sk slv sl spa es sqi sq alb sq srp sr swa sw swe sv \
+        tam ta tel te tgl tl tha th tur tr ukr uk urd ur uzb uz vie vi zho zh chi zh";
+    if tag.eq_ignore_ascii_case("und") {
+        return "";
+    }
+    let mut words = SHORT.split_ascii_whitespace();
+    while let (Some(long), Some(short)) = (words.next(), words.next()) {
+        if tag.eq_ignore_ascii_case(long) {
+            return short;
+        }
+    }
+    tag
+}
+
+/// A path as the shell shows it, with `~` for the home folder.
+pub fn from_home(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    let inside = home.and_then(|h| Some(std::path::Path::new("~").join(path.strip_prefix(h).ok()?)));
+    clean(&inside.as_deref().unwrap_or(path).to_string_lossy())
+}
+
 /// 75 -> "1:15", 3725 -> "1:02:05".
 pub fn clock(secs: f64) -> String {
     let neg = secs < 0.0;
@@ -345,6 +404,35 @@ mod tests {
         assert_eq!(clean(&text), "caf\u{fffd}.mkv");
         assert_eq!(redact(&text), "caf\u{fffd}.mkv");
         assert_eq!(unescape("caf%E9.mkv"), text);
+    }
+
+    #[test]
+    fn short_forms_for_the_screen() {
+        for (tag, shown) in [
+            ("jpn", "ja"),
+            ("GER", "de"),
+            ("deu", "de"),
+            ("pt-BR", "pt-BR"),
+            ("und", ""),
+            ("en", "en"),
+        ] {
+            assert_eq!(language(tag), shown);
+        }
+        for (v, shown) in [
+            (0.0, "0 s"),
+            (-0.0001, "0 s"),
+            (0.1, "+0.1 s"),
+            (-1.25, "-1.25 s"),
+            (10.0, "+10 s"),
+        ] {
+            assert_eq!(seconds(v), shown);
+        }
+        assert_eq!(fit_end("save /home/films/shot.png", 14, false), "…ilms/shot.png");
+        assert_eq!(fit_end("葬送のフリーレン", 6, false), "…レン");
+        assert_eq!(fit_end("abc", 3, false), "abc");
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(from_home(&home.join("Pictures/a.png")), "~/Pictures/a.png");
+        assert_eq!(from_home(std::path::Path::new("/tmp/a.png")), "/tmp/a.png");
     }
 
     #[test]

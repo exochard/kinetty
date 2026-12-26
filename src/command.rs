@@ -176,19 +176,19 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "audio",
         short: "au",
-        usage: "au next | 2 | jpn",
+        usage: "au next | 2 | ja",
         help: "Pick the audio track",
     },
     CommandSpec {
         name: "sub",
         short: "sub",
-        usage: "sub next | off | 2 | eng",
+        usage: "sub next | off | 2 | en",
         help: "Pick subtitles",
     },
     CommandSpec {
         name: "sub2",
         short: "sub2",
-        usage: "sub2 next | off | 3 | jpn",
+        usage: "sub2 next | off | 3 | ja",
         help: "Pick second subtitles",
     },
     CommandSpec {
@@ -207,7 +207,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "skip",
         short: "sk",
         usage: "sk",
-        help: "Skip the current opening or ending",
+        help: "Skip an opening or ending",
     },
     CommandSpec {
         name: "next",

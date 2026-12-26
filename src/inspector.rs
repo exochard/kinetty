@@ -95,7 +95,8 @@ impl Inspector {
         self.add("Resolution", dims);
         self.add("Codec", prop("video-format"));
         self.add("Profile", prop("current-tracks/video/codec-profile"));
-        self.add("Pixel format", attr("pixelformat"));
+        // Frames that stay on the GPU name what they hold apart.
+        self.add("Pixel format", attr("hw-pixelformat").or_else(|| attr("pixelformat")));
         self.add("Matrix", attr("colormatrix"));
         self.add("Primaries", attr("primaries"));
         self.add("Transfer", attr("gamma"));
