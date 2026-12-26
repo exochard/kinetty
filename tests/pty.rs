@@ -2369,7 +2369,9 @@ fn a_page_that_ytdlp_cannot_read_says_why() {
 fn an_address_that_does_not_open_says_why() {
     let dir = scratch("nothing-here");
     let (base, _) = serve(dir.clone());
-    let (path, _) = ytdlp("nothing-here", None);
+    let (path, log) = ytdlp("nothing-here", None);
+    let says = "#!/bin/sh\necho 'ERROR: [generic] Unable to download webpage' >&2\nexit 1\n";
+    std::fs::write(log.with_file_name("yt-dlp"), says).unwrap();
     let address = format!("{base}/film.mkv?key=secret");
     let mut t = Term::spawn(
         "nothing-tty",
@@ -4516,9 +4518,9 @@ fn the_names_on_the_timeline_stay_whole() {
 #[test]
 fn a_precise_seek_shows_the_picture_it_looks_at() {
     let (dir, film) = captioned("precise", STATION.as_bytes());
-    let mut t = paused("precise-tty", &[&film], 160, 45);
+    let mut t = paused("precise-tty", &["--set", "ui.hide_after=60", &film], 160, 45);
     let from = t.output().len();
-    t.send(b"pll");
+    t.send(b"p");
     wait_for_trace(&t.trace, "thumbnail ", 1);
     let preview = |t: &Term| t.output()[from..].contains("i=3,");
     let start = Instant::now();
@@ -4537,10 +4539,22 @@ fn a_precise_seek_shows_the_picture_it_looks_at() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    stand(&t, |at| at < 80);
+    // The second time nothing but the key draws, so they move with the preview or
+    // not at all.
+    for again in [true, false] {
+        stand(&t, |at| at < 80);
+        t.send(b"\x1b");
+        t.see("the film again", |s| s[44].contains("PAUSE"));
+        stand(&t, |at| at > 90);
+        if again {
+            t.send(b"p");
+        }
+    }
+    t.resize(30, 20);
+    t.send(b"pkkkk");
+    t.see("the zoom", |s| s[19].contains("zoom 16×"));
     t.send(b"\x1b");
-    t.see("the film again", |s| s[44].contains("PAUSE"));
-    stand(&t, |at| at > 90);
+    t.see("the film again", |s| s[19].contains("PAUSE"));
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
@@ -4687,7 +4701,7 @@ fn names_in_any_script_fit_the_timeline() {
         let part = |start: u32, end: u32, name: &str| {
             format!("[CHAPTER]\nTIMEBASE=1/1\nSTART={start}\nEND={end}\ntitle={name}\n")
         };
-        let parts = [part(0, 27, "One"), part(27, 30, name)].concat();
+        let parts = [part(0, 5, name), part(5, 27, "One"), part(27, 30, name)].concat();
         std::fs::write(&about, format!(";FFMETADATA1\n{parts}")).unwrap();
         let mut ffmpeg = Command::new("ffmpeg");
         ffmpeg.args(["-v", "error", "-i", &clip(30), "-i"]).arg(&about);
@@ -4702,6 +4716,12 @@ fn names_in_any_script_fit_the_timeline() {
             for cols in [60, 100, 101] {
                 t.resize(cols, 30);
                 t.see("the timeline", |s| s[29].contains("PAUSE") && s[28].contains("One"));
+            }
+            // A part without a name leaves the line as it is.
+            t.send(b":15\r");
+            t.see("the play head", |s| s[29].contains("0:15"));
+            if (name.as_str(), no_color) == ("", "1") {
+                t.see("an unbroken line", |s| s[28].starts_with("━━━"));
             }
             t.send(b"q");
             assert_eq!(t.wait_exit(PATIENCE), Some(0), "{}", t.stderr());
@@ -4997,7 +5017,7 @@ fn the_films_played_before_are_listed_and_play_on() {
     let dir = scratch("recent");
     let (state, films) = (dir.join("state"), dir.join("films"));
     std::fs::create_dir(&films).unwrap();
-    assert!(told(&state, &["-r"]).1.contains("No films to list yet"));
+    assert!(told(&state, &["-r"]).1.contains("no films played yet"));
     let wait = Duration::from_secs(8);
     let env = [("XDG_STATE_HOME", state.to_str().unwrap())];
     let play = |name: &str, what: &[&str], keys: &[u8]| {
@@ -5025,6 +5045,11 @@ fn the_films_played_before_are_listed_and_play_on() {
     let long = titled("long.mkv", 30, "The Long One");
     // Seen to its end, and then one left in the middle of a folder.
     play("recent-end", &["--start", "5", &short], b"");
+    let (list, _) = told(&state, &["-r"]);
+    assert!(
+        list.contains("]0;owned$(touch owned)  seen, 0:06") && !list.contains(['\x1b', '\x07']),
+        "{list}"
+    );
     std::fs::remove_file(&short).unwrap();
     std::fs::copy(clip(6), &short).unwrap();
     play("recent-end-2", &["--start", "5", &short], b"");
@@ -5033,12 +5058,9 @@ fn the_films_played_before_are_listed_and_play_on() {
     let (list, _) = told(&state, &["-r"]);
     let rows: Vec<&str> = list.lines().collect();
     assert_eq!(rows.len(), 2, "the replaced film is gone: {list}");
+    assert!(rows[0].starts_with(" 1  The Long One  0:15 of 0:30  today"), "{list}");
     assert!(
-        rows[0].starts_with(" 1  The Long One  0:15 of 0:30  ━━━━━━──────  today"),
-        "{list}"
-    );
-    assert!(
-        rows[1].starts_with(" 2  short.mkv  ") && rows[1].contains("  seen, 0:06  ━━━━━━━━━━━━  "),
+        rows[1].starts_with(" 2  short.mkv  ") && rows[1].contains("  seen, 0:06  "),
         "{list}"
     );
     // By a part of its name it plays from where it was left, from anywhere.
@@ -5048,8 +5070,46 @@ fn the_films_played_before_are_listed_and_play_on() {
     let (list, more) = told(&state, &["-r", "mkv"]);
     assert_eq!(list.lines().count(), 2);
     assert!(list.starts_with(" 1  short.mkv"), "the one played last leads: {list}");
-    assert!(more.contains("2 films match"), "{more}");
-    assert!(told(&state, &["-r", "nothing"]).1.contains("not among the films"));
+    assert!(more.contains("2 films match \"mkv\""), "{more}");
+    let mut asked = Command::new(BIN);
+    let status = asked
+        .env("XDG_STATE_HOME", &state)
+        .args(["-r", "mkv"])
+        .stdout(Stdio::null())
+        .status();
+    assert_eq!(status.unwrap().code(), Some(1), "nothing played");
+    assert!(
+        told(&state, &["-r", "nothing"])
+            .1
+            .contains("no film played before matches \"nothing\"")
+    );
+    assert!(told(&state, &["-r", "99"]).1.contains("no film 99, the list ends at 2"));
+    // One that does not tell how long it is has not the length of the one before.
+    let raw = films.join("raw.h264");
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args([
+        "-v",
+        "error",
+        "-i",
+        &clip(6),
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+    ]);
+    assert!(ffmpeg.arg(&raw).status().unwrap().success());
+    let both = args(&[&short, raw.to_str().unwrap()]);
+    let mut t = Term::spawn("recent-raw", true, &both, Stdio::null(), &env);
+    wait_for_trace(&t.trace, "file loaded", 2);
+    t.send(b" ");
+    t.see("no length", |s| s[39].contains("live  raw.h264"));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0), "{}", t.stderr());
+    let (list, _) = told(&state, &["-r"]);
+    let first = list.lines().next().unwrap();
+    assert!(first.contains(" raw.h264 ") && !first.contains(" of "), "{list}");
+    std::fs::remove_file(&raw).unwrap();
     // A shell completes the names, one film a line.
     let (names, _) = told(&state, &["--complete-recent"]);
     assert_eq!(names.lines().nth(1), Some("The Long One\t0:15 of 0:30"), "{names}");
@@ -5134,18 +5194,59 @@ fn the_list_of_films_fits_the_terminal_it_is_printed_to() {
     let out = print("recent-tty", &[]);
     assert_eq!(out.lines().filter(|l| l.contains("Film ")).count(), 37, "{out}");
     assert!(
-        out.contains("23 more: kinetty -r | less") && out.contains("\x1b[38;2;95;135;175m━"),
+        out.contains("     23 more: kinetty -r | less") && out.contains("\x1b[38;2;95;135;175m━"),
         "{out}"
     );
     let plain = print("recent-plain", &[("NO_COLOR", "1")]);
-    assert!(!plain.contains('\x1b') && plain.contains("━━━━━━──────"), "{plain}");
+    assert!(!plain.contains('\x1b') && plain.contains("━━━━━━······"), "{plain}");
+    // The rest of what matches is not what the whole list would show.
+    let env = [
+        ("XDG_STATE_HOME", state.to_str().unwrap()),
+        (SHELL_JOB, "exec \"$0\" -r film > /dev/tty"),
+    ];
+    let mut t = Term::spawn("recent-part-tty", true, &[], Stdio::null(), &env);
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
+    assert!(t.wait_for("23 more", Duration::from_secs(5)));
+    assert!(!t.output().contains("less"), "{}", t.output());
     let (list, _) = told(&state, &["-r"]);
     assert_eq!(list.lines().count(), 60);
     assert!(list.contains("Film [31m red") && !list.contains('\x1b'), "{list}");
-    // As an option of its own the name of a film would do something else.
+    // As an option of its own the title of a film would do something else.
     let (names, _) = told(&state, &["--complete-recent"]);
-    assert_eq!(names.lines().count(), 59);
-    assert!(!names.contains("--config"), "{names}");
+    assert_eq!(names.lines().count(), 60);
+    assert!(names.lines().all(|name| !name.starts_with('-')), "{names}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_cover_is_nothing_to_come_back_to_and_a_song_with_one_is() {
+    let dir = scratch("cover");
+    let state = dir.join("state");
+    let (cover, song) = (dir.join("cover.png"), dir.join("song.mka"));
+    let make = |source: &str, more: &[&str], to: &Path| {
+        let mut ffmpeg = Command::new("ffmpeg");
+        ffmpeg.args(["-v", "error", "-f", "lavfi", "-i", source]).args(more);
+        assert!(ffmpeg.arg(to).status().unwrap().success());
+    };
+    make("color=red:s=64x64", &["-frames:v", "1"], &cover);
+    let image = [
+        "-attach",
+        cover.to_str().unwrap(),
+        "-metadata:s:t",
+        "mimetype=image/png",
+    ];
+    make("sine=d=6", &image, &song);
+    for file in [&song, &cover] {
+        let name = file.file_name().unwrap().to_str().unwrap();
+        let env = [("XDG_STATE_HOME", state.to_str().unwrap())];
+        let mut t = Term::spawn(name, true, &args(&[file.to_str().unwrap()]), Stdio::null(), &env);
+        wait_for_trace(&t.trace, "file loaded", 1);
+        t.sees(name);
+        t.send(b"q");
+        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0), "{}", t.output());
+    }
+    let (list, _) = told(&state, &["-r"]);
+    assert!(list.starts_with(" 1  song.mka") && list.lines().count() == 1, "{list}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -5173,15 +5274,26 @@ fn every_option_can_be_completed() {
     }
     // Bash hands over a title as one word and runs nothing that is in it.
     let dir = scratch("complete");
-    let fake = "printf 'Show 2: $(touch owned) `touch owned`;x\\t0:01 of 0:02\\nOther\\tseen\\n'";
+    let names = [
+        "Show 2: $(touch owned) `touch owned`;x",
+        "Other",
+        "Me@Home::Two \"x\"",
+        "Ocean's 11",
+        "What!",
+        "WHAT ELSE",
+        "L\u{2028}S",
+    ];
+    let fake = format!("cat <<'END'\n{}\tseen\nEND", names.join("\tseen\n"));
     std::fs::write(dir.join("kinetty"), format!("#!/bin/sh\n{fake}\n")).unwrap();
-    let script = "compopt() { :; }; . \"$1\"; shift; COMP_WORDS=(\"$@\"); COMP_CWORD=$(($# - 1))
-        _kinetty \"$1\"; printf '%s\\n' \"${COMPREPLY[@]}\"";
-    let complete = |words: &[&str]| {
+    let script = "compopt() { :; }; . \"$1\"; text=$2; shift 2; COMP_WORDS=(\"$@\"); COMP_CWORD=$(($# - 1))
+        _kinetty \"$1\" \"$text\"; printf '%s\\n' \"${COMPREPLY[@]}\"";
+    // The words as bash splits them, and the end of them that it replaces.
+    let complete = |words: &[&str], text: &str| {
         let mut bash = Command::new("bash");
         bash.args(["--norc", "-c", script, "bash"]);
         bash.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("completions/kinetty.bash"));
-        let out = bash.arg("./complete").args(words).current_dir(&dir).output().unwrap();
+        bash.args([text, "./complete"]).args(words).current_dir(&dir);
+        let out = bash.output().unwrap();
         assert!(out.stderr.is_empty(), "{out:?}");
         String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
     };
@@ -5189,10 +5301,33 @@ fn every_option_can_be_completed() {
     std::fs::rename(dir.join("kinetty"), dir.join("complete")).unwrap();
     std::fs::set_permissions(dir.join("complete"), PermissionsExt::from_mode(0o755)).unwrap();
     let rest = r"\ \$\(touch\ owned\)\ \`touch\ owned\`\;x";
-    assert_eq!(complete(&["-r", "sho"]), format!(r"Show\ 2:{rest}"));
-    assert_eq!(complete(&["-r", r"Show\ 2", ":"]), rest);
-    assert_eq!(complete(&["-r", "zzz"]), "");
-    assert_eq!(complete(&["--rec"]), "--recent");
+    let two = r#"Two\ \"x\""#;
+    for (words, text, want) in [
+        (&["sho"][..], "sho", format!(r"Show\ 2:{rest}")),
+        (&[r"Show\ 2", ":"], "", rest.into()),
+        (&["zzz"], "zzz", String::new()),
+        (&["me", "@", "ho"], "@ho", format!("@Home::{two}")),
+        (&["Me", "@"], "@", format!("@Home::{two}")),
+        (&["Me", "@", "Home", "::"], "", two.into()),
+        (&["l"], "l", r"$'L\342\200\250S'".into()),
+        // In quotes that somebody opened the name goes on in them.
+        (&["\"oce"], "oce", "Ocean's 11".into()),
+        (&["'ocean"], "ocean", r"Ocean'\''s 11".into()),
+        (
+            &["\"Show 2: "],
+            "Show 2: ",
+            r"Show 2: \$(touch owned) \`touch owned\`;x".into(),
+        ),
+        (&["\"me"], "me", r#"Me@Home::Two \"x\"""#.into()),
+        // What the matches have in common is never less than what was typed.
+        (&["'Wh"], "Wh", "What!\nWhAT ELSE".into()),
+        (&["\"Wh"], "Wh", "WhAT ELSE".into()),
+        (&[r"what\ "], r"what\ ", r"WHAT\ ELSE".into()),
+    ] {
+        assert_eq!(complete(&[&["-r"], words].concat(), text), want, "{words:?}");
+    }
+    assert_eq!(complete(&[":"], ""), "");
+    assert_eq!(complete(&["--rec"], "--rec"), "--recent");
     assert!(!dir.join("owned").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -5215,8 +5350,13 @@ fn a_film_without_an_end_plays_like_one_of_unknown_length() {
     );
     let wait = Duration::from_secs(5);
     assert!(t.playing(wait));
-    t.send(b" p50%lGiv");
-    wait_for_trace(&t.trace, "say ", 1);
+    // Each is drawn before the next one comes.
+    t.send(b" p");
+    wait_for_trace(&t.trace, "say Preview needs a seekable timeline", 1);
+    t.send(b"50%");
+    wait_for_trace(&t.trace, "say ", 2);
+    t.send(b"i");
+    t.sees("Playback inspector");
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0), "{}", t.output());
     std::fs::remove_dir_all(dir).unwrap();
@@ -5443,9 +5583,14 @@ fn sync_starts_on_the_spoken_line_previews_and_undoes() {
     t.send(b"=");
     t.sees("= apply");
     assert!(!log().contains("set sub-delay"), "{}", log());
-    // Moving the cursor withdraws the offer.
-    t.send(b"jk=");
-    wait_for_trace(&trace, "raw Char('=')", 2);
+    // Esc takes the offer back and leaves the list. So does moving the cursor.
+    t.send(b"\x1b");
+    t.see("the list without the offer", |s| {
+        let shown = |text: &str| s.iter().any(|row| row.contains(text));
+        shown("= sync subtitles") && shown("PLATFORM 3")
+    });
+    t.send(b"=jk=");
+    wait_for_trace(&trace, "raw Char('=')", 3);
     std::thread::sleep(Duration::from_millis(200));
     assert!(!log().contains("set sub-delay"), "{}", log());
     t.send(b"=");

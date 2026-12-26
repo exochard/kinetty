@@ -70,7 +70,7 @@ The mouse works on the timeline: hover to preview a frame, click to seek. Scroll
 
 ## Read the dialogue
 
-<img src="docs/images/dialogue.webp" width="960" alt="The dialogue list open beside the film: each line with its time, and the line being spoken highlighted. The timeline below marks where the lines fall.">
+<img src="docs/images/dialogue.webp" width="960" alt="The dialogue list open beside the film: each line with its time, and the line being spoken lit. Below both, the timeline with the names of the chapters, and the status line.">
 
 `D` lists every line with its time. Move with `j` and `k`, narrow the list with `/`, and press Enter to play from there.
 

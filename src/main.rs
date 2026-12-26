@@ -157,8 +157,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(words) => {
             let words: Vec<String> = words.iter().map(|w| text::from_bytes(w.as_bytes())).collect();
             match recent::choose(&words.join(" "), &settings().unwrap_or_default())? {
-                Some(film) => Some(film),
-                None => return Ok(ExitCode::SUCCESS),
+                Ok(film) => Some(film),
+                Err(printed) => return Ok(printed),
             }
         }
     };

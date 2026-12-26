@@ -1806,8 +1806,11 @@ impl App {
                 self.ui.pending_seek = None;
                 self.ui.scrub = None;
                 self.offered = None;
-                if let Some(store) = &mut self.ctx.store {
-                    let read = |name: &str| self.engine.property(name);
+                let read = |name: &str| self.engine.property(name);
+                // The cover beside a film is nothing to come back to.
+                let still = read("current-tracks/video/image").is_some_and(|image| image == "yes")
+                    && read("current-tracks/audio/id").is_none();
+                if let Some(store) = self.ctx.store.as_mut().filter(|_| !still) {
                     let path = read("path").unwrap_or_default();
                     let index = read("playlist-playing-pos").unwrap_or_default();
                     let film = Film {
@@ -1837,9 +1840,9 @@ impl App {
                     .map(f64::recip)
                     // Cover art plays at one frame a second or less.
                     .filter(|frame| *frame <= 0.25);
-                if let Some(length) = self.engine.property("duration").and_then(|d| d.parse().ok()) {
-                    self.media.duration = Some(length).filter(lasting);
-                }
+                // No event tells that the length of the film before is gone.
+                let length = self.engine.property("duration").and_then(|d| d.parse().ok());
+                self.media.duration = length.filter(lasting);
                 self.skipped.iter_mut().for_each(|s| *s = false);
                 // The film does not wait for a server that keeps them.
                 let extras = self.rules.extras.clone();
@@ -3510,6 +3513,8 @@ impl App {
                     self.ui.menus.pop();
                 }
             }
+            // It takes back the offer below, and the list stays.
+            KeyCode::Esc if menu.shift.is_some() => {}
             KeyCode::Esc | KeyCode::Backspace => {
                 self.ui.menus.pop();
             }
@@ -4100,7 +4105,12 @@ impl App {
             .and_then(|ed| Some((ed.text.clone(), self.preview(&ed.text).ok()?.1?)));
         self.relayout(now);
         if self.ui.precision.is_some() {
+            let before = self.ui.thumb_asked.is_some();
             self.update_thumb(self.ui.layout.bar.map(|_| Hit::Timeline).as_ref(), 0, io);
+            // The captions make room for the preview from its first moment on.
+            if self.ui.thumb_asked.is_some() != before {
+                self.relayout(now);
+            }
         }
         self.fit_captions();
         // Respect explicit placement and authored ASS styling. Move only

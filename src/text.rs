@@ -108,6 +108,22 @@ pub fn fit(s: &str, max: usize, ascii: bool) -> String {
     }
 }
 
+/// Cut to at most `max` columns in the middle: the number of an episode is
+/// often at the end.
+pub fn fit_middle(s: &str, max: usize, ascii: bool) -> String {
+    let ell = if ascii { "..." } else { "…" };
+    let room = max.saturating_sub(width(ell));
+    let end = room / 3;
+    match (cut(letters(s), max, 0), cut(letters(s).rev(), end, 0)) {
+        (Some(_), Some(end)) if room > 0 => {
+            let front = cut(letters(s), room - width(&s[s.len() - end..]), 0).unwrap_or(s.len());
+            format!("{}{ell}{}", &s[..front], &s[s.len() - end..])
+        }
+        (Some(_), _) => fit(s, max, ascii),
+        (None, _) => s.to_string(),
+    }
+}
+
 /// Cut to at most `max` columns from the front, so that the end stays.
 pub fn fit_end(s: &str, max: usize, ascii: bool) -> String {
     let ell = if ascii { "..." } else { "…" };
@@ -245,14 +261,11 @@ pub fn redact(text: &str) -> String {
 
 /// `find` for starts that only move forward, so a text is read once however
 /// often it is asked. Gives the length when there is none.
-fn ahead<'a>(text: &'a str, wanted: &'static [&'static str]) -> impl FnMut(usize) -> usize + 'a {
+fn ahead<'a>(text: &'a str, wanted: &'static str) -> impl FnMut(usize) -> usize + 'a {
     let mut found: Option<usize> = None;
     move |from| {
         let known = found.filter(|at| *at >= from);
-        let at = known.unwrap_or_else(|| {
-            let places = wanted.iter().filter_map(|w| text[from..].find(w));
-            places.min().map_or(text.len(), |at| from + at)
-        });
+        let at = known.unwrap_or_else(|| text[from..].find(wanted).map_or(text.len(), |at| from + at));
         found = Some(at);
         at
     }
@@ -260,10 +273,11 @@ fn ahead<'a>(text: &'a str, wanted: &'static [&'static str]) -> impl FnMut(usize
 
 /// An address after its scheme, without user, password, query and fragment.
 fn redact_address(address: &str, out: &mut String) {
-    let mut slash = ahead(address, &["/"]);
-    let mut query = ahead(address, &["?", "#"]);
-    let mut user = ahead(address, &["@"]);
-    let mut scheme = ahead(address, &["://"]);
+    let mut slash = ahead(address, "/");
+    let (mut mark, mut hash) = (ahead(address, "?"), ahead(address, "#"));
+    let mut query = |from| mark(from).min(hash(from));
+    let mut user = ahead(address, "@");
+    let mut scheme = ahead(address, "://");
     let mut from = 0;
     loop {
         let slash = slash(from);
@@ -431,7 +445,15 @@ mod tests {
 
     #[test]
     fn an_address_of_many_addresses_is_read_once() {
-        for piece in ["x/://", "a://", "a:b/://", "x?/://", "u:p@h/://"] {
+        for piece in [
+            "x/://",
+            "a://",
+            "a:b/://",
+            "x?/://",
+            "u:p@h/://",
+            "u:p/#@x/://",
+            "u:p/?@x/://",
+        ] {
             let long = format!("see https://{}end?key=secret", piece.repeat(200_000));
             let start = std::time::Instant::now();
             let shown = redact(&long);

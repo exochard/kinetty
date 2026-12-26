@@ -549,8 +549,8 @@ fn waits(address: &str) -> bool {
     let host = host.split('/').next().unwrap_or_default();
     let asked = |option: &str| match option.split_once('=').unwrap_or((option, "")) {
         ("mode", mode) => mode != "caller",
-        ("listen", _) => true,
-        _ => false,
+        // `m%6fde` is `mode` too, and nobody has a reason to write it so.
+        (name, _) => name == "listen" || name.contains('%'),
     };
     let group = || {
         let host = host.rsplit('@').next().unwrap_or_default();
@@ -886,6 +886,8 @@ mod tests {
             "srt://127.0.0.1:47411?mode=listener",
             "SRT://x.org:1?latency=2&mode=rendezvous",
             "srt://x.org:1?mode=caller&mode=listener",
+            "srt://127.0.0.1:47411?m%6fde=listener",
+            "srt://127.0.0.1:47411?mode=caller&%6Dode=listener",
             "rist://@127.0.0.1:47412",
             "tcp://0.0.0.0:80?listen=1",
             "rtmp://0.0.0.0/live?listen=1",
@@ -899,6 +901,7 @@ mod tests {
         for good in [
             "srt://x.org:1?mode=caller",
             "srt://x.org:1",
+            "srt://x.org:1?streamid=%23!::r%3Dlive",
             "rist://x.org:1",
             "udp://@239.1.1.1:1234",
             "rtp://[ff02::1]:5004?ttl=2",

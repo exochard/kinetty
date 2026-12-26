@@ -462,13 +462,15 @@ fn layout_status(app: &App, l: &mut Layout, t: f64, y: u16, note: Option<Note>, 
     let cols = app.ui.size.cols;
     if let Some(p) = app.ui.precision.filter(|_| note.is_none()) {
         // The status line belongs to the place that is looked for.
-        let mut spans = vec![(" SEEK  ".into(), Role::Mark)];
+        let mut spans: Vec<(String, Role)> = vec![(" SEEK  ".into(), Role::Mark)];
         let at = crate::timeline::timestamp(p.cursor);
-        let of = clock(app.media.duration.unwrap_or(0.0));
-        spans.push((
-            format!(" {at}/{of}  zoom {}  ", own(g, format!("{}×", p.zoom))),
-            Role::Text,
-        ));
+        let of = format!("/{}", clock(app.media.duration.unwrap_or(0.0)));
+        let zoom = own(g, format!("{}×", p.zoom));
+        let room = usize::from(cols).saturating_sub(7);
+        // The zoom says more here than the length, which the timeline shows.
+        let place = [&of, ""].map(|of| format!(" {at}{of}  zoom {zoom}  "));
+        let place = place.iter().find(|place| width(place.trim_end()) <= room);
+        spans.push((place.map_or_else(|| format!(" {at}  "), String::clone), Role::Text));
         let used: usize = spans.iter().map(|(text, _)| width(text)).sum();
         let keys = "h l move  j k zoom  , . frame  Enter seek  Esc back";
         spans.extend(hint_spans(&fit(

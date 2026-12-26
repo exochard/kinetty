@@ -355,6 +355,24 @@ fn records_survive_a_new_device_number_and_another_window() {
     two.finish(Left::At(Some(30.0)), &opened, &marks('c', 7.0)).unwrap();
     let last = store().open(film()).unwrap();
     assert_eq!(last.position, Some(30.0));
+    // One that ends before its first picture stays where it was, and is not
+    // seen when it was never begun.
+    let mut third = store();
+    third.open(film()).unwrap();
+    third.finish(Left::At(None), &opened, &marks('d', 9.0)).unwrap();
+    assert_eq!(store().position(path), Some(30.0));
+    let other = dir.join("other.mkv");
+    fs::write(&other, "other").unwrap();
+    let new = Film {
+        path: other.to_str().unwrap().into(),
+        ..film()
+    };
+    third.open(new).unwrap();
+    third
+        .finish(Left::At(None), &BTreeMap::new(), &BTreeMap::new())
+        .unwrap();
+    let raw = fs::read(dir.join(record(other.to_str().unwrap()).unwrap())).unwrap();
+    assert_eq!(serde_json::from_slice::<Bookmark>(&raw).unwrap().position, Some(0.0));
     assert_eq!(last.marks, BTreeMap::from([('a', 3.0), ('b', 5.0), ('c', 7.0)]));
     fs::remove_dir_all(dir).unwrap();
 }

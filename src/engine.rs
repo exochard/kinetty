@@ -176,9 +176,10 @@ struct RawTrack {
     codec: Option<String>,
 }
 
-/// A file may say that it never ends, or that it ends before it begins.
+/// A file may say that it never ends, or that it ends before it begins, or
+/// later than any clock counts.
 pub fn lasting(seconds: &f64) -> bool {
-    seconds.is_finite() && *seconds > 0.0
+    *seconds > 0.0 && *seconds < f64::from(u32::MAX)
 }
 
 /// mpv names an untitled external track after its file, less what the name
@@ -671,6 +672,12 @@ mod tests {
         assert_eq!(small("3840", "2160"), Some(false));
         assert_eq!(small("0", "0"), Some(false));
         assert_eq!(below_4k(|_| None), None);
+    }
+
+    #[test]
+    fn a_file_lasts_as_long_as_a_clock_can_count() {
+        let no = [f64::NAN, f64::INFINITY, -1.0, 0.0, 1e300, 1e10];
+        assert!(!no.iter().any(lasting) && [0.04, 1e6].iter().all(lasting));
     }
 
     #[test]
