@@ -177,7 +177,7 @@ Each picture goes out between two small graphics queries. The time between the a
 
 A paused film is sent once more, as sharp as half a second allows. `i` shows the size, the speed and the distance under Sent as and Link.
 
-`SSH_CONNECTION` marks a remote terminal. Closing waits for the last answers, two and a half seconds at most, so that they do not end up at the shell's prompt. A link that stalls for longer can still leave some there.
+`SSH_CONNECTION` marks a remote terminal. Closing waits for the last answers, two and a half seconds at most, or three and a half in the middle of a picture, so that they do not end up at the shell's prompt. A link that stalls for longer can still leave some there.
 
 ## Remote addresses
 

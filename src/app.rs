@@ -3553,7 +3553,7 @@ impl App {
     fn suspend(&mut self, io: &mut Io<'_>) {
         let was_paused = self.media.paused;
         let _ = self.engine.command(&["set", "pause", "yes"]);
-        let written = io.writer.hold(true);
+        let written = io.writer.hold();
         if written {
             io.writer.settle(io.tty);
         }
@@ -3585,7 +3585,7 @@ impl App {
         } else {
             self.say(Tone::Error, "The terminal is not taking output");
         }
-        io.writer.hold(false);
+        io.writer.release();
         io.renderer.redraw();
         if !was_paused {
             let _ = self.engine.command(&["set", "pause", "no"]);

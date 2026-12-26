@@ -269,8 +269,8 @@ impl Session {
 
 /// How long everything may take to close. A file that never answers keeps mpv
 /// waiting inside a call that nothing can end. A terminal that takes no output
-/// needs two seconds of this, and one that is slow to answer two and a half.
-const CLOSING: Duration = Duration::from_secs(4);
+/// needs two seconds of this, and one that is slow to answer three and a half.
+const CLOSING: Duration = Duration::from_secs(5);
 /// How long the player may leave a request to end unanswered.
 const UNANSWERED: Duration = Duration::from_secs(5);
 const LOOK_ROUND: Duration = Duration::from_millis(250);
@@ -444,13 +444,17 @@ struct Slots {
 }
 
 impl Slots {
-    /// Wait for the answers on their way, as long as they keep coming.
+    /// Wait for the answers on their way.
     fn settle(&self, start: Instant, gone: impl Fn() -> bool) {
-        while start.elapsed() < SETTLED && !gone() {
+        while !gone() {
             {
                 let link = self.link();
-                let last = link.heard().map_or(start, |t| t.max(start));
-                if link.quiet() || last.elapsed() >= SILENT {
+                let limit = match link.heard() {
+                    None => SILENT,
+                    Some(_) if link.half_read() => HALF_READ,
+                    Some(_) => SETTLED,
+                };
+                if link.quiet() || start.elapsed() >= limit {
                     return;
                 }
             }
@@ -600,7 +604,7 @@ pub struct Writer {
     tx: Sender<Out>,
     slots: Arc<Slots>,
     handle: Option<JoinHandle<()>>,
-    /// The terminal takes no output.
+    /// The terminal took no output when somebody last waited for it.
     stuck: AtomicBool,
 }
 
@@ -661,9 +665,14 @@ impl Writer {
 
     /// Drop output instead of writing it while the shell has the screen. True
     /// once nothing is on its way; a terminal that takes none says false.
-    pub fn hold(&self, on: bool) -> bool {
-        self.slots.held.store(on, Ordering::SeqCst);
+    pub fn hold(&self) -> bool {
+        self.slots.held.store(true, Ordering::SeqCst);
         self.sync()
+    }
+
+    /// Write again.
+    pub fn release(&self) {
+        self.slots.held.store(false, Ordering::SeqCst);
     }
 
     /// Whether pictures go out as PNG.
@@ -692,13 +701,10 @@ impl Writer {
         self.slots.link().forget();
     }
 
-    /// Block until queued output has been written, or for two seconds. A
-    /// terminal that took none gets no second chance.
+    /// Block until queued output has been written, or for two seconds.
     pub fn sync(&self) -> bool {
         let (tx, rx) = mpsc::channel();
-        let done = !self.stuck.load(Ordering::SeqCst)
-            && self.tx.send(Out::Sync(tx)).is_ok()
-            && rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let done = self.tx.send(Out::Sync(tx)).is_ok() && rx.recv_timeout(Duration::from_secs(2)).is_ok();
         self.stuck.store(!done, Ordering::SeqCst);
         done
     }
@@ -706,7 +712,10 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.sync();
+        // One that took nothing a moment ago gets no second chance.
+        if !self.stuck.load(Ordering::SeqCst) {
+            self.sync();
+        }
         let _ = self.cancel.shutdown(std::net::Shutdown::Both);
         if let Some(h) = self.handle.take() {
             let _ = self.tx.send(Out::End);
@@ -715,9 +724,10 @@ impl Drop for Writer {
     }
 }
 
-/// How long the shell may have to wait for the last answers, and for how long
-/// they may stay away. A picture takes half a second at most.
+/// How long the shell may have to wait for the last answers, from a terminal
+/// that is in the middle of a picture, and from one that never answered.
 const SETTLED: Duration = Duration::from_millis(2500);
+const HALF_READ: Duration = Duration::from_millis(3500);
 const SILENT: Duration = Duration::from_millis(1500);
 /// How soon a picture that waits for the link looks at it again. An answer
 /// comes sooner; this is for the one that never does.
@@ -982,6 +992,58 @@ mod tests {
         writer.settle(&File::open("/dev/null").unwrap());
         assert!(answered.load(Ordering::SeqCst), "left before the answer");
         terminal.join().unwrap();
+    }
+
+    #[test]
+    fn a_terminal_that_stalled_once_can_be_left_later() {
+        let (tx, rx) = mpsc::channel();
+        let writer = Writer {
+            cancel: UnixStream::pair().unwrap().0,
+            tx,
+            slots: Arc::default(),
+            handle: None,
+            stuck: AtomicBool::new(false),
+        };
+        assert!(!writer.hold(), "nothing was written");
+        let terminal = std::thread::spawn(move || {
+            for m in rx {
+                if let Out::Sync(done) = m {
+                    let _ = done.send(());
+                }
+            }
+        });
+        assert!(writer.hold(), "the terminal takes output again");
+        drop(writer);
+        terminal.join().unwrap();
+    }
+
+    #[test]
+    fn answers_may_stay_away_as_long_as_a_stall_lasts() {
+        let wait = |begun: bool, silence: u64| {
+            let slots = Slots {
+                link: Mutex::new(Link::new(true)),
+                ..Slots::default()
+            };
+            let start = Instant::now();
+            let [_, first] = slots.link().send(start, 1, None).unwrap();
+            let [before, after] = slots.link().send(start, 1, None).unwrap();
+            slots.link().read(first, start);
+            if begun {
+                slots.link().read(before, start);
+            }
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(silence));
+                    slots.link().read(after, Instant::now());
+                });
+                slots.settle(start, || false);
+                assert!(slots.link().quiet(), "{silence} ms");
+            });
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| wait(false, 2000));
+            s.spawn(|| wait(true, 3000));
+        });
     }
 
     #[test]

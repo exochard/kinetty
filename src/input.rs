@@ -35,10 +35,12 @@ const PASTED: &[u8] = b"\x1b[201~";
 /// How long an escape byte may wait for the rest of a sequence before it is the
 /// Escape key. Over a network the two can come apart.
 const ESCAPE: Duration = Duration::from_millis(40);
-/// The same for what begins an answer or a mouse report. Taken for keys, the
-/// rest of one would act.
+/// The same for what begins any other sequence.
 const SEQUENCE: Duration = Duration::from_secs(1);
-/// Without its end, a paste is over when nothing more of it comes.
+/// The same for answers and mouse reports, which nobody types. A link can stall
+/// inside one, and taken for keys the rest would act.
+const ANSWER: Duration = Duration::from_secs(10);
+/// What came of a paste is handed over when nothing followed for this long.
 const PAUSE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
@@ -46,10 +48,18 @@ pub struct Decoder {
     held: Vec<u8>,
     /// Bytes of an unfinished paste without its end in them.
     searched: usize,
+    /// A paste was handed over before its end came. What follows still belongs
+    /// to it, until the end does, or a key that no paste holds.
+    open: bool,
 }
 
 impl Decoder {
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Input>) {
+        // A Ctrl-C of its own gets through whatever has begun.
+        if bytes == [3] && (self.open || !self.held.is_empty()) {
+            self.give_up(out);
+            self.open = false;
+        }
         self.held.extend_from_slice(bytes);
         self.decode(out);
     }
@@ -60,19 +70,27 @@ impl Decoder {
         match self.held.as_slice() {
             [] => None,
             paste if paste.starts_with(PASTE) => Some(PAUSE),
+            [0x1b] if self.open => Some(SEQUENCE),
             [0x1b, b'[' | b']' | b'_' | b'P' | b'O'] => Some(SEQUENCE),
+            [0x1b, b'_', b'G', ..] | [0x1b, b'[', b'<', ..] => Some(ANSWER),
             [0x1b] | [0x1b, _] => Some(ESCAPE),
             _ => Some(SEQUENCE),
         }
     }
 
-    /// Nothing followed: what is held was a key, all there is of a paste, or
-    /// the start of nothing.
+    /// Nothing followed: what is held was a key, the paste so far, or the start
+    /// of nothing.
     pub fn give_up(&mut self, out: &mut Vec<Input>) {
         self.searched = 0;
         let input = match self.held.as_slice() {
-            paste if paste.starts_with(PASTE) => Some(pasted(&paste[PASTE.len()..])),
-            [0x1b] => Some(key(KeyCode::Esc, KeyModifiers::NONE)),
+            paste if paste.starts_with(PASTE) => {
+                self.open = true;
+                Some(pasted(&paste[PASTE.len()..]))
+            }
+            [0x1b] => {
+                self.open = false;
+                Some(key(KeyCode::Esc, KeyModifiers::NONE))
+            }
             [0x1b, _] => match with_alt(&self.held) {
                 Step::Take(_, input) => input,
                 Step::More => None,
@@ -88,20 +106,29 @@ impl Decoder {
         while at < self.held.len() {
             if self.held[at..].starts_with(PASTE) {
                 let text = at + PASTE.len();
-                let from = text + self.searched;
-                let end = self.held[from..].windows(PASTED.len()).position(|w| w == PASTED);
-                let Some(end) = end.map(|n| from + n) else {
-                    // The end itself may have come in part.
-                    self.searched = (self.held.len() - text).saturating_sub(PASTED.len() - 1);
-                    break;
-                };
+                let Some(end) = self.paste_end(text, out) else { break };
                 out.push(pasted(&self.held[text..end]));
                 self.searched = 0;
                 at = end + PASTED.len();
                 continue;
             }
-            match step(&self.held[at..]) {
+            let rest = &self.held[at..];
+            if self.open {
+                let text = rest.iter().position(|&b| b == 0x1b).unwrap_or(rest.len());
+                if text > 0 {
+                    out.push(pasted(&rest[..text]));
+                    at += text;
+                    continue;
+                }
+                if rest.starts_with(PASTED) {
+                    self.open = false;
+                    at += PASTED.len();
+                    continue;
+                }
+            }
+            match step(rest) {
                 Step::Take(n, input) => {
+                    self.open &= matches!(input, Some(Input::Read(_)));
                     out.extend(input);
                     at += n;
                 }
@@ -111,6 +138,40 @@ impl Decoder {
         self.held.drain(..at);
         if self.held.len() > LONGEST && !self.held.starts_with(PASTE) {
             self.held.clear();
+        }
+    }
+
+    /// Where the paste ends whose text starts at `text`. The answers that came
+    /// before its end are not part of it: pictures wait for them.
+    fn paste_end(&mut self, text: usize, out: &mut Vec<Input>) -> Option<usize> {
+        let mut from = text + self.searched;
+        loop {
+            let Some(escape) = self.held[from..].iter().position(|&b| b == 0x1b) else {
+                self.searched = self.held.len() - text;
+                return None;
+            };
+            from += escape;
+            let rest = &self.held[from..];
+            if rest.starts_with(PASTED) {
+                return Some(from);
+            }
+            let answers = rest.starts_with(b"\x1b_G").then(|| step(rest));
+            match answers {
+                Some(Step::Take(n, Some(read @ Input::Read(_)))) => {
+                    out.push(read);
+                    self.held.drain(from..from + n);
+                    continue;
+                }
+                Some(Step::More) if rest.len() < 64 => {}
+                _ if PASTED.starts_with(rest) || b"\x1b_G".starts_with(rest) => {}
+                _ => {
+                    from += 1;
+                    continue;
+                }
+            }
+            // It came in part.
+            self.searched = from - text;
+            return None;
         }
     }
 }
@@ -168,6 +229,8 @@ fn escape(b: &[u8]) -> Step {
         b'[' => csi(b),
         b'O' => match b.get(2) {
             None => Step::More,
+            // Another sequence begins, so this one was Alt and a letter.
+            Some(0x1b) => with_alt(b),
             Some(&c) => Step::Take(3, letter(c).map(|code| key(code, KeyModifiers::NONE))),
         },
         // Answers of the terminal are strings that end with ESC \, or BEL for
@@ -215,6 +278,9 @@ fn csi(b: &[u8]) -> Step {
         return Step::More;
     };
     let (last, len) = (b[2 + body], body + 3);
+    if (last, len) == (0x1b, 3) {
+        return with_alt(b);
+    }
     // Another escape, or a control, where the end should be: cut short.
     if !(0x40..=0x7e).contains(&last) {
         return Step::Take(len - 1, None);
@@ -527,10 +593,12 @@ mod tests {
         assert_eq!(patience(b"q"), None);
         assert_eq!(patience(b"\x1b"), Some(ESCAPE));
         let whole = b"\x1b_Gi=3000002;OK\x1b\\";
-        for cut in 2..whole.len() {
-            assert_eq!(patience(&whole[..cut]), Some(SEQUENCE), "cut at {cut}");
+        assert_eq!(patience(b"\x1b_"), Some(SEQUENCE));
+        for cut in 3..whole.len() {
+            assert_eq!(patience(&whole[..cut]), Some(ANSWER), "cut at {cut}");
         }
-        for begun in ["\x1b[", "\x1b[<35;4", "\x1b]", "\x1b]11;rgb:1", "\x1bP", "\x1bO"] {
+        assert_eq!(patience(b"\x1b[<35;4"), Some(ANSWER));
+        for begun in ["\x1b[", "\x1b]", "\x1b]11;rgb:1", "\x1bP", "\x1bO"] {
             assert_eq!(patience(begun.as_bytes()), Some(SEQUENCE), "{begun:?}");
         }
         assert_eq!(patience(b"\x1b[200~some text"), Some(PAUSE));
@@ -551,6 +619,86 @@ mod tests {
         assert!(matches!(&out[..], [Input::Event(Event::Paste(text))] if text.len() == 2048 * 4096));
         decoder.feed(b"\x03", &mut out);
         assert_eq!(out.len(), 2);
+    }
+
+    /// What reads as a key or an answer, and the text of the pastes together.
+    fn told(inputs: &[Input]) -> (Vec<String>, String) {
+        let (mut keys, mut text) = (Vec::new(), String::new());
+        for input in inputs {
+            match input {
+                Input::Event(Event::Paste(t)) => text += t,
+                Input::Event(Event::Key(k)) => keys.push(crate::app::key_name(k).unwrap()),
+                other => keys.push(format!("{other:?}")),
+            }
+        }
+        (keys, text)
+    }
+
+    #[test]
+    fn a_paste_that_pauses_is_a_paste_to_its_end() {
+        for cut in 0..PASTED.len() {
+            let (mut decoder, mut out) = (Decoder::default(), Vec::new());
+            decoder.feed(b"\x1b[200~one q", &mut out);
+            for _ in 0..3 {
+                decoder.give_up(&mut out);
+                decoder.feed(b"q :quit\r", &mut out);
+            }
+            decoder.feed(&PASTED[..cut], &mut out);
+            assert!(cut == 0 || decoder.patience() >= Some(SEQUENCE), "cut at {cut}");
+            decoder.feed(&PASTED[cut..], &mut out);
+            let (keys, text) = told(&out);
+            assert_eq!((keys.len(), text.as_str()), (0, "one qq :quit\rq :quit\rq :quit\r"));
+            decoder.feed(b"q", &mut out);
+            assert_eq!(told(&out).0, ["q"]);
+        }
+    }
+
+    #[test]
+    fn a_paste_without_an_end_has_a_way_out() {
+        for (way, key) in [("\x03", "ctrl-c"), ("\x1b", "esc"), ("\x1b[A", "up")] {
+            for quiet in [true, false] {
+                let (mut decoder, mut out) = (Decoder::default(), Vec::new());
+                decoder.feed(b"\x1b[200~abc", &mut out);
+                if quiet {
+                    decoder.give_up(&mut out);
+                } else if way != "\x03" {
+                    continue;
+                }
+                decoder.feed(way.as_bytes(), &mut out);
+                if way == "\x1b" {
+                    decoder.give_up(&mut out);
+                }
+                decoder.feed(b"q", &mut out);
+                assert_eq!(told(&out), (vec![key.to_string(), "q".into()], "abc".into()));
+            }
+        }
+    }
+
+    #[test]
+    fn answers_get_out_of_a_paste() {
+        let whole = b"\x1b[200~ab\x1b_Gi=3000001;OK\x1b\\c\x1b[A\x1b_Gx";
+        for cut in 1..whole.len() {
+            for quiet in [true, false] {
+                let (mut decoder, mut out) = (Decoder::default(), Vec::new());
+                decoder.feed(&whole[..cut], &mut out);
+                decoder.feed(&whole[cut..], &mut out);
+                assert_eq!(told(&out).0, ["Read(3000001)"], "cut at {cut}");
+                if quiet {
+                    decoder.give_up(&mut out);
+                }
+                decoder.feed(b"\x1b_Gi=3000003;OK\x1b\\d", &mut out);
+                decoder.feed(PASTED, &mut out);
+                assert_eq!(told(&out).0, ["Read(3000001)", "Read(3000003)"], "cut at {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn alt_and_a_letter_leave_the_answer_behind_them_alone() {
+        for c in ["O", "[", "_", "]", "P"] {
+            let keys = keys(format!("\x1b{c}\x1b_Gi=3000076;OK\x1b\\").as_bytes());
+            assert_eq!(keys, [format!("alt-{c}"), "Read(3000076)".into()]);
+        }
     }
 
     #[test]

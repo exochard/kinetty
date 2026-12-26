@@ -122,7 +122,7 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<(An
     // A terminal without an answer is rare, and one on the other side of the
     // world is not.
     let (limit, after) = if remote() {
-        (Duration::from_millis(4500), Duration::from_millis(1500))
+        (Duration::from_millis(4500), Duration::from_millis(2500))
     } else {
         (Duration::from_millis(1500), Duration::from_millis(300))
     };

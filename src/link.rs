@@ -44,15 +44,19 @@ const LIGHTEST: f64 = 0.5;
 /// The first picture, before anything is known about the link.
 const FIRST: f64 = 640.0 * 360.0;
 
-/// The measurement looks back this far.
+/// The measurement looks back this far, and further while it has less than so
+/// many seconds of sending to go by. So long the very first picture has to be on
+/// its way before it counts, too.
 const WINDOW: Duration = Duration::from_millis(1500);
-/// Seconds the very first picture has to be on its way before it counts.
 const EVIDENCE: f64 = 0.1;
 /// Measured pictures to keep, enough for the window at 60 a second.
 const MEMORY: usize = 96;
 /// A terminal may read and answer several commands at once, so two answers
 /// can come closer together than what lay between them took.
 const GRAIN: f64 = 0.003;
+/// Those of a larger picture that come at the same moment may have waited for
+/// each other: a link that delivers in bursts tells nothing about its speed then.
+const TOGETHER: f64 = 0.001;
 /// Answers come unevenly by about this much, so a shorter time says little
 /// about a link. With few bytes a longer one says nothing either.
 const JITTER: f64 = 0.01;
@@ -62,6 +66,8 @@ const UNEVEN: f64 = 0.04;
 /// Without any answer for this long, a picture nobody began to read no longer
 /// holds up the next.
 const LOST: Duration = Duration::from_secs(3);
+/// The same for one it began to read, which a slow link may still be bringing.
+const HALTED: Duration = Duration::from_secs(9);
 /// Gaps between pictures to tell the pace from.
 const GAPS: usize = 7;
 const TRIPS: usize = 8;
@@ -187,7 +193,7 @@ impl Link {
         let newest = running.as_ref().or(self.carried.back())?.at;
         let (mut bytes, mut time) = (0.0, 0.0);
         for c in running.iter().chain(self.carried.iter().rev()) {
-            if newest.saturating_duration_since(c.at) > WINDOW {
+            if newest.saturating_duration_since(c.at) > WINDOW && time >= EVIDENCE {
                 break;
             }
             bytes += c.bytes;
@@ -199,13 +205,14 @@ impl Link {
     /// A picture arrived.
     fn learn(&mut self, now: Instant, bytes: f64, time: f64) {
         self.carrying = Some(time);
+        let floor = if bytes >= FEW && time < TOGETHER { JITTER } else { GRAIN };
         if time < if bytes < FEW { UNEVEN } else { JITTER } {
-            let least = bytes / time.max(GRAIN);
+            let least = bytes / time.max(floor);
             if self.over(None).is_some_and(|rate| least <= rate) {
                 return;
             }
         }
-        let time = time.max(GRAIN);
+        let time = time.max(floor);
         keep(&mut self.carried, MEMORY, Carried { at: now, bytes, time });
     }
 
@@ -317,12 +324,14 @@ impl Link {
     }
 
     /// Whether another picture may go: enough of them to fill the distance,
-    /// and one more.
+    /// and one more. Neither may hold more bytes than the link takes meanwhile,
+    /// or keys would wait behind them: small pictures of a dark scene say
+    /// nothing about how many large ones there is room for.
     pub fn free(&mut self, now: Instant) -> bool {
         let heard = self.heard.max(self.flights.back().map(|f| f.sent));
-        let silent = heard.is_some_and(|t| now.saturating_duration_since(t) > LOST);
-        // One that began will end, however slow the link.
-        if silent && self.flights.front().is_some_and(|f| f.began.is_none()) {
+        let silent = heard.map(|t| now.saturating_duration_since(t)).unwrap_or_default();
+        let begun = self.half_read();
+        if silent > if begun { HALTED } else { LOST } {
             self.flights.iter_mut().for_each(|f| f.late = true);
             self.mute = self.heard.is_none();
         }
@@ -335,7 +344,14 @@ impl Link {
         }
         let each = self.pace().max(self.carrying.unwrap_or(0.0));
         let most = 1 + (self.trip() / each).ceil().clamp(1.0, 30.0) as usize;
-        self.flights.iter().filter(|f| !f.late).count() < most
+        let rate = self.rate(now).unwrap_or(f64::INFINITY);
+        let there = self.flights.iter().filter(|f| !f.late).map(|f| f.bytes);
+        there.clone().count() < most && there.sum::<f64>() < rate * (self.trip() + each)
+    }
+
+    /// Whether the terminal has begun to read a picture it has not answered for.
+    pub fn half_read(&self) -> bool {
+        self.flights.front().is_some_and(|f| f.began.is_some())
     }
 
     /// Whether every picture has arrived.
@@ -781,6 +797,58 @@ mod tests {
     }
 
     #[test]
+    fn bright_pictures_after_dark_ones_do_not_pile_up() {
+        for (rate, trip) in [(0.5e6, 500), (1e6, 500), (0.5e6, 200)] {
+            let mut world = World::new(rate, trip);
+            world.play(6);
+            world.light = 0.003;
+            let dark = world.play(8);
+            assert!(dark.len() > 180, "{} dark pictures", dark.len());
+            world.light = 1.8;
+            // Half the distance, and two pictures of 200 ms at 0.5 MB/s.
+            let old = world.play(5).iter().map(|s| s.1).max().unwrap();
+            assert!(old < trip / 2 + trip + 450, "{rate} and {trip} ms: {old} ms behind");
+        }
+    }
+
+    #[test]
+    fn answers_that_come_together_do_not_make_a_link_fast() {
+        // Each delivery holds two pictures or three, with all their answers.
+        for wait in [0].into_iter().chain((1500..3500).step_by(130)) {
+            let mut world = World::new(25e6, 20);
+            world.burst = 100;
+            world.play(6);
+            // Nothing is sent meanwhile.
+            world.ms += wait;
+            for second in 0..8 {
+                let seen = world.play(1);
+                let whole = seen.iter().filter(|s| !s.2.png).count();
+                assert_eq!(whole, 0, "sent whole in second {second} after {wait} ms");
+                assert!(seen.len() >= 14, "{} in second {second} after {wait} ms", seen.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_whose_end_was_lost_does_not_stop_the_film() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        for others in [0, 3] {
+            let mut link = Link::new(true);
+            for i in 0..others {
+                let [before, after] = link.send(at(i), 200_000, None).unwrap();
+                link.read(before, at(i + 1));
+                link.read(after, at(i + 20));
+            }
+            let [before, _] = link.send(at(100), 1_000_000, None).unwrap();
+            link.read(before, at(110));
+            // A slow link may still be bringing it.
+            assert!(!link.free(at(7_000)), "after {others}");
+            assert!(link.free(at(10_000)), "after {others}");
+        }
+    }
+
+    #[test]
     fn distance_is_not_slowness() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
@@ -851,11 +919,11 @@ mod tests {
         link.send(at(302), 1, None);
         assert!(!link.free(at(303)));
         assert!(link.free(at(302 + LOST.as_millis() as u64 + 1)) && !link.quiet());
-        // One that began ends, however late.
+        // One that began is waited for longer, and heard however late.
         assert!(!link.read(fourth[0], at(4000)));
         link.send(at(4001), 1, None);
         link.send(at(4002), 1, None);
-        assert!(!link.free(at(60_000)));
+        assert!(!link.free(at(4002 + HALTED.as_millis() as u64)));
         assert!(link.read(fourth[1], at(60_001)));
     }
 }
