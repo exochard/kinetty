@@ -227,7 +227,11 @@ fn redact_address(address: &str, out: &mut String) {
 /// must not end the program before it has saved its state.
 pub fn complain(message: &str) {
     use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "kinetty: {}", redact(message));
+    let _ = std::io::stderr().write_all(complaint(message).as_bytes());
+}
+
+pub fn complaint(message: &str) -> String {
+    format!("kinetty: {}\n", redact(message))
 }
 
 const MEDIA: [&str; 21] = [

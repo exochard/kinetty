@@ -14,6 +14,9 @@ pub struct Navigation {
     pub query: String,
     pub track: Option<crate::dialogue::Source>,
     pub transcript: Transcript,
+    /// From where to where the film ran without a gap. mpv has read every
+    /// line in between.
+    pub heard: (f64, f64),
     pub loop_start: Option<f64>,
     pub loop_end: Option<f64>,
 }
@@ -25,6 +28,21 @@ pub enum Prefix {
 }
 
 impl Navigation {
+    /// The film plays on to `t`.
+    pub fn plays(&mut self, t: f64) {
+        // A seek tells its time before it lands.
+        if t > self.heard.1 && t < self.heard.1 + 2.0 {
+            self.heard.1 = t;
+        }
+    }
+
+    /// The film goes on from `t` after a seek.
+    pub fn lands(&mut self, t: f64) {
+        if t < self.heard.0 || t > self.heard.1 {
+            self.heard = (t, t);
+        }
+    }
+
     pub fn filter(&mut self, query: &str) {
         self.query = query.trim().to_owned();
         self.matches = self.transcript.find(&self.query);
@@ -139,6 +157,24 @@ mod tests {
         };
         nav.filter(query);
         nav
+    }
+
+    #[test]
+    fn what_was_heard_ends_where_the_film_jumped() {
+        let mut nav = Navigation::default();
+        for t in 0..=20 {
+            nav.plays(f64::from(t) / 2.0);
+        }
+        assert_eq!(nav.heard, (0.0, 10.0));
+        // Back into it, and on.
+        nav.lands(4.0);
+        nav.plays(4.5);
+        assert_eq!(nav.heard, (0.0, 10.0));
+        // A seek tells its time before it lands.
+        nav.plays(60.0);
+        nav.lands(60.0);
+        nav.plays(61.0);
+        assert_eq!(nav.heard, (60.0, 61.0));
     }
 
     #[test]

@@ -22,8 +22,13 @@ const CLEAR: [u8; 3] = [1, 0, 1];
 /// Less than this per thread costs more to hand out than it saves.
 const STRIP: usize = 96 * 1024;
 
-/// Encode opaque `rgba` rows of `width` pixels, as fast as it goes.
-pub fn encode(rgba: &[u8], width: u32, margins: Margins) -> Vec<u8> {
+/// The least work, for a picture that is late already, and more of it for one
+/// that is kept.
+pub const FAST: i32 = 1;
+pub const SMALL: i32 = 6;
+
+/// Encode opaque `rgba` rows of `width` pixels.
+pub fn encode(rgba: &[u8], width: u32, margins: Margins, level: i32) -> Vec<u8> {
     let Margins {
         left,
         top,
@@ -71,7 +76,7 @@ pub fn encode(rgba: &[u8], width: u32, margins: Margins) -> Vec<u8> {
     };
     let strip = |i: usize| {
         let filtered = filter(rows(i)..rows(i + 1), full_w as usize * 3, &row);
-        let flags = create_comp_flags_from_zip_params(1, -15, 0) | deflate_flags::TDEFL_COMPUTE_ADLER32;
+        let flags = create_comp_flags_from_zip_params(level, -15, 0) | deflate_flags::TDEFL_COMPUTE_ADLER32;
         let mut deflate = CompressorOxide::new(flags);
         let mut data = Vec::with_capacity(filtered.len() / 2);
         let flush = if i + 1 == strips {
@@ -228,7 +233,7 @@ mod tests {
     fn a_picture_of_any_size_reads_back_as_it_was() {
         for (w, h) in [(1, 1), (3, 2), (1, 700), (700, 1), (333, 97), (1280, 720)] {
             let rgba = picture(w, h);
-            let (dw, dh, clear, pixels) = decode(&encode(&rgba, w, Margins::default()));
+            let (dw, dh, clear, pixels) = decode(&encode(&rgba, w, Margins::default(), SMALL));
             assert_eq!((dw, dh, clear), (w, h, None));
             assert!(pixels == colours(&rgba), "{w}x{h}");
         }
@@ -244,7 +249,7 @@ mod tests {
         };
         let (w, h) = (640u32, 360u32);
         let rgba = picture(w, h);
-        let (dw, dh, clear, pixels) = decode(&encode(&rgba, w, margins));
+        let (dw, dh, clear, pixels) = decode(&encode(&rgba, w, margins, FAST));
         assert_eq!((dw, dh), (w + 12, h + 5));
         assert_eq!(clear.as_deref(), Some(&[0, 1, 0, 0, 0, 1][..]));
         let own = colours(&rgba);

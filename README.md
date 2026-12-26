@@ -18,7 +18,7 @@ With `yt-dlp` installed, the address of a video page works as well. `kinetty -` 
 
 ## Install
 
-You need a terminal that speaks the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). kinetty is developed on Linux and tested in kitty 0.51. Other terminals, tmux and macOS are untested.
+You need a terminal that speaks the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). kinetty is developed on Linux and tested in kitty 0.51. Other terminals and macOS are untested. tmux, Zellij and GNU Screen keep the pictures to themselves, so play outside them.
 
 To build it, install Rust 1.88 or later and libmpv from mpv 0.38 or later. On Arch, libmpv is in the `mpv` package. Debian 13 has it in `libmpv-dev`, but its Rust is too old, so get that from [rustup](https://rustup.rs).
 

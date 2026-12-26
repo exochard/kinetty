@@ -351,6 +351,9 @@ fn check(report: bool) -> anyhow::Result<ExitCode> {
             } else {
                 println!("graphics: {e}");
             }
+            if let Some(name) = kitty::multiplexer() {
+                println!("{name} does not pass pictures on to the terminal; run kinetty outside {name}");
+            }
             Ok(ExitCode::from(1))
         }
     }

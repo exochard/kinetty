@@ -287,6 +287,9 @@ impl Term {
             .env("XDG_STATE_HOME", dir.join("state"))
             .env_remove("NO_COLOR")
             .env_remove("SSH_CONNECTION")
+            .env_remove("TMUX")
+            .env_remove("ZELLIJ")
+            .env_remove("STY")
             .env("KINETTY_NO_SHM", "1");
         let shared = quirk(SHARED);
         if shared {
@@ -1048,6 +1051,12 @@ fn a_film_shot_upright_stands_upright_in_every_renderer() {
             assert!(start.elapsed() < wait, "{name}\n{}", log());
             std::thread::sleep(Duration::from_millis(20));
         }
+        // So has a saved one, at the size of the film.
+        let shot = dir.join("shot.png");
+        t.send(format!(":w! {}\r", shot.display()).as_bytes());
+        wait_for_trace(&t.trace, "say Saved", 1);
+        let size = [180u32.to_be_bytes(), 320u32.to_be_bytes()].concat();
+        assert_eq!(std::fs::read(&shot).unwrap()[16..24], size, "{name}");
         t.send(b"q");
         assert_eq!(t.wait_exit(wait), Some(0));
     };
@@ -1516,7 +1525,9 @@ fn a_live_stream_keeps_its_sound_when_the_gpu_stops_drawing() {
         let env = [(SHELL_JOB, &*script), ("KINETTY_FAIL_GPU", "60")];
         let kept = format!("engine.options.log-file={:?}", log.to_str().unwrap());
         let chosen = format!("engine.options.vid={track:?}");
-        let all = args(&["--set", &kept, "--set", &chosen, "-"]);
+        // With this cache mpv goes back to what it still has, when it has it.
+        let gone = "engine.options.demuxer-seekable-cache=\"no\"";
+        let all = args(&["--set", &kept, "--set", &chosen, "--set", gone, "-"]);
         let mut t = Term::spawn(name, true, &all, Stdio::null(), &env);
         if !gpu_failed(&t) {
             return;
@@ -3238,9 +3249,76 @@ fn the_picture_on_the_screen_is_saved_and_replaced_only_when_asked() {
     assert_eq!(std::fs::read(&shot).unwrap(), b"mine");
     t.send(format!(":w! {}\r", shot.display()).as_bytes());
     wait_for_trace(&t.trace, &format!("say Saved {}", shot.display()), 2);
-    assert_eq!(std::fs::read(&shot).unwrap(), first);
+    // Not the same bytes: smoothing out bands leaves other grain each time.
+    assert_eq!(std::fs::read(&shot).unwrap()[..24], first[..24]);
+    save(&mut t, &format!(":w {}/loud.PNG", dir.display()), "loud.PNG  ");
+    assert_eq!(std::fs::read(dir.join("loud.PNG")).unwrap()[..24], first[..24]);
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_picture_on_its_way_is_there_when_the_player_ends() {
+    let dir = scratch("saving");
+    let shot = dir.join("shot.png");
+    let source = "av://lavfi:testsrc2=size=3840x2160:rate=5:duration=60";
+    let write = format!(":w! {}\r", shot.display());
+    let begun = || {
+        let names = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name());
+        names.filter(|n| n.to_string_lossy().ends_with(".part")).count()
+    };
+    for (keys, name) in [
+        ("q", "saving-waits"),
+        ("qq", "saving-leaves"),
+        ("\x03", "saving-ctrl-c"),
+    ] {
+        std::fs::write(&shot, "mine").unwrap();
+        let mut t = paused(name, &[source], 160, 45);
+        t.send(write.as_bytes());
+        wait_for_trace(&t.trace, "say Saving", 1);
+        t.send(keys.as_bytes());
+        assert_eq!(t.wait_exit(PATIENCE), Some(0), "{keys:?}");
+        let (file, told) = (std::fs::read(&shot).unwrap(), t.stderr());
+        if keys == "q" {
+            let size = [3840u32.to_be_bytes(), 2160u32.to_be_bytes()].concat();
+            assert_eq!((&file[1..4], &file[16..24]), (&b"PNG"[..], &size[..]));
+            assert!(file.ends_with(b"IEND\xaeB`\x82") && told.is_empty(), "{told}");
+        } else {
+            assert_eq!(file, b"mine", "{keys:?}");
+            assert!(told.contains("not saved: ") && told.contains("shot.png"), "{told}");
+        }
+        assert_eq!(begun(), 0, "{keys:?} left a file behind");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn what_closing_left_unsaved_is_said_on_the_terminal() {
+    let dir = scratch("slow-disk");
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let film = clip(30);
+    let args = args(&["--config", config.to_str().unwrap(), &film]);
+    let none = Stdio::null;
+    let mut t = Term::spawn_with_output("slow-disk-tty", true, &args, none(), none(), true, &[]);
+    assert!(t.playing(PATIENCE));
+    // A pipe nobody writes to answers as a disk that is gone: never. The first
+    // look at the file is the player's, the next one the saver's.
+    std::fs::remove_file(&config).unwrap();
+    let name = std::ffi::CString::new(config.to_str().unwrap()).unwrap();
+    // SAFETY: a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    t.send(b"o");
+    t.sees("Subtitles");
+    t.send(b"l");
+    std::fs::OpenOptions::new().write(true).open(&config).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    let told = t.wait_for("not saved: the last change of a setting", PATIENCE);
+    assert!(told, "{}", std::fs::read_to_string(&t.trace).unwrap());
+    assert_eq!(termios(&t.slave), t.found);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -3285,32 +3363,92 @@ fn two_tracks_of_subtitles_show_at_once() {
 #[test]
 fn the_spoken_line_is_heard_again() {
     let (dir, film) = captioned("replay", STATION.as_bytes());
-    let mut t = paused("replay-tty", &["--start", "7", &film], 160, 45);
-    t.sees("0:07");
-    let sent = |t: &Term, back: &str| wait_for_trace(&t.trace, &format!("sub-seek {back} primary"), 1);
-    t.send(b"r");
-    sent(&t, "0");
-    // It plays again from there.
-    t.see("the beginning of the line", |rows| {
-        rows.iter().any(|r| r.contains("0:03") || r.contains("0:04"))
-    });
-    wait_for_trace(&t.trace, "set pause no", 1);
-    t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    // The third line has only begun: the one before is meant.
-    let early = ["--start", "8.4", "--set", "engine.options.pause=yes", &film];
-    let mut t = Term::spawn("replay-early", true, &args(&early), Stdio::null(), &[]);
-    assert!(t.playing(PATIENCE));
-    t.sees("0:08");
-    t.send(b"r");
-    sent(&t, "-1");
-    t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    let mut t = paused("replay-none", &["--set", "engine.options.sid=no", &film], 160, 45);
-    t.send(b"r");
+    let pause = ["--set", "engine.options.pause=yes", "--start"];
+    let replay = |name: &str, at: &str, extra: &[&str], keys: &str| {
+        let args = args(&[&pause[..], &[at, film.as_str()], extra].concat());
+        let mut t = Term::spawn(name, true, &args, Stdio::null(), &[]);
+        assert!(
+            t.playing(PATIENCE),
+            "{name}: {}",
+            std::fs::read_to_string(&t.trace).unwrap()
+        );
+        t.sees("PAUSE");
+        t.send(keys.as_bytes());
+        t
+    };
+    let quit = |mut t: Term| {
+        t.send(b"q");
+        assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    };
+    // Where from, with what, which keys, and the time it goes on from. The
+    // lines start at 3, 8.25 and 15; two rows make the first one.
+    let later = ["--set", "engine.options.sub-delay=\"2\""];
+    let sooner = ["--set", "engine.options.sub-delay=\"-2\""];
+    let cases: [(&str, &[&str], &str, &str); 9] = [
+        ("7", &[], "r", "3.000"),
+        // The third line has only begun: the one before is meant.
+        ("8.4", &[], "r", "3.000"),
+        ("9.5", &[], "r", "8.250"),
+        // In the silence after a line that line is the last one.
+        ("12", &[], "r", "8.250"),
+        ("12", &[], "2r", "3.000"),
+        ("20", &[], "3r", "3.000"),
+        // There is nothing before the first.
+        ("3.2", &[], "r", "3.000"),
+        // The delay moves the lines, not the film.
+        ("11", &later, "r", "10.250"),
+        ("7.5", &sooner, "r", "6.250"),
+    ];
+    for (i, (at, extra, keys, to)) in cases.into_iter().enumerate() {
+        let t = replay(&format!("replay-{i}"), at, extra, keys);
+        wait_for_trace(&t.trace, &format!("seek {to} absolute"), 1);
+        wait_for_trace(&t.trace, "set pause no", 1);
+        quit(t);
+    }
+    let t = replay("replay-none", "7", &["--set", "engine.options.sid=no"], "r");
     wait_for_trace(&t.trace, "say No subtitles selected", 1);
-    t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    quit(t);
+    let t = replay("replay-early", "1", &[], "r");
+    wait_for_trace(&t.trace, "say No line before this one", 1);
+    quit(t);
+    // Only the track at the top: the delay is its own as well.
+    let top = [
+        "--set",
+        "engine.options.sid=no",
+        "--set",
+        "engine.options.secondary-sid=\"1\"",
+    ];
+    let mut t = replay("replay-top", "9.5", &top, ":sd +0.5\r");
+    wait_for_trace(&t.trace, "set secondary-sub-delay 0.500", 1);
+    t.send(b"r");
+    wait_for_trace(&t.trace, "seek 3.000 absolute", 0);
+    wait_for_trace(&t.trace, "seek 8.750 absolute", 1);
+    quit(t);
+    // Inside the film mpv knows a line once it has come by. Opened behind it,
+    // the player reads the track.
+    let inside = dir.join("inside.mkv");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-i", &film, "-i"])
+        .arg(dir.join("talk.srt"))
+        .args(["-map", "0", "-map", "1", "-c", "copy"])
+        .arg(&inside)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::remove_file(dir.join("talk.srt")).unwrap();
+    std::fs::rename(&inside, &film).unwrap();
+    let t = replay("replay-inside", "12", &[], "r");
+    wait_for_trace(&t.trace, "say Reading dialogue", 1);
+    wait_for_trace(&t.trace, "seek 8.250 absolute", 1);
+    quit(t);
+    // A jump leaves lines out, so the last one mpv has read is not the one
+    // before.
+    let mut t = replay("replay-jump", "4", &[], ":14\r");
+    t.sees("0:14");
+    t.send(b"r");
+    wait_for_trace(&t.trace, "say Reading dialogue", 1);
+    wait_for_trace(&t.trace, "seek 8.250 absolute", 1);
+    quit(t);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -1,14 +1,28 @@
-//! Where a picture saved with `:w` goes.
+//! Pictures saved with `:w`: where one goes, and the way there.
 
+use std::fs;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::png;
 use crate::text::{clean, clock_name, to_path};
 
 /// The file to write. No name, or a folder, gets a name from the film and the
 /// time. `over` allows a file that is already there.
 pub fn target(typed: &str, film: &str, time: f64, over: bool) -> Result<PathBuf, String> {
-    let path = match typed.strip_prefix("~/") {
-        Some(rest) => PathBuf::from(std::env::var_os("HOME").ok_or("no home folder")?).join(to_path(rest)),
+    let path = match typed
+        .strip_prefix('~')
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+    {
+        Some(rest) => {
+            let home = PathBuf::from(std::env::var_os("HOME").ok_or("no home folder")?);
+            home.join(to_path(rest.trim_start_matches('/')))
+        }
         None => to_path(typed),
     };
     let path = if typed.is_empty() || typed.ends_with('/') || path.is_dir() {
@@ -21,14 +35,15 @@ pub fn target(typed: &str, film: &str, time: f64, over: bool) -> Result<PathBuf,
     if let Some(folder) = folder.filter(|f| !f.is_dir()) {
         return Err(format!("no folder {}", shown(folder)));
     }
-    match std::fs::metadata(&path) {
-        Ok(found) if !found.is_file() => Err(format!("{} is not a file", shown(&path))),
+    // A link may lead anywhere. It counts as the file, not as the way to one.
+    match fs::symlink_metadata(&path) {
+        Ok(found) if !found.is_file() && !found.is_symlink() => Err(format!("{} is not a file", shown(&path))),
         Ok(_) if !over => Err(format!("{} exists; w! replaces it", shown(&path))),
         _ => Ok(path),
     }
 }
 
-/// PNG is what mpv writes under this ending, and the only format offered.
+/// PNG is the only format offered.
 fn named(path: PathBuf) -> Result<PathBuf, String> {
     let ending = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
     match ending.as_deref() {
@@ -53,6 +68,118 @@ fn name(film: &str, time: f64) -> String {
     format!("{}-{}.png", film.unwrap_or("picture"), clock_name(time))
 }
 
+/// A picture on its way to its file. It is written beside it under a name of
+/// its own, so whoever looks finds the whole picture or what was there before.
+pub struct Saving {
+    pub name: String,
+    /// Left behind only by a process that ends in the middle.
+    pub part: PathBuf,
+    given_up: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    thread: JoinHandle<Result<u64, String>>,
+}
+
+impl Saving {
+    /// `picture` brings opaque RGBA rows of `width` pixels. `wake` runs on the
+    /// thread that writes, once [`Saving::end`] no longer waits.
+    pub fn start(
+        file: PathBuf,
+        over: bool,
+        width: u32,
+        picture: Receiver<Result<Vec<u8>, String>>,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let name = clean(&file.to_string_lossy());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let part = format!(".kinetty-{}-{}.part", std::process::id(), now.as_nanos());
+        let part = file.with_file_name(part);
+        let (given_up, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let thread = {
+            let (part, given_up, done) = (part.clone(), given_up.clone(), done.clone());
+            std::thread::Builder::new().name("save".into()).spawn(move || {
+                let saved = write(&picture, width, &part, || {
+                    if given_up.load(Ordering::SeqCst) {
+                        return Err("the player was closed".into());
+                    }
+                    place(&part, &file, over).map_err(|e| said(&e))
+                });
+                done.store(true, Ordering::SeqCst);
+                wake();
+                saved
+            })?
+        };
+        Ok(Self {
+            name,
+            part,
+            given_up,
+            done,
+            thread,
+        })
+    }
+
+    pub fn done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    /// Nobody waits for it any more. It may be there already.
+    pub fn give_up(&self) {
+        self.given_up.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait for the end of it: how many bytes the file has, or why there is
+    /// none.
+    pub fn end(self) -> Result<u64, String> {
+        self.thread.join().unwrap_or_else(|_| Err("internal error".into()))
+    }
+}
+
+fn write(
+    picture: &Receiver<Result<Vec<u8>, String>>,
+    width: u32,
+    part: &Path,
+    place: impl FnOnce() -> Result<(), String>,
+) -> Result<u64, String> {
+    let rgba = picture.recv().map_err(|_| "the player was closed")??;
+    let png = png::encode(&rgba, width, png::Margins::default(), png::SMALL);
+    drop(rgba);
+    let new = fs::OpenOptions::new().write(true).create_new(true).open(part);
+    let mut new = new.map_err(|e| said(&e))?;
+    let saved = new.write_all(&png).map_err(|e| said(&e)).and_then(|()| place());
+    if saved.is_err() {
+        let _ = fs::remove_file(part);
+    }
+    saved.map(|()| png.len() as u64)
+}
+
+/// Give the finished file its name.
+fn place(part: &Path, file: &Path, over: bool) -> std::io::Result<()> {
+    if over {
+        if let Some(old) = fs::symlink_metadata(file).ok().filter(|old| old.is_file()) {
+            fs::set_permissions(part, old.permissions())?;
+        }
+        return fs::rename(part, file);
+    }
+    // A second name, unlike a new one, never takes the place of a file that
+    // came in the meantime.
+    match fs::hard_link(part, file) {
+        Ok(()) => fs::remove_file(part),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists || fs::symlink_metadata(file).is_ok() => {
+            Err(ErrorKind::AlreadyExists.into())
+        }
+        // Not every file system has second names.
+        Err(_) => fs::rename(part, file),
+    }
+}
+
+/// What the system said, without its number.
+fn said(e: &std::io::Error) -> String {
+    if e.kind() == ErrorKind::AlreadyExists {
+        return "a file of that name is there by now".into();
+    }
+    let text = e.to_string();
+    text.split(" (os error").next().unwrap_or_default().to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,13 +189,59 @@ mod tests {
         let to = |typed: &str| target(typed, "A/B: part 1", 754.5, false);
         assert_eq!(to(""), Ok("A-B: part 1-00.12.34.500.png".into()));
         assert_eq!(to("/tmp"), Ok("/tmp/A-B: part 1-00.12.34.500.png".into()));
-        assert_eq!(to("shot"), Ok("shot.png".into()));
+        assert_eq!(to("kinetty-none"), Ok("kinetty-none.png".into()));
         assert_eq!(to("scene 1.5"), Ok("scene 1.5.png".into()));
-        assert_eq!(to("/tmp/x.PNG"), Ok("/tmp/x.PNG".into()));
+        assert_eq!(to("/tmp/kinetty-none.PNG"), Ok("/tmp/kinetty-none.PNG".into()));
+        assert!(to("~").unwrap().ends_with("A-B: part 1-00.12.34.500.png"));
         assert_eq!(to("x.jpg"), Err("only PNG is saved".into()));
         assert_eq!(to("/no/such/x"), Err("no folder /no/such".into()));
         assert_eq!(target("", &"é".repeat(300), 0.0, false).unwrap().as_os_str().len(), 217);
         assert_eq!(target("", "...", 0.0, false), Ok("picture-00.00.00.000.png".into()));
+    }
+
+    #[test]
+    fn a_picture_takes_the_place_of_a_file_only_when_asked() {
+        let dir = std::env::temp_dir().join(format!("kinetty-place-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("shot.png"), dir.join("link.png"));
+        let save = |to: &Path, over: bool, picture: Result<Vec<u8>, String>, give_up: bool| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let saving = Saving::start(to.into(), over, 1, rx, || {}).unwrap();
+            if give_up {
+                saving.give_up();
+            }
+            tx.send(picture).unwrap();
+            saving.end()
+        };
+        let grey = || Ok(vec![9; 4]);
+        let size = save(&file, false, grey(), false).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().len(), size);
+        // It came after the question whether it is there.
+        fs::write(&file, "mine").unwrap();
+        assert_eq!(
+            save(&file, false, grey(), false),
+            Err("a file of that name is there by now".into())
+        );
+        assert_eq!(
+            save(&file, true, Err("no picture".into()), false),
+            Err("no picture".into())
+        );
+        assert!(save(&file, true, grey(), true).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"mine");
+        // A link goes, and what it led to stays.
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(save(&link, false, grey(), false).is_err());
+        save(&link, true, grey(), false).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(fs::read(&file).unwrap(), b"mine");
+        // The new picture has the rights of the old one.
+        fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o604)).unwrap();
+        save(&file, true, grey(), false).unwrap();
+        assert!(fs::read(&file).unwrap().starts_with(b"\x89PNG"));
+        let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&file).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o604);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "something was left behind");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -79,8 +252,11 @@ mod tests {
         assert!(target(typed, "", 0.0, false).unwrap_err().contains("w! replaces it"));
         assert_eq!(target(typed, "", 0.0, true), Ok(file.clone()));
         std::fs::remove_file(&file).unwrap();
-        std::os::unix::fs::symlink("/dev/null", typed).unwrap();
-        assert!(target(typed, "", 0.0, true).unwrap_err().contains("is not a file"));
+        // One that leads nowhere is there all the same.
+        std::os::unix::fs::symlink("/no/such/picture", typed).unwrap();
+        assert!(target(typed, "", 0.0, false).unwrap_err().contains("w! replaces it"));
+        assert_eq!(target(typed, "", 0.0, true), Ok(file.clone()));
         std::fs::remove_file(typed).unwrap();
+        assert!(target("/dev/null.png/..", "", 0.0, true).is_err());
     }
 }

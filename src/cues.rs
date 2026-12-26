@@ -6,6 +6,8 @@ use serde::Deserialize;
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Cue {
     pub start: f64,
+    /// mpv leaves it out when the track does not say.
+    #[serde(default)]
     pub end: f64,
     pub text: String,
 }
@@ -71,6 +73,28 @@ impl Transcript {
 
     pub fn get(&self, row: usize) -> Option<&Cue> {
         self.cues.get(row)
+    }
+
+    /// The start of the line to hear again at `now`, `lines` of them back.
+    /// One that has only begun is not heard yet, and rows that begin together
+    /// are one line. Of the rows before `from` only one that is still up
+    /// counts. None when they are too few.
+    pub fn back(&self, now: f64, lines: usize, from: f64) -> Option<f64> {
+        const BEGUN: f64 = 0.5;
+        let mut starts: Vec<f64> = Vec::new();
+        for cue in self.cues.iter().take_while(|c| c.start <= now) {
+            let apart = starts.last().is_none_or(|last| cue.start - last >= BEGUN);
+            if apart && (cue.start >= from || cue.end > now) {
+                starts.push(cue.start);
+            }
+        }
+        starts.pop_if(|last| now - *last < BEGUN);
+        starts.len().checked_sub(lines).and_then(|i| starts.get(i)).copied()
+    }
+
+    /// Where the first line starts.
+    pub fn first(&self) -> Option<f64> {
+        self.cues.first().map(|c| c.start)
     }
 
     /// Rows containing the query, in any letter case.
@@ -178,6 +202,45 @@ mod tests {
 
     fn rows(t: &Transcript) -> Vec<(f64, f64, &str)> {
         t.cues.iter().map(|c| (c.start, c.end, c.text.as_str())).collect()
+    }
+
+    #[test]
+    fn a_line_is_heard_again_from_where_it_starts() {
+        let cue = |start: f64, end: f64| Cue {
+            start,
+            end,
+            text: format!("{start}"),
+        };
+        // Two rows of one line, a line that overlaps the next, and a silence.
+        let t = Transcript::new(vec![
+            cue(3., 8.),
+            cue(3.1, 5.),
+            cue(8.25, 12.),
+            cue(10., 13.),
+            cue(20., 21.),
+        ]);
+        let all = f64::MIN;
+        for (now, lines, want) in [
+            (2.0, 1, None),
+            (3.2, 1, None),
+            (5.0, 1, Some(3.0)),
+            (5.0, 2, None),
+            (8.4, 1, Some(3.0)),
+            (9.0, 1, Some(8.25)),
+            (10.2, 1, Some(8.25)),
+            (11.0, 1, Some(10.0)),
+            (11.0, 3, Some(3.0)),
+            (15.0, 1, Some(10.0)),
+            (15.0, 2, Some(8.25)),
+        ] {
+            assert_eq!(t.back(now, lines, all), want, "{lines} back at {now}");
+        }
+        // The film went on from 11, so what was before is not sure to be all
+        // there was. The lines still up are known.
+        assert_eq!(t.back(12.5, 1, 11.0), Some(10.0));
+        assert_eq!(t.back(12.5, 2, 11.0), None);
+        assert_eq!(t.back(15.0, 1, 11.0), None);
+        assert_eq!(t.back(20.8, 1, 11.0), Some(20.0));
     }
 
     #[test]

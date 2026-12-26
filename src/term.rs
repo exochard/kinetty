@@ -306,11 +306,14 @@ impl Rescue {
         session: &Session,
         writer: &Writer,
         signals: &Signals,
-        last: impl FnOnce() -> i32 + Send + 'static,
+        quiet: &QuietStderr,
+        last: impl FnOnce() -> (i32, Vec<String>) + Send + 'static,
     ) -> io::Result<Self> {
         // Dropped after a normal end it would clear the screen the shell has back.
         let session = std::mem::ManuallyDrop::new(session.copy()?);
         let (slots, end) = (writer.slots.clone(), signals.end.clone());
+        // stderr is silent, and the terminal may take nothing more.
+        let news = quiet.0.is_some().then(|| session.tty.try_clone()).transpose()?;
         let (closing, rx) = mpsc::channel::<()>();
         let rescue = Rescue {
             closing,
@@ -345,7 +348,19 @@ impl Rescue {
             // Restores the modes even when the screen takes no more output.
             drop(std::mem::ManuallyDrop::into_inner(session));
             kitty::release();
-            let code = last();
+            let (code, said) = last();
+            for line in said {
+                match &news {
+                    Some(tty) => {
+                        let _ = write_within(
+                            tty,
+                            crate::text::complaint(&line).as_bytes(),
+                            Duration::from_millis(200),
+                        );
+                    }
+                    None => crate::text::complain(&line),
+                }
+            }
             // `exit` would wait for the read that never ends.
             // SAFETY: ends the process at once; nothing is left to write.
             unsafe { libc::_exit(code) }

@@ -113,7 +113,7 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<(An
         B64.encode([0u8; 3])
     )
     .map_err(ProbeError::Io)?;
-    let dot = crate::png::encode(&[0; 4], 1, Margins::default());
+    let dot = crate::png::encode(&[0; 4], 1, Margins::default(), crate::png::FAST);
     write!(query, "\x1b_Gi={PROBE_PNG},a=q,t=d,f=100;{}\x1b\\", B64.encode(dot)).map_err(ProbeError::Io)?;
     query.extend_from_slice(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c");
     tty.write_all(&query).map_err(ProbeError::Io)?;
@@ -524,7 +524,7 @@ impl Frame {
         };
         let raw = std::mem::take(raw);
         let margins = self.stretch.map(|s| s.margins).unwrap_or_default();
-        self.pixels = FramePixels::Png(crate::png::encode(&raw, self.width, margins));
+        self.pixels = FramePixels::Png(crate::png::encode(&raw, self.width, margins, crate::png::FAST));
         Some(raw)
     }
 

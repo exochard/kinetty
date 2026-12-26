@@ -4,6 +4,7 @@
 //! slow command on the main thread cannot stall video.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -107,7 +108,14 @@ pub struct Stats {
     pub gpu_failure: Mutex<Option<String>>,
 }
 
+/// The picture on the screen once more, at a size of its own.
+struct Still {
+    size: (u32, u32),
+    answer: Sender<Result<Vec<u8>, String>>,
+}
+
 pub struct Renderer {
+    stills: Sender<Still>,
     target: Arc<Mutex<(Target, u64)>>,
     stop: Arc<AtomicBool>,
     signal: Arc<crate::mpv::UpdateSignal>,
@@ -120,9 +128,10 @@ impl Renderer {
         let target = Arc::new(Mutex::new((Target::default(), 0u64)));
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
+        let (stills, asked) = mpsc::channel();
         // The GL context belongs to the thread that renders, so the render
         // context is made there and only its signal comes back.
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
         let handle = {
             let (target, stop, stats) = (target.clone(), stop.clone(), stats.clone());
             std::thread::Builder::new()
@@ -136,7 +145,7 @@ impl Renderer {
                         }
                     };
                     let _ = ready_tx.send(Ok(ctx.signal()));
-                    render_loop(ctx, screen, out, target, stop, stats)
+                    render_loop(ctx, screen, out, target, asked, stop, stats)
                 })
                 .map_err(|e| crate::mpv::Error {
                     context: "render thread".into(),
@@ -148,6 +157,7 @@ impl Renderer {
             message: "stopped before rendering".into(),
         })??;
         Ok(Renderer {
+            stills,
             target,
             stop,
             signal,
@@ -170,6 +180,15 @@ impl Renderer {
     pub fn redraw(&self) {
         self.target.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
         self.signal.notify();
+    }
+
+    /// Draw the picture on the screen as opaque RGBA of this size, for the
+    /// receiver. It hangs up when the renderer is gone.
+    pub fn still(&self, size: (u32, u32)) -> Receiver<Result<Vec<u8>, String>> {
+        let (answer, picture) = mpsc::channel();
+        let _ = self.stills.send(Still { size, answer });
+        self.signal.notify();
+        picture
     }
 
     /// Stop the thread and free the render context. Must run before the
@@ -235,6 +254,7 @@ fn render_loop(
     screen: kitty::Answers,
     out: FrameSender,
     target: Arc<Mutex<(Target, u64)>>,
+    stills: Receiver<Still>,
     stop: Arc<AtomicBool>,
     stats: Arc<Stats>,
 ) {
@@ -253,13 +273,21 @@ fn render_loop(
         }
         let new_frame = ctx.frame_ready();
         let (t, generation) = *target.lock().unwrap_or_else(|e| e.into_inner());
-        let resized = generation != seen_gen;
         // Before mpv's first frame there would be only black to show.
         started |= new_frame;
         if new_frame {
             fresh = Instant::now();
             out.film(fresh);
         }
+        // It may take a frame that was waiting, so the screen is drawn again.
+        while started && let Ok(Still { size: (w, h), answer }) = stills.try_recv() {
+            let mut pixels = vec![0; w as usize * h as usize * 4];
+            let drawn = ctx.render(w, h, w as usize * 4, &mut pixels);
+            let _ = answer.send(drawn.map(|()| pixels).map_err(|e| e.to_string()));
+            seen_gen = 0;
+            signal.notify();
+        }
+        let resized = generation != seen_gen;
         // What is left on the screen gets the time its link needs.
         let moving = fresh.elapsed() < out.standing();
         let sharpen = reduced && !moving && out.arrived();
