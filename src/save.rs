@@ -39,10 +39,10 @@ impl Kind {
     }
 
     /// The command that writes over a file.
-    fn command(self) -> &'static str {
+    pub fn over(self) -> &'static str {
         match self {
-            Kind::Picture => "w",
-            Kind::Clip => "clip",
+            Kind::Picture => ":w!",
+            Kind::Clip => ":clip!",
         }
     }
 }
@@ -77,7 +77,7 @@ pub fn target(kind: Kind, typed: &str, film: &str, times: &[f64], over: bool, ro
     // A link may lead anywhere. It counts as the file, not as the way to one.
     match fs::symlink_metadata(&path) {
         Ok(found) if !found.is_file() && !found.is_symlink() => Err(format!("{} is not a file", shown(&path))),
-        Ok(_) if !over => Err(format!("{} exists (:{}! replaces it)", shown(&path), kind.command())),
+        Ok(_) if !over => Err(format!("{} exists ({} replaces it)", shown(&path), kind.over())),
         _ => Ok(path),
     }
 }

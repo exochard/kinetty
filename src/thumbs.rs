@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Rgb;
 use crate::mpv::{Event, Mpv, RenderContext};
-use crate::opening::{self, Origin};
+use crate::opening::{Door, Rules};
 
 pub struct Thumb {
     /// The source the picture came from, so stale ones can be dropped.
@@ -31,8 +31,24 @@ pub enum What {
     Colour,
     /// The first or the last picture of a clip.
     End(usize),
-    /// One of the small ones around a clip.
-    Strip,
+    /// One of the small ones around a clip, by its number.
+    Strip(i64),
+}
+
+impl What {
+    /// Whether a new request for one takes the place of the other.
+    fn same(self, other: What) -> bool {
+        self == other || matches!((self, other), (What::Strip(_), What::Strip(_)))
+    }
+
+    /// How long one may take. A clip is not cut without its pictures, however
+    /// large the film is.
+    fn patience(self) -> Duration {
+        match self {
+            What::Preview | What::Colour => Duration::from_secs(3),
+            What::End(_) | What::Strip(_) => Duration::from_secs(30),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,11 +79,15 @@ impl Thumbnailer {
         source: String,
         mut options: Vec<(String, String)>,
         headers: Vec<String>,
-        origin: Origin,
+        mut rules: Rules,
         fine: bool,
         tx: Sender<T>,
     ) -> std::io::Result<Self> {
         options.retain(|(k, _)| !matches!(k.as_str(), "hwdec" | "start" | "vf" | "panscan"));
+        // Nothing beside the film, and yt-dlp for a clip of what it found alone:
+        // asking it takes seconds.
+        (rules.sound, rules.extras) = Default::default();
+        let page = fine && rules.again.as_ref().is_some_and(|again| again.page);
         // Small pictures hide what the decoder leaves out.
         if !fine {
             for (k, v) in [("vd-lavc-skiploopfilter", "all"), ("vd-lavc-fast", "yes")] {
@@ -85,10 +105,12 @@ impl Thumbnailer {
             ("vd-lavc-threads", if fine { "4" } else { "1" }),
             ("demuxer-readahead-secs", "0"),
             ("cache", "no"),
-            ("ytdl", "no"),
             ("autoload-files", "no"),
         ] {
             options.push((k.into(), v.into()));
+        }
+        if !page {
+            options.push(("ytdl".into(), "no".into()));
         }
         let slot = Arc::new(Slot::default());
         let stop = Arc::new(AtomicBool::new(false));
@@ -97,7 +119,7 @@ impl Thumbnailer {
             std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
                 // Reopening libmpv on every hover retains decoder allocations.
                 // Keep one paused core per source with no cache or read-ahead.
-                if let Err(e) = run(&source, &options, &headers, origin, &slot, &stop, &tx) {
+                if let Err(e) = run(&source, &options, &headers, rules, &slot, &stop, &tx) {
                     crate::text::trace(&format!("thumbnails stopped: {e}"));
                 }
             })?
@@ -120,7 +142,7 @@ impl Thumbnailer {
         };
         {
             let mut later = self.slot.later.lock().unwrap_or_else(|e| e.into_inner());
-            later.retain(|ask| ask.what != what);
+            later.retain(|ask| !ask.what.same(what));
             if what == What::Colour {
                 later.extend(asks);
             } else {
@@ -155,7 +177,7 @@ fn run<T: From<Thumb>>(
     source: &str,
     options: &[(String, String)],
     headers: &[String],
-    origin: Origin,
+    rules: Rules,
     slot: &Slot,
     stop: &AtomicBool,
     tx: &Sender<T>,
@@ -167,31 +189,32 @@ fn run<T: From<Thumb>>(
     }
     mpv.hook_opening()?;
     let mut ctx = RenderContext::new_sw(mpv.clone())?;
+    let mut door = Door::new(rules);
     mpv.command(&["loadfile", source])?;
     // Wait for the file to open before taking requests.
     let opened = Instant::now();
     loop {
-        if !active() || opened.elapsed() > Duration::from_secs(20) {
+        // The page of a film may take yt-dlp a while.
+        if !active() || opened.elapsed() > Duration::from_secs(60) {
             return Ok(());
         }
-        match mpv.wait_event(0.25) {
-            Event::FileLoaded => {
+        let turn = |mpv: &Mpv| crate::engine::turn_for_software(mpv, None);
+        match door.wait(&mpv, 0.25, turn) {
+            Ok(Event::FileLoaded) => {
                 crate::text::trace("thumbnails ready");
                 break;
             }
-            Event::Loading(id) => {
-                opening::enter(&mpv, source, origin, &[])?;
-                mpv.continue_hook(id);
+            Ok(Event::EndFile(crate::mpv::EndReason::Redirect, _)) => {}
+            Ok(Event::EndFile(..) | Event::Shutdown) => return Ok(()),
+            Ok(_) => {}
+            Err(refused) => {
+                crate::text::trace(&format!("no thumbnails: {refused}"));
+                return Ok(());
             }
-            Event::NotOpened(id) => mpv.continue_hook(id),
-            Event::Preloaded(id) => {
-                crate::engine::turn_for_software(&mpv, None);
-                mpv.continue_hook(id);
-            }
-            Event::EndFile(..) | Event::Shutdown => return Ok(()),
-            _ => {}
         }
     }
+    let early = crate::clip::early(&mpv.property("file-format").unwrap_or_default());
+    mpv.command(&["set", "hr-seek-demuxer-offset", &early.to_string()])?;
     let mut buf = Vec::new();
     let mut asked = 0;
     while active() {
@@ -244,7 +267,7 @@ fn run<T: From<Thumb>>(
         let mut restarted = false;
         let mut drawn_after = false;
         let mut superseded = false;
-        while started.elapsed() < Duration::from_secs(3) && active() {
+        while started.elapsed() < what.patience() && active() {
             // A pointer on the move would else never see one. Another is
             // wanted all the time, and this one is nearly there.
             let another = slot.want.lock().unwrap_or_else(|e| e.into_inner()).is_some();
@@ -317,7 +340,15 @@ fn a_file_that_never_answers_holds_nobody_who_stops_its_previews() {
     std::fs::write(&list, stream).unwrap();
     let (tx, _rx) = std::sync::mpsc::channel::<Thumb>();
     let source = list.to_str().unwrap().to_owned();
-    let previews = Thumbnailer::spawn(source, crate::engine::base_options(), vec![], Origin::Typed, false, tx).unwrap();
+    let previews = Thumbnailer::spawn(
+        source,
+        crate::engine::base_options(),
+        vec![],
+        Rules::default(),
+        false,
+        tx,
+    )
+    .unwrap();
     // Opens for writing once mpv has it open for reading.
     let mut held = None;
     let start = Instant::now();
@@ -353,7 +384,7 @@ fn a_picture_shows_the_moment_it_was_asked_for_while_others_wait() {
     let (tx, rx) = std::sync::mpsc::channel::<Thumb>();
     let source = file.to_str().unwrap().to_owned();
     let options = crate::engine::base_options();
-    let previews = Thumbnailer::spawn(source, options, vec![], Origin::Typed, false, tx).unwrap();
+    let previews = Thumbnailer::spawn(source, options, vec![], Rules::default(), false, tx).unwrap();
     let ask = |time: f64, what| Ask {
         time,
         size: (32, 18),

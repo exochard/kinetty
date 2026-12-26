@@ -7,10 +7,11 @@
 use std::collections::BTreeMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::config::{Rgb, mix};
 use crate::mpv::{EndReason, Event, Mpv};
-use crate::opening::{Gate, Rules};
+use crate::opening::{Door, Rules};
 use crate::save::Order;
 use crate::timeline::column_at;
 
@@ -44,8 +45,8 @@ pub struct Before {
     pub paused: bool,
     pub time: f64,
     pub moved: bool,
-    /// Whether captions show, as mpv says it.
-    pub captions: String,
+    /// Whether captions show, those below and those above, as mpv says it.
+    pub captions: [String; 2],
 }
 
 /// Raw pictures by what they show, and what was last asked for and sent.
@@ -59,6 +60,8 @@ pub struct Pictures {
     pub news: [u64; 3],
     /// What the three on the screen were drawn from.
     pub drawn: [Option<Drawn>; 3],
+    /// Whether the terminal holds any of them.
+    pub there: bool,
 }
 
 /// Where a picture is, and all it depends on.
@@ -173,11 +176,16 @@ impl Window {
         let step = self.step;
         let first = (self.start / step).floor() as i64;
         let last = ((self.start + self.span(fits)) / step - 1e-6).floor() as i64;
-        (first..=last.max(first)).map(move |i| (i, ((i as f64 + 0.5) * step).min(film - 0.05).max(0.0)))
+        (first..=last.max(first)).map(move |i| (i, Self::moment(i, step, film)))
     }
 
-    pub fn number(&self, moment: f64) -> i64 {
-        (moment / self.step).floor() as i64
+    fn moment(number: i64, step: f64, film: f64) -> f64 {
+        ((number as f64 + 0.5) * step).min(film - 0.05).max(0.0)
+    }
+
+    /// Whether a small picture taken then is still the one of this number.
+    pub fn has(&self, number: i64, time: f64, film: f64) -> bool {
+        (Self::moment(number, self.step, film) - time).abs() < 1e-6
     }
 
     /// The column of a time in a strip of `width` cells.
@@ -239,15 +247,45 @@ pub struct Job {
     pub rules: Rules,
     /// Values that hold now, a track by its number among them.
     pub now: Vec<(&'static str, String)>,
-    /// Its colours need more than eight bits.
-    pub deep: bool,
+    /// Those of the tracks that are in files of their own, by the file and the
+    /// place in it. Such a track has the number of the moment it was added in.
+    pub files: Vec<(&'static str, [String; 2])>,
+    /// How much later the sound plays than the film has it.
+    pub delay: f64,
+    /// Its channels, and samples a second.
+    pub sound: (u32, u32),
+    /// What the picture's colours are, as mpv says it: primaries and gamma.
+    pub colours: [String; 2],
+    /// How far before a moment the film has to be opened to have its picture.
+    pub early: f64,
 }
+
+impl Job {
+    /// Its colours need more than eight bits.
+    fn deep(&self) -> bool {
+        matches!(self.colours[1].as_str(), "pq" | "hlg")
+    }
+}
+
+/// How far ahead of a picture an exact seek has to start in a file of this
+/// format. A recording from the air has no index, so mpv lands anywhere in it
+/// and finds no picture before the next whole one.
+pub fn early(format: &str) -> f64 {
+    if format.contains("mpegts") { 12.0 } else { 0.0 }
+}
+
+/// An encoder that has the film open and gets nothing new from it for so long
+/// does not go on. mpv itself gives up a server that is silent for a minute.
+const STUCK: Duration = Duration::from_secs(90);
+/// How long one may take to stop.
+const LEAVING: Duration = Duration::from_secs(5);
 
 /// Encode into `part`. `news` is told of every further percent.
 pub fn write(job: Job, part: &Path, order: &Order, mut news: impl FnMut()) -> Result<(), String> {
     yield_to_the_film();
     let failed = |e: crate::mpv::Error| e.message;
     let length = job.ends[1] - job.ends[0];
+    let far = crate::opening::network(&job.source);
     let mpv = Mpv::new(&options(&job, part)?).map_err(failed)?;
     for h in &job.headers {
         mpv.command(&["change-list", "http-header-fields", "append", h])
@@ -258,43 +296,30 @@ pub fn write(job: Job, part: &Path, order: &Order, mut news: impl FnMut()) -> Re
             .map_err(failed)?;
     }
     let extras = job.rules.extras.clone();
-    let mut gate = Gate::new(job.rules);
+    let mut door = Door::new(job.rules);
     mpv.hook_opening().map_err(failed)?;
     mpv.command(&["loadfile", &job.source]).map_err(failed)?;
     let mut why: Option<String> = None;
-    let mut given_up = None;
+    // When it last came further, once the film is open.
+    let mut moved: Option<(Instant, [Option<String>; 2])> = None;
     loop {
         order.wanted()?;
-        match mpv.wait_event(if given_up.is_some() { 0.0 } else { 0.1 }) {
-            Event::Loading(id) => {
-                let refused = gate.loading(&mpv);
-                mpv.continue_hook(id);
-                if let Some(name) = refused {
-                    return Err(format!("{name} may not be opened"));
-                }
-            }
-            Event::NotOpened(id) => {
-                gate.failed(&mpv);
-                mpv.continue_hook(id);
-            }
-            Event::GivenUp(id) => given_up = Some(id),
-            Event::Nothing => {
-                given_up.take().inspect(|id| mpv.continue_hook(*id));
-            }
-            Event::Preloaded(id) => {
-                gate.opened(&mpv);
-                mpv.continue_hook(id);
-            }
+        match door.wait(&mpv, 0.1, |_| ())? {
             Event::FileLoaded => {
+                moved = Some((Instant::now(), [None, None]));
                 // What a caller names on the network comes after the film.
                 for extra in extras.iter().filter(|e| crate::opening::network(&e.path)) {
                     let args: Vec<&str> = extra.add.iter().map(String::as_str).collect();
                     let _ = mpv.command(&args);
                 }
                 for (name, value) in job.now.iter().filter(|(name, _)| TRACKS.contains(name)) {
+                    let file = job.files.iter().find(|(track, _)| track == name);
+                    let own = file.map(|(_, file)| track_of(&mpv, name, file));
+                    let missing = || "a track of the film is missing".to_owned();
+                    let value = &own.unwrap_or_else(|| Some(value.clone())).ok_or_else(missing)?;
                     mpv.command(&["set", name, value]).map_err(failed)?;
                     if value != "no" && mpv.property(name).as_ref() != Some(value) {
-                        return Err("a track of the film is missing".into());
+                        return Err(missing());
                     }
                 }
                 mpv.command(&["set", "pause", "no"]).map_err(failed)?;
@@ -308,7 +333,16 @@ pub fn write(job: Job, part: &Path, order: &Order, mut news: impl FnMut()) -> Re
             Event::EndFile(..) | Event::Shutdown => return Err(why.unwrap_or("mpv stopped".into())),
             _ => {}
         }
-        let at = mpv.property("time-pos").and_then(|t| t.parse::<f64>().ok());
+        let now = ["time-pos", "demuxer-cache-time"].map(|name| mpv.property(name));
+        let at = now[0].as_ref().and_then(|t| t.parse::<f64>().ok());
+        if let Some((since, last)) = &mut moved {
+            if *last != now {
+                (*since, *last) = (Instant::now(), now);
+            } else if since.elapsed() > STUCK {
+                stop(mpv);
+                return Err(why.unwrap_or("nothing more comes from the film".into()));
+            }
+        }
         if let Some(at) = at {
             let percent = (at - job.ends[0]) / length * 100.0;
             if order.progress(percent.clamp(0.0, 99.0) as u32) {
@@ -318,14 +352,44 @@ pub fn write(job: Job, part: &Path, order: &Order, mut news: impl FnMut()) -> Re
     }
     // The end of the file is written when the core goes.
     drop(mpv);
-    match is_whole(part) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(why.unwrap_or("the encoder wrote no picture".into())),
+    match playing_time(part) {
+        // A server that goes away looks like the end of the film.
+        Ok(Some(time)) if far && time < length - 1.0 => Err("the server broke off".into()),
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(why.unwrap_or("the encoder wrote no picture".into())),
         Err(e) => Err(e.to_string()),
     }
 }
 
+/// End a core that is stuck. One that waits for a server lets go of its file.
+/// One whose encoder never ends has threads that would hold whoever waits for
+/// them, and writes no more.
+fn stop(mpv: Mpv) {
+    let asked = Instant::now();
+    let _ = mpv.command_async(0, &["quit"]);
+    while asked.elapsed() < LEAVING {
+        if matches!(mpv.wait_event(0.1), Event::Shutdown) {
+            return;
+        }
+    }
+    std::mem::forget(mpv);
+}
+
 const TRACKS: [&str; 3] = ["aid", "sid", "secondary-sid"];
+
+/// The number of the track at this place in this file.
+fn track_of(mpv: &Mpv, slot: &str, [file, place]: &[String; 2]) -> Option<String> {
+    let kind = if slot == "aid" { "audio" } else { "sub" };
+    let count = mpv.property("track-list/count")?.parse::<usize>().ok()?;
+    let read = |i: usize, key: &str| mpv.property(&format!("track-list/{i}/{key}"));
+    let is_it = |i: &usize| {
+        let wanted = [("type", kind), ("external-filename", file), ("ff-index", place)];
+        wanted
+            .iter()
+            .all(|(key, value)| read(*i, key).unwrap_or_default() == **value)
+    };
+    read((0..count).find(is_it)?, "id")
+}
 
 /// The encoder gets what the film leaves. Its threads inherit this one's rank.
 fn yield_to_the_film() {
@@ -344,8 +408,16 @@ fn options(job: &Job, part: &Path) -> Result<Vec<(String, String)>, String> {
     let ours =
         |name: &str| ["vf", "af", "panscan"].contains(&name) || name.starts_with("vf-") || name.starts_with("af-");
     options.retain(|(name, _)| !ours(name));
-    // The last moment is the one before the end, however times were rounded.
-    let (end, frame) = (job.ends[1] - 0.005, job.frame);
+    // yt-dlp for what it found alone.
+    if !job.rules.again.as_ref().is_some_and(|again| again.page) {
+        options.push(("ytdl".into(), "no".into()));
+    }
+    // The last moment is the one before the end, however times were rounded,
+    // and the first one is the start.
+    let (start, end, frame) = ((job.ends[0] - 0.005).max(0.0), job.ends[1] - 0.005, job.frame);
+    // An encoder has no clock to play sound late or early by.
+    let sound = format!("asetpts=PTS+{:.6}/TB,atrim=end={end:.6}", job.delay);
+    let early = job.early.max(job.delay + f64::from(u8::from(job.delay > 0.0)));
     // mpv gives the last picture no length, and players leave out one without.
     // A copy after it is the one left out. At the end of the film the copy comes
     // with the time of the picture before it.
@@ -354,21 +426,23 @@ fn options(job: &Job, part: &Path) -> Result<Vec<(String, String)>, String> {
     );
     // The encoder takes even sizes only.
     let shape = "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0";
-    let depth = if job.deep { "yuv420p10" } else { "yuv420p" };
+    let depth = if job.deep() { "yuv420p10" } else { "yuv420p" };
     let (encoder, quality) = encoder()?;
     let more = [
-        ("start", format!("{:.6}", job.ends[0])),
+        ("start", format!("{start:.6}")),
+        ("hr-seek-demuxer-offset", format!("{early:.3}")),
         ("end", format!("{:.6}", end + frame)),
         ("length", "none".into()),
         ("vf", format!("lavfi=[{last},{shape},format={depth}]")),
-        ("af", format!("lavfi=[atrim=end={end:.6}]")),
+        ("af", format!("lavfi=[{sound}]")),
+        ("audio-delay", "0".into()),
         ("o", part),
         ("of", "mp4".into()),
         ("ofopts", "movflags=+faststart".into()),
         ("ovc", encoder.into()),
-        ("ovcopts", quality.into()),
+        ("ovcopts", [quality, &tags(&job.colours)].concat()),
         ("oac", "aac".into()),
-        ("oacopts", "b=192k".into()),
+        ("oacopts", format!("b={}", bits(job.sound))),
         ("vo", "lavc".into()),
         ("ao", "lavc".into()),
         ("hwdec", "no".into()),
@@ -389,6 +463,37 @@ fn options(job: &Job, part: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(options)
 }
 
+/// Bits a second for sound. FFmpeg's encoder never comes to an end with more
+/// of them than a quiet channel can use.
+fn bits((channels, rate): (u32, u32)) -> u32 {
+    channels.max(1) * (2 * rate).min(96_000)
+}
+
+/// What tells a player how to show the colours. mpv writes the rest itself.
+fn tags([primaries, gamma]: &[String; 2]) -> String {
+    let primaries = match primaries.as_str() {
+        "bt.709" => "bt709",
+        "bt.2020" => "bt2020",
+        "bt.601-525" => "smpte170m",
+        "bt.601-625" => "bt470bg",
+        "dci-p3" => "smpte431",
+        "display-p3" => "smpte432",
+        _ => "",
+    };
+    let gamma = match gamma.as_str() {
+        "bt.1886" => "bt709",
+        "srgb" => "iec61966-2-1",
+        "pq" => "smpte2084",
+        "hlg" => "arib-std-b67",
+        _ => "",
+    };
+    [("color_primaries", primaries), ("color_trc", gamma)]
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| format!(",{name}={value}"))
+        .collect()
+}
+
 /// H.264, which plays everywhere, in a quality that shows no loss.
 fn encoder() -> Result<(&'static str, &'static str), String> {
     const ENCODERS: [(&str, &str); 2] = [("libx264", "crf=18,preset=medium"), ("libopenh264", "b=12M")];
@@ -407,12 +512,13 @@ fn encoder() -> Result<(&'static str, &'static str), String> {
     found.ok_or("this FFmpeg has no H.264 encoder".into())
 }
 
-/// Whether an MP4 has its index, which is written last.
-fn is_whole(file: &Path) -> std::io::Result<bool> {
+/// How many seconds an MP4 plays, by its index, which is written last. None for
+/// a file without one.
+fn playing_time(file: &Path) -> std::io::Result<Option<f64>> {
     let mut file = std::fs::File::open(file)?;
     let length = file.metadata()?.len();
     let mut at = 0u64;
-    let mut index = false;
+    let mut time = None;
     while at + 8 <= length {
         let mut head = [0u8; 16];
         file.seek(SeekFrom::Start(at))?;
@@ -424,12 +530,26 @@ fn is_whole(file: &Path) -> std::io::Result<bool> {
             size => u64::from(size),
         };
         if size < 8 || at + size > length {
-            return Ok(false);
+            return Ok(None);
         }
-        index |= &head[4..8] == b"moov";
+        if &head[4..8] == b"moov" {
+            // Its first box is the header, whose version 1 has longer numbers.
+            let mut about = [0u8; 40];
+            file.seek(SeekFrom::Start(at + 8))?;
+            file.read_exact(&mut about)?;
+            let number = |i: usize| u32::from_be_bytes(about[i..i + 4].try_into().expect("four bytes"));
+            let (scale, length) = match about[8] {
+                1 => (
+                    number(28),
+                    f64::from(number(32)) * 2f64.powi(32) + f64::from(number(36)),
+                ),
+                _ => (number(20), number(24).into()),
+            };
+            time = Some(length / f64::from(scale.max(1)));
+        }
         at += size;
     }
-    Ok(index)
+    Ok(time)
 }
 
 #[cfg(test)]
@@ -441,7 +561,7 @@ mod tests {
             paused: false,
             time: 0.0,
             moved: false,
-            captions: String::new(),
+            captions: Default::default(),
         };
         Clip::new(ends, 0.04, 100.0, before)
     }
@@ -504,20 +624,31 @@ mod tests {
     #[test]
     fn a_file_without_its_index_is_not_whole() {
         let file = std::env::temp_dir().join(format!("kinetty-whole-{}.mp4", std::process::id()));
-        let part = |name: &[u8; 4], body: usize| {
-            let mut out = (8 + body as u32).to_be_bytes().to_vec();
-            out.extend(name);
-            out.resize(8 + body, 7);
-            out
+        let part = |name: &[u8; 4], body: &[u8]| {
+            let size = (8 + body.len() as u32).to_be_bytes();
+            [&size[..], name, body].concat()
         };
-        for (parts, whole) in [
-            (vec![part(b"ftyp", 4), part(b"moov", 20), part(b"mdat", 9)], true),
-            (vec![part(b"ftyp", 4), part(b"mdat", 9)], false),
-            (vec![part(b"moov", 4), part(b"mdat", 9)[..12].to_vec()], false),
-            (vec![], false),
+        let header = |version: u32, numbers: &[u32]| {
+            let numbers = numbers.iter().flat_map(|n| n.to_be_bytes());
+            let body = [
+                &(version << 24).to_be_bytes()[..],
+                &numbers.collect::<Vec<_>>(),
+                &[0; 80],
+            ]
+            .concat();
+            part(b"moov", &part(b"mvhd", &body))
+        };
+        let (short, long) = (header(0, &[1, 2, 600, 1500]), header(1, &[0, 1, 0, 2, 1000, 0, 4000]));
+        let (start, film) = (part(b"ftyp", &[7; 4]), part(b"mdat", &[7; 9]));
+        for (parts, time) in [
+            ([&start[..], &short, &film], Some(2.5)),
+            ([&start[..], &long, &film], Some(4.0)),
+            ([&start[..], &film, &[]], None),
+            ([&start[..], &short, &film[..12]], None),
+            ([&[], &[], &[]], None),
         ] {
             std::fs::write(&file, parts.concat()).unwrap();
-            assert_eq!(is_whole(&file).unwrap(), whole);
+            assert_eq!(playing_time(&file).unwrap(), time);
         }
         std::fs::remove_file(file).unwrap();
     }

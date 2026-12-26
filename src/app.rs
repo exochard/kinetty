@@ -375,6 +375,8 @@ pub struct App {
     /// Pictures and clips on their way to a file, and what was last said of it.
     saving: Vec<Saving>,
     saving_said: Option<String>,
+    /// One is done and others are not: their message comes back.
+    saving_next: bool,
     /// The player ends once they are there, or at once.
     leaving: bool,
     hurried: bool,
@@ -630,6 +632,7 @@ pub fn run(
         listed: std::mem::take(&mut ctx.listed),
         extras: extras(&mut ctx, &settings),
         sound: ctx.audio_files.clone(),
+        again: None,
     };
     if rules.typed_pages {
         let own = settings.engine.options.get("script-opts");
@@ -780,9 +783,10 @@ pub fn run(
     let outcome = app.outcome();
     // Silent at once, while what was watched is written down.
     app.set_prop("pause", "yes".into());
+    let place = app.place();
     let place = app.ctx.store.as_mut().map(|store| {
         // Leaving before the first picture keeps the place.
-        store.finish(Left::At(app.media.time), &app.nav.marks, &app.nav.changed)
+        store.finish(Left::At(place), &app.nav.marks, &app.nav.changed)
     });
     // From here on mpv has to answer. The place needs only the disk, however
     // slow that is.
@@ -1160,6 +1164,7 @@ impl App {
             captions_asked: Vec::new(),
             saving: Vec::new(),
             saving_said: None,
+            saving_next: false,
             leaving: false,
             hurried: false,
             replaying: None,
@@ -1348,12 +1353,18 @@ impl App {
         }
     }
 
+    /// Where the film stands. A clip that plays on the way does not count.
+    fn place(&self) -> Option<f64> {
+        let before = self.ui.clip.as_ref().map(|clip| &clip.before);
+        before.filter(|b| b.moved).map(|b| b.time).or(self.media.time)
+    }
+
     fn outcome(&self) -> Outcome {
         let (reason, error) = self.end.clone().unwrap_or((EndKind::Cancelled, None));
         Outcome {
             contract: crate::session::CONTRACT,
             reason,
-            position: self.media.time,
+            position: self.place(),
             duration: self.media.duration,
             sub_delay: self.subtitle_delay(),
             quality: self.quality_pick.clone(),
@@ -1437,7 +1448,9 @@ impl App {
     fn tick(&mut self) -> bool {
         let now = Instant::now();
         let mut dirty = self.check_saved();
+        let mut ended = false;
         while let Some(i) = self.saving.iter().position(Saving::done) {
+            ended = true;
             let picture = self.saving.remove(i);
             let name = picture.name.clone();
             match picture.end() {
@@ -1451,6 +1464,17 @@ impl App {
                 Err(e) => self.say(Tone::Error, format!("Not saved: {name}: {e}")),
             }
             dirty = true;
+        }
+        // The rest of them are still to come.
+        if ended && !self.saving.is_empty() {
+            self.saving_next = true;
+        }
+        if self.saving_next && (self.leaving || self.ui.message.is_none()) {
+            self.saving_next = false;
+            if !self.saving.is_empty() {
+                self.say_saving();
+                dirty = true;
+            }
         }
         dirty |= self.follow_saving();
         let long = Duration::from_secs(1);
@@ -1466,7 +1490,7 @@ impl App {
         if self.dialogue.as_ref().is_some_and(|job| job.ready())
             && let Some(mut job) = self.dialogue.take()
         {
-            if !matches!(job.then, Then::Clip) {
+            if !matches!(job.then, Then::Clip(_)) {
                 self.ui.message = None;
             }
             if Source::of(&self.engine, job.then.slot()).as_ref() == Some(&job.source) {
@@ -1481,13 +1505,13 @@ impl App {
                                 self.nav.filter("");
                                 self.replay_from(*slot, *lines, *now);
                             }
-                            Then::Clip => {
+                            Then::Clip(_) => {
                                 self.nav.filter("");
                                 self.clip_reads();
                             }
                         }
                     }
-                    Err(_) if matches!(job.then, Then::Clip) => {}
+                    Err(_) if matches!(job.then, Then::Clip(_)) => {}
                     Err(e) => self.say(Tone::Error, e),
                 }
             }
@@ -1652,7 +1676,7 @@ impl App {
     }
 
     fn send_progress(&mut self) {
-        if let Some(pos) = self.media.time {
+        if let Some(pos) = self.place() {
             let ev = serde_json::json!({
                 "event": "progress",
                 "position": pos,
@@ -1734,7 +1758,9 @@ impl App {
                 true
             }
             AppEvent::Engine(e) => self.on_engine(e, io),
-            AppEvent::Thumb(t) if t.source == self.media.path && self.ui.clip.is_some() => self.clip_picture(t),
+            AppEvent::Thumb(t) if matches!(t.ask.what, What::End(_) | What::Strip(_)) => {
+                t.source == self.media.path && self.clip_picture(t)
+            }
             AppEvent::Thumb(t) => {
                 self.show_thumb(t, io);
                 self.ui.layout.cursor.is_some()
@@ -1854,7 +1880,7 @@ impl App {
                 }
                 self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
                 self.close_precision(io);
-                self.close_clip(io);
+                self.drop_clip(io);
                 self.nav = crate::navigation::Navigation {
                     marks: self.ctx.marks.clone(),
                     ..Default::default()
@@ -1927,7 +1953,8 @@ impl App {
                 true
             }
             EngineEvent::EndFile(reason, item) => {
-                self.close_clip(io);
+                let place = self.place();
+                self.drop_clip(io);
                 // To mpv a stream that breaks off has come to its end.
                 let left = self.media.duration.zip(self.media.time).map(|(end, now)| end - now);
                 let early = matches!(reason, EndReason::Eof) && left.is_some_and(|left| left > EARLY);
@@ -1938,7 +1965,7 @@ impl App {
                 if let Some(store) = &mut self.ctx.store {
                     let left = match reason {
                         EndReason::Eof => Left::Seen,
-                        _ => Left::At(self.media.time),
+                        _ => Left::At(place),
                     };
                     if store.finish(left, &self.nav.marks, &self.nav.changed).is_err() {
                         self.say(Tone::Error, "Cannot save local history");
@@ -2123,7 +2150,7 @@ impl App {
             Then::Browse(query) => self.filter_dialogue(&query, true),
             Then::Find(query) => self.filter_dialogue(&query, false),
             Then::Replay { slot, lines, now } => self.replay_from(slot, lines, now),
-            Then::Clip => {}
+            Then::Clip(_) => {}
         }
     }
 
@@ -3179,6 +3206,14 @@ impl App {
         }
     }
 
+    /// The value of a setting, or what the player would have started with.
+    fn option_or_default(&self, name: &str, value: Option<String>) -> String {
+        value
+            .or_else(|| self.settings.engine.options.get(name).cloned())
+            .or_else(|| self.engine.property(&format!("option-info/{name}/default-value")))
+            .unwrap_or_default()
+    }
+
     /// Re-read settings. A broken file leaves the working settings in place.
     /// Bring what is playing in line with settings read again.
     fn apply_settings(&mut self, before: &Settings, io: &mut Io<'_>) {
@@ -3187,11 +3222,7 @@ impl App {
             if value == was || self.ctx.options.iter().any(|(k, _)| k == name) {
                 continue;
             }
-            // Back to what the player would have started with.
-            let value = value
-                .or_else(|| self.settings.engine.options.get(name).cloned())
-                .or_else(|| self.engine.property(&format!("option-info/{name}/default-value")))
-                .unwrap_or_default();
+            let value = self.option_or_default(name, value);
             match name {
                 "volume" => self.set_volume(value.parse().unwrap_or(100.0)),
                 "sub-scale" if !self.caption_size_given() => self.fit_captions(),
@@ -4137,11 +4168,10 @@ impl App {
 
     fn decoder(&self, fine: bool) -> Option<Thumbnailer> {
         let path = self.media.path.clone();
-        let at = self.engine.property("playlist-playing-pos").unwrap_or_default();
-        let origin = self.rules.origin(&self.engine, &at, &path);
+        let rules = self.rules.again(&self.engine, &path)?;
         let p = &self.previews;
         let (options, headers) = (p.options.clone(), self.ctx.headers.clone());
-        Thumbnailer::spawn(path, options, headers, origin, fine, p.tx.clone()).ok()
+        Thumbnailer::spawn(path, options, headers, rules, fine, p.tx.clone()).ok()
     }
 
     fn show_thumb(&mut self, t: Thumb, io: &mut Io<'_>) {

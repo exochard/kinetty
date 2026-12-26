@@ -44,14 +44,14 @@ pub enum Then {
     /// the track's own clock.
     Replay { slot: Slot, lines: usize, now: f64 },
     /// Show what is said at the ends of a clip.
-    Clip,
+    Clip(Slot),
 }
 
 impl Then {
     pub fn slot(&self) -> Slot {
         match self {
-            Then::Replay { slot, .. } => *slot,
-            Then::Browse(_) | Then::Find(_) | Then::Clip => Slot::Subtitles,
+            Then::Replay { slot, .. } | Then::Clip(slot) => *slot,
+            Then::Browse(_) | Then::Find(_) => Slot::Subtitles,
         }
     }
 }

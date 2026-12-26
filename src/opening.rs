@@ -12,7 +12,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
-use crate::mpv::{Error, Mpv};
+use crate::mpv::{Error, Event, Mpv};
 use crate::text::{address_name, from_bytes, to_path, trace, unescape};
 
 /// Who named the item.
@@ -38,6 +38,17 @@ pub struct Rules {
     pub sound: Vec<String>,
     /// What else a caller names for the source.
     pub extras: Vec<Extra>,
+    /// The one item a second core opens again.
+    pub again: Option<Again>,
+}
+
+/// An item the player has open. Another core judges it once more, by what the
+/// player knew: the file may be another one by now.
+#[derive(Clone)]
+pub struct Again {
+    pub path: String,
+    /// yt-dlp found it.
+    pub page: bool,
 }
 
 /// Captions or sound that open after the source, with limits of their own.
@@ -50,6 +61,24 @@ pub struct Extra {
 }
 
 impl Rules {
+    /// For another core that opens `source`, if `mpv` plays that now.
+    pub fn again(&self, mpv: &Mpv, source: &str) -> Option<Rules> {
+        // The queue may move on in the middle. What was read then is of two items.
+        let now = || Some((mpv.property("path")?, mpv.property("playlist-playing-pos")?));
+        let (path, at) = now().filter(|(path, _)| path == source)?;
+        let mut rules = self.clone();
+        // The other core knows no list it came out of.
+        if self.origin(mpv, &at, &path) == Origin::Listed {
+            rules.listed.insert(path.clone());
+        }
+        // A page has another address once it is found.
+        let found = mpv.property("stream-open-filename").is_some_and(|open| open != path);
+        let page = self.typed_pages && is_page(&path) && found;
+        let still = now()? == (path.clone(), at);
+        rules.again = Some(Again { path, page });
+        still.then_some(rules)
+    }
+
     pub fn origin(&self, mpv: &Mpv, index: &str, path: &str) -> Origin {
         let entry = |key: &str| mpv.property(&format!("playlist/{index}/{key}"));
         // mpv notes the list or folder an item came out of. The queue may have
@@ -96,12 +125,19 @@ impl Gate {
         let only = self.rules.typed_pages && only_for_ytdlp(&path);
         // Files on this machine are none of a server's business.
         let far = list.as_deref().is_some_and(network) && !network(&path);
+        let again = self.rules.again.as_ref().filter(|again| again.path == path);
         let allowed = match origin {
+            // It would take from the player what comes only once.
+            _ if again.is_some() && plays_once(&path) => false,
             Origin::Typed => true,
             Origin::Caller => path == "-" || openable(&path),
-            Origin::Listed => !far && openable(&path) || self.in_typed_archive(&path, list.as_deref()),
+            Origin::Listed => {
+                let known = || again.is_some() && archive(&path).is_some_and(|file| openable(&file));
+                !far && openable(&path) || self.in_typed_archive(&path, list.as_deref()) || known()
+            }
         };
-        let followed = origin == Origin::Typed || list.is_some_and(|list| self.pages.contains(&list));
+        let found = again.is_some_and(|again| again.page);
+        let followed = found || origin == Origin::Typed || list.is_some_and(|list| self.pages.contains(&list));
         let trap = || local(&path).is_some_and(|folder| folder.is_dir() && is_trap(&folder));
         if !allowed || only && !followed || trap() {
             return Some(refuse(mpv, &path));
@@ -130,7 +166,9 @@ impl Gate {
         let at = mpv.property("playlist-playing-pos").unwrap_or_default();
         let list = mpv.property(&format!("playlist/{at}/playlist-path"));
         let typed = self.rules.origin(mpv, &at, &path) == Origin::Typed;
-        if typed || list.is_some_and(|list| self.pages.contains(&list)) {
+        let again = self.rules.again.as_ref();
+        let found = again.is_some_and(|again| again.page && again.path == path);
+        if found || typed || list.is_some_and(|list| self.pages.contains(&list)) {
             self.ask_ytdlp(mpv, path);
         } else {
             refuse(mpv, &path);
@@ -193,8 +231,64 @@ impl Gate {
     /// Whether an item lies in an archive somebody typed. mpv makes a list of
     /// one, whose items name it once more.
     fn in_typed_archive(&self, item: &str, list: Option<&str>) -> bool {
-        let archive = item.strip_prefix("archive://").and_then(|rest| rest.split_once("|/"));
-        archive.is_some_and(|(name, _)| list == Some(&unescape(name)) && self.typed.contains(&unescape(name)))
+        archive(item).is_some_and(|file| list == Some(&file) && self.typed.contains(&file))
+    }
+}
+
+/// The archive an item lies in.
+fn archive(item: &str) -> Option<String> {
+    let (file, _) = item.strip_prefix("archive://")?.split_once("|/")?;
+    Some(unescape(file))
+}
+
+/// Whether a second reader would take something from the first.
+fn plays_once(address: &str) -> bool {
+    let kind = local(address).and_then(|path| Some(std::fs::metadata(path).ok()?.file_type()));
+    kind.is_some_and(|kind| kind.is_fifo() || kind.is_char_device() || kind.is_socket())
+}
+
+/// The way into a core that plays one item of the player's again.
+pub struct Door {
+    gate: Gate,
+    given_up: Option<u64>,
+}
+
+impl Door {
+    pub fn new(rules: Rules) -> Self {
+        Door {
+            gate: Gate::new(rules),
+            given_up: None,
+        }
+    }
+
+    /// The next event that is not about opening. `ready` runs before the tracks
+    /// are chosen. An error names an item that is refused.
+    pub fn wait(&mut self, mpv: &Mpv, seconds: f64, ready: impl FnOnce(&Mpv)) -> Result<Event, String> {
+        // What stopped an item is read from the log before mpv goes on.
+        match mpv.wait_event(if self.given_up.is_some() { 0.0 } else { seconds }) {
+            Event::Loading(id) => {
+                let refused = self.gate.loading(mpv);
+                mpv.continue_hook(id);
+                if let Some(name) = refused {
+                    return Err(format!("{name} may not be opened"));
+                }
+            }
+            Event::NotOpened(id) => {
+                self.gate.failed(mpv);
+                mpv.continue_hook(id);
+            }
+            Event::GivenUp(id) => self.given_up = Some(id),
+            Event::Nothing => {
+                self.given_up.take().inspect(|id| mpv.continue_hook(*id));
+            }
+            Event::Preloaded(id) => {
+                self.gate.opened(mpv);
+                ready(mpv);
+                mpv.continue_hook(id);
+            }
+            event => return Ok(event),
+        }
+        Ok(Event::Nothing)
     }
 }
 
@@ -1101,5 +1195,37 @@ mod tests {
         let own = r#"a="b":"#;
         assert_eq!(extended(own, &[("x", "1,2")]), format!("x=%3%1,2,{own},x=%3%1,2"));
         assert_eq!(extended(own, &[]), own);
+    }
+
+    #[test]
+    fn a_second_core_gets_the_rules_of_what_plays_now_alone() {
+        let dir = folder("again");
+        let (film, list) = (dir.join("tone.wav"), dir.join("list.m3u"));
+        let rate = 8000u32;
+        let mut wave = [
+            &b"RIFF"[..],
+            &(36 + rate).to_le_bytes(),
+            b"WAVEfmt ",
+            &16u32.to_le_bytes(),
+        ]
+        .concat();
+        wave.extend([1u16, 1].map(u16::to_le_bytes).concat());
+        wave.extend([rate, rate].map(u32::to_le_bytes).concat());
+        wave.extend([1u16, 8].map(u16::to_le_bytes).concat());
+        wave.extend([&b"data"[..], &rate.to_le_bytes(), &vec![128; rate as usize]].concat());
+        std::fs::write(&film, wave).unwrap();
+        std::fs::write(&list, film.to_str().unwrap()).unwrap();
+        let options = [("ao", "null"), ("vo", "null"), ("pause", "yes"), ("idle", "yes")];
+        let mpv = Mpv::new(&options.map(|(k, v)| (k.to_owned(), v.to_owned()))).unwrap();
+        mpv.command(&["loadfile", list.to_str().unwrap()]).unwrap();
+        let start = std::time::Instant::now();
+        while !matches!(mpv.wait_event(0.1), Event::FileLoaded) {
+            assert!(start.elapsed().as_secs() < 20);
+        }
+        let (rules, path) = (Rules::default(), film.to_str().unwrap());
+        let again = rules.again(&mpv, path).unwrap();
+        assert!(again.listed.contains(path) && !again.again.unwrap().page);
+        assert!(rules.again(&mpv, "/the/film/before.mkv").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

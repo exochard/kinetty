@@ -564,7 +564,8 @@ fn layout_clip(app: &App, clip: &crate::clip::Clip, l: &mut Layout, aspect: f64,
             panel: false,
         });
         // A picture that plays has its captions in it.
-        let said = app.nav.transcript.spoken(clip.moment(end) - delay);
+        let lines = app.clip_has_lines().then_some(&app.nav.transcript);
+        let said = lines.map_or(Vec::new(), |lines| lines.spoken(clip.moment(end) - delay));
         let said = said.iter().map(|cue| cue.text.as_str()).collect::<Vec<_>>().join("  ");
         if !said.is_empty() && clip.captions && !(clip.playing && chosen) {
             let role = if chosen { Role::Text } else { Role::Muted };
@@ -711,7 +712,7 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
         "Enter save",
         "Esc back",
     ];
-    let chosen = app.media.track(Slot::Subtitles);
+    let chosen = app.clip_slot().and_then(|slot| app.media.track(slot));
     if chosen.is_none() {
         keys.retain(|key| !key.starts_with("s "));
     }

@@ -6,6 +6,9 @@ use crate::clip::{Before, Clip, Drawn, Job, Window};
 use crate::kitty::SharedFrame;
 use crate::render::CLIP_IDS;
 
+/// What shows captions, and those at the top.
+const CAPTIONS: [&str; 2] = ["sub-visibility", "secondary-sub-visibility"];
+
 impl App {
     /// Cut the loop that is set, the line that is spoken, or a few seconds
     /// from here.
@@ -35,35 +38,55 @@ impl App {
             paused: read("pause").as_deref() == Some("yes"),
             time,
             moved: false,
-            captions: read("sub-visibility").unwrap_or_else(|| "yes".into()),
+            captions: CAPTIONS.map(|name| read(name).unwrap_or_else(|| "yes".into())),
         };
         let mut clip = Clip::new(ends, frame, film, before);
         clip.typed = (typed, over);
         clip.chosen = looped.is_some();
-        clip.captions = self.chosen(Slot::Subtitles).is_some();
+        clip.captions = self.clip_slot().is_some();
         self.ui.clip = Some(clip);
         self.set_prop("pause", "yes".into());
         // The lines under the pictures come when they are read.
-        if let Some(source) = Source::of(&self.engine, Slot::Subtitles).filter(|s| self.nav.track.as_ref() != Some(s)) {
+        if let Some(slot) = self.clip_slot()
+            && let Some(source) = Source::of(&self.engine, slot)
+            && self.nav.track.as_ref() != Some(&source)
+        {
             let tx = self.previews.tx.clone();
             let wake = move || drop(tx.send(AppEvent::DialogueRead));
-            self.dialogue = crate::dialogue::Load::start(source, Then::Clip, wake).ok();
+            self.dialogue = crate::dialogue::Load::start(source, Then::Clip(slot), wake).ok();
         }
         Ok(())
+    }
+
+    /// Where the captions of a clip come from: the usual place, or the one at
+    /// the top when only that is in use.
+    pub fn clip_slot(&self) -> Option<Slot> {
+        [Slot::Subtitles, Slot::Second]
+            .into_iter()
+            .find(|slot| self.chosen(*slot).is_some())
+    }
+
+    /// Whether the lines at hand are those of the captions in the clip.
+    pub fn clip_has_lines(&self) -> bool {
+        self.clip_slot().is_some_and(|slot| self.has_read(slot))
     }
 
     /// From where to where the line goes that is spoken at `time`. mpv knows of
     /// a line only once its picture is there, and of pictures of lines alone.
     fn spoken_line(&self, time: f64) -> Option<[f64; 2]> {
         let delay = self.subtitle_delay();
-        if self.has_read(Slot::Subtitles) {
+        if self.clip_has_lines() {
             let said = self.nav.transcript.spoken(time - delay);
             let start = said.iter().map(|c| c.start).reduce(f64::min)?;
             let end = said.iter().map(|c| c.end).reduce(f64::max)?;
             return Some([start + delay, end + delay]);
         }
         let number = |name: &str| self.engine.property(name)?.parse::<f64>().ok();
-        let line = [number("sub-start")?, number("sub-end")?];
+        let [start, end] = match self.clip_slot()? {
+            Slot::Second => ["secondary-sub-start", "secondary-sub-end"],
+            _ => ["sub-start", "sub-end"],
+        };
+        let line = [number(start)?, number(end)?];
         (line[0]..line[1]).contains(&time).then_some(line)
     }
 
@@ -84,8 +107,10 @@ impl App {
         if !self.media.ready() {
             return Err("waiting for media".into());
         }
-        if self.media.width.is_none() {
-            return Err("no picture to clip".into());
+        let still =
+            |what: &str| self.engine.property(&format!("current-tracks/video/{what}")).as_deref() == Some("yes");
+        if self.media.width.is_none() || still("albumart") || still("image") {
+            return Err("no film to clip".into());
         }
         let film = self.media.duration.filter(|d| *d > 0.0 && self.media.can_seek());
         let film = film.ok_or("this stream cannot be clipped")?;
@@ -96,19 +121,33 @@ impl App {
     }
 
     pub(super) fn close_clip(&mut self, io: &mut Io<'_>) {
-        let Some(clip) = self.ui.clip.take() else { return };
-        self.stop_clip_decoder();
-        io.writer.remove(&CLIP_IDS);
-        if self.dialogue.as_ref().is_some_and(|job| matches!(job.then, Then::Clip)) {
-            self.dialogue = None;
-        }
-        if clip.before.moved {
+        let before = self.ui.clip.as_ref().map(|clip| (clip.before.moved, clip.before.time));
+        self.drop_clip(io);
+        if let Some((true, time)) = before {
             let point = |time: Option<f64>| time.map_or("no".into(), |t| t.to_string());
             let points = self.nav.loop_end.and(self.nav.loop_start);
             self.set_prop("ab-loop-a", point(points));
             self.set_prop("ab-loop-b", point(self.nav.loop_end));
-            self.set_prop("sub-visibility", clip.before.captions);
-            self.move_to(clip.before.time, Motion::Automatic, None);
+            self.move_to(time, Motion::Automatic, None);
+        }
+    }
+
+    /// Leave the view when the film has ended under it.
+    pub(super) fn drop_clip(&mut self, io: &mut Io<'_>) {
+        let Some(clip) = self.ui.clip.take() else { return };
+        self.stop_clip_decoder();
+        io.writer.remove(&CLIP_IDS);
+        if self
+            .dialogue
+            .as_ref()
+            .is_some_and(|job| matches!(job.then, Then::Clip(_)))
+        {
+            self.dialogue = None;
+        }
+        if clip.before.moved {
+            for (name, value) in CAPTIONS.into_iter().zip(clip.before.captions) {
+                self.set_prop(name, value);
+            }
         }
         let paused = if clip.before.paused { "yes" } else { "no" };
         self.set_prop("pause", paused.into());
@@ -130,8 +169,12 @@ impl App {
             return self.set_prop("pause", "yes".into());
         }
         clip.before.moved = true;
+        // The lines may still be on their way. What plays stays what it is.
+        clip.chosen = true;
         let ([start, end], captions) = (clip.ends, clip.captions);
-        self.set_prop("sub-visibility", if captions { "yes" } else { "no" }.into());
+        for name in CAPTIONS {
+            self.set_prop(name, if captions { "yes" } else { "no" }.into());
+        }
         self.set_prop("ab-loop-a", start.to_string());
         self.set_prop("ab-loop-b", end.to_string());
         self.move_to(start, Motion::Automatic, None);
@@ -160,9 +203,12 @@ impl App {
             "L" | "shift-right" => self.cut(|c| c.shift(1.0)),
             "tab" | "shift-tab" | "backtab" | "j" | "k" | "up" | "down" => self.cut(|c| c.end = 1 - c.end),
             "space" => self.play_clip(!playing),
-            "s" if self.chosen(Slot::Subtitles).is_none() => self.say(Tone::Info, "No subtitles selected"),
+            "s" if self.clip_slot().is_none() => self.say(Tone::Info, "No subtitles selected"),
             "s" => self.cut(|c| c.captions = !c.captions),
-            "enter" => {
+            "enter" | "!" => {
+                if let Some(clip) = self.ui.clip.as_mut().filter(|_| name == "!") {
+                    clip.typed.1 = true;
+                }
                 if let Err(e) = self.save_clip(io) {
                     self.say(Tone::Error, format!("Not saved: {e}"));
                 }
@@ -194,7 +240,7 @@ impl App {
                 _ => return false,
             },
             MouseEventKind::Drag(MouseButton::Left) if held => self.cut(|c| c.put(end, time)),
-            MouseEventKind::Up(MouseButton::Left) => self.cut(|c| c.held = false),
+            MouseEventKind::Up(MouseButton::Left) if held => self.cut(|c| c.held = false),
             _ => return false,
         }
         true
@@ -204,36 +250,55 @@ impl App {
     pub fn clip_file(&self) -> Result<PathBuf, String> {
         let clip = self.ui.clip.as_ref().ok_or("no clip")?;
         let (typed, over) = &clip.typed;
-        self.new_file(Kind::Clip, typed, &clip.ends, *over)
+        // Here a key does what the command says.
+        let file = self.new_file(Kind::Clip, typed, &clip.ends, *over);
+        file.map_err(|e| e.replace(Kind::Clip.over(), "!"))
+    }
+
+    /// The file a track is in, when the film does not hold it, and which one of
+    /// that file's it is.
+    fn track_file(&self, slot: Slot, id: &str) -> Option<[String; 2]> {
+        let read = |i: usize, key: &str| self.engine.property(&format!("track-list/{i}/{key}"));
+        let kind = if slot == Slot::Audio { "audio" } else { "sub" };
+        let count = self.engine.property("track-list/count")?.parse::<usize>().ok()?;
+        let is_it = |i: &usize| read(*i, "type").as_deref() == Some(kind) && read(*i, "id").as_deref() == Some(id);
+        let i = (0..count).find(is_it)?;
+        let file = read(i, "external-filename").filter(|file| !file.is_empty())?;
+        Some([file, read(i, "ff-index").unwrap_or_default()])
     }
 
     fn save_clip(&mut self, io: &mut Io<'_>) -> Result<(), String> {
         let file = self.clip_file()?;
         let Some(clip) = &self.ui.clip else { return Ok(()) };
         let read = |name: &str| self.engine.property(name);
-        let index = read("playlist-playing-pos").unwrap_or_default();
         let source = self.media.path.clone();
         if source == "-" || source.starts_with("fd://") {
             return Err("standard input plays only once".into());
         }
-        // The new core knows no list the film came out of.
-        let mut rules = self.rules.clone();
-        if self.rules.origin(&self.engine, &index, &source) == Origin::Listed {
-            rules.listed.insert(source.clone());
-        }
+        let rules = self.rules.again(&self.engine, &source).ok_or("waiting for media")?;
         let mut now: Vec<(&str, String)> = player_options(&self.settings)
             .into_iter()
             .filter(|(name, _)| name.starts_with("sub-") || name.starts_with("secondary-"))
-            .filter_map(|(name, value)| Some((name, value?)))
+            .filter(|(name, _)| !self.ctx.options.iter().any(|(given, _)| given == name))
+            .map(|(name, value)| (name, self.option_or_default(name, value)))
             .collect();
-        for name in ["sub-delay", "secondary-sub-delay", "audio-delay"] {
+        for name in ["sub-delay", "secondary-sub-delay"] {
             now.extend(read(name).map(|value| (name, value)));
         }
-        for name in ["aid", "sid", "secondary-sid"] {
-            let shown = clip.captions || name == "aid";
+        let mut files = Vec::new();
+        for slot in [Slot::Audio, Slot::Subtitles, Slot::Second] {
+            let name = slot.property();
+            let shown = clip.captions || slot == Slot::Audio;
             let id = read(name).filter(|id| shown && id.parse::<i64>().is_ok());
+            // What yt-dlp names has another address each time.
+            let page = rules.again.as_ref().is_some_and(|again| again.page);
+            if let Some(file) = id.as_ref().filter(|_| !page).and_then(|id| self.track_file(slot, id)) {
+                files.push((name, file));
+            }
             now.push((name, id.unwrap_or_else(|| "no".into())));
         }
+        let number = |name: &str| read(name)?.parse::<u32>().ok();
+        let colour = |name: &str| read(&format!("video-params/{name}")).unwrap_or_default();
         let job = Job {
             source,
             ends: clip.ends,
@@ -242,7 +307,14 @@ impl App {
             headers: self.ctx.headers.clone(),
             rules,
             now,
-            deep: read("video-params/gamma").is_some_and(|g| g == "pq" || g == "hlg"),
+            files,
+            delay: read("audio-delay").and_then(|d| d.parse().ok()).unwrap_or(0.0),
+            sound: (
+                number("audio-params/channel-count").unwrap_or(2),
+                number("audio-params/samplerate").unwrap_or(48_000),
+            ),
+            colours: [colour("primaries"), colour("gamma")],
+            early: crate::clip::early(&read("file-format").unwrap_or_default()),
         };
         let over = clip.typed.1;
         let name = crate::save::shown(&file, self.path_room());
@@ -261,9 +333,26 @@ impl App {
     /// whether the strip shows another part of the film, which moves the rest.
     pub(super) fn settle_clip(&mut self, io: &mut Io<'_>) -> bool {
         let place = self.ui.layout.clip.clone();
-        let (Some(place), Some(clip)) = (place, &mut self.ui.clip) else {
-            return false;
+        let page = |app: &App| {
+            let again = app
+                .rules
+                .again(&app.engine, &app.media.path)
+                .and_then(|rules| rules.again);
+            again.is_some_and(|again| again.page)
         };
+        let place = match (place, &mut self.ui.clip) {
+            (Some(place), Some(_)) => place,
+            (None, Some(clip)) => {
+                // The window has become too small for it.
+                if std::mem::take(&mut clip.pictures.there) {
+                    clip.pictures.drawn = Default::default();
+                    io.writer.remove(&CLIP_IDS);
+                }
+                return false;
+            }
+            _ => return false,
+        };
+        let Some(clip) = &mut self.ui.clip else { return false };
         let (film, fits, small) = (clip.film, place.fits(), place.small);
         let known = clip.pictures.strip_asked.map(|(_, size)| size);
         let from = if known == Some(small) {
@@ -285,11 +374,11 @@ impl App {
             if before.is_none_or(|(w, size)| w.step != window.step || size != small) {
                 clip.pictures.strip.clear();
             }
-            let ask = |(_, time)| Ask {
+            let ask = |(i, time)| Ask {
                 time,
                 size: small,
                 exact: true,
-                what: What::Strip,
+                what: What::Strip(i),
             };
             let moments = window.moments(fits, film);
             small_ones.extend(moments.filter(|(i, _)| !clip.pictures.strip.contains_key(i)).map(ask));
@@ -308,18 +397,20 @@ impl App {
                 });
             }
         }
-        if !small_ones.is_empty()
-            && let Some(worker) = self.preview_worker()
-        {
+        if self.previews.fine.is_none() && !large.is_empty() {
+            self.previews.fine = self.decoder(true);
+        }
+        // Finding a page takes seconds, so one decoder does it for both.
+        let small_worker = match !small_ones.is_empty() && page(self) {
+            true => self.previews.fine.as_ref(),
+            false if small_ones.is_empty() => None,
+            false => self.preview_worker(),
+        };
+        if let Some(worker) = small_worker {
             worker.look(small_ones);
         }
-        if !large.is_empty() {
-            if self.previews.fine.is_none() {
-                self.previews.fine = self.decoder(true);
-            }
-            if let Some(worker) = &self.previews.fine {
-                large.into_iter().for_each(|ask| worker.look(vec![ask]));
-            }
+        if let Some(worker) = &self.previews.fine {
+            large.into_iter().for_each(|ask| worker.look(vec![ask]));
         }
         self.draw_clip(&place, io);
         moved
@@ -360,6 +451,7 @@ impl App {
             };
             if clip.pictures.drawn[end] != Some(drawn) && pixels.len() == at.2 as usize * at.3 as usize * 4 {
                 clip.pictures.drawn[end] = Some(drawn);
+                clip.pictures.there = true;
                 io.writer.frames().put(still(CLIP_IDS[end], at, pixels.clone()));
             }
         }
@@ -371,6 +463,7 @@ impl App {
         };
         if place.strip.3 > 0 && clip.pictures.drawn[2] != Some(drawn) {
             clip.pictures.drawn[2] = Some(drawn);
+            clip.pictures.there = true;
             let pixels = crate::clip::strip(clip, (place.strip.2, place.strip.3), place.small, paper);
             io.writer.frames().put(still(CLIP_IDS[2], place.strip, pixels));
         }
@@ -385,8 +478,11 @@ impl App {
                 pictures.ends[end] = Some(t.pixels);
                 pictures.news[end] += 1;
             }
-            What::Strip if pictures.strip_asked.is_some_and(|(_, small)| small == t.ask.size) => {
-                pictures.strip.insert(clip.window.number(t.ask.time), t.pixels);
+            What::Strip(i)
+                if pictures.strip_asked.is_some_and(|(_, small)| small == t.ask.size)
+                    && clip.window.has(i, t.ask.time, clip.film) =>
+            {
+                pictures.strip.insert(i, t.pixels);
                 pictures.news[2] += 1;
             }
             _ => return false,
