@@ -11,9 +11,10 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 | `render` (`render.rs`) | libmpv's render context | frames to the writer; of the client API it calls only the clock |
 | `tty-writer` (`term.rs`) | every byte written to the terminal | nothing; coalesces frames |
 | `input` (`input.rs`) | reading `/dev/tty` and the resize signal | key, mouse, paste and resize events to main; the terminal's answers to the link |
-| `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures, and the colours of the film, to main |
+| `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures, the strip of a clip and the colours of the film, to main |
+| `thumbnails`, a second one while a clip is cut | a core that decodes with full care | the two ends of the clip, to main |
 | `settings` (`config.rs`) | writes to the settings file | failures to main |
-| `save` (`save.rs`), one for each picture | the file it writes | the end of it to main |
+| `save` (`save.rs`), one for each picture or clip | the file it writes, and for a clip the mpv core that encodes it (`clip.rs`) | how far it is, and the end of it, to main |
 | `dialogue` (`dialogue.rs`) | reading one subtitle track | its text to main |
 | `rescue` (`term.rs`) | nothing until a request to end goes unanswered or closing takes too long | restores the terminal, says what may be lost, writes the result as far as the disk answers and ends the process |
 
@@ -29,7 +30,9 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `png.rs`: the PNG encoder. Strips of rows are compressed on several threads and joined into one stream.
 - `input.rs`: decodes what the terminal sends into crossterm's event types and the ids of answered graphics queries.
 - `term.rs`: process signals, terminal modes (`Session`), job control, size, the writer.
-- `save.rs`: pictures saved with `:w`. The render thread draws one at the size of the film, and a thread of its own writes it under another name beside its place.
+- `save.rs`: files somebody asked for. It finds the name, writes under another one beside its place and renames at the end. For `:w` the render thread draws the picture at the size of the film.
+- `clip.rs`: a clip and its two ends, the window of its strip, and the silent mpv core that encodes it.
+- `app/cutting.rs`: the view a clip is cut in: its keys and mouse, the pictures it asks for, and the way to the file.
 - `text.rs`: display text. It cleans metadata, names streams and cuts credentials out of addresses. `from_bytes` and `to_path` carry file names that are not UTF-8.
 - `dialogue.rs` reads local subtitles on a worker and owns the optional FFmpeg extraction process.
 - `cues.rs` parses SRT, WebVTT and ASS into rows with a start and an end. A row's index identifies it until the track changes.
@@ -51,8 +54,12 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 
 - One writer. No other code writes to the terminal while a session runs, so graphics escapes never interleave with text.
 - Text never blends into the picture. Beside it, text stands on the terminal's own background without any paint. Over it, whole rows are painted in that colour, one step off, because Kitty lets a picture show through cells of exactly the default background. Only the crest of the wave stands on bare cells.
-- The controls never move or resize the picture. Only a panel does, and `NO_COLOR`, where cells cannot cover it.
+- The controls never move or resize the picture. Only a panel does, a clip being cut, where the film gives way to stills, and `NO_COLOR`, where cells cannot cover it.
 - The wave costs nothing at rest: redraws at its pace end as soon as every cell has arrived. Its colours are read with 32x18 pictures of key frames, after any preview somebody waits for, and only from local files.
+- The stills of a clip lie one step below the film, and their markers are text over them. While a clip is cut the writer holds back pictures of the film, except where the clip plays in the place of an end.
+- A preview decoder counts only what mpv tells after the answer to its own seek. A seek given up for a newer one still reports its end, and by that the old picture would pass for the new.
+- The core that encodes a clip opens the film with the same `Rules` and `Gate` as the player. It runs at a lower priority, and its file gets its name only when every box of the MP4 is there.
+- mpv's encoder writes the last picture without a length, and players drop it. A filter therefore repeats that picture once, just behind the end: the repeat is lost and the clip has every frame.
 - The shell keeps its screen until the first picture, which the writer sends in the same write that takes the screen. Text drawn before that waits in the writer. Without a picture the main loop asks for the screen after half a second.
 - The previous frame stays until its replacement is placed: frames alternate between image ids 1 and 2, and the old id is deleted after the new placement.
 - Shared memory is used again only after the terminal has reached a later picture: it reads in order and removes each name as it goes. A lock on every buffer lets the next start sweep what a killed player left.

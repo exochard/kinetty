@@ -52,6 +52,7 @@ In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip wi
 | `y` | copy the playback time |
 | `Ma` `'a` | set mark `a` (capital M), return to it |
 | `v` | loop a section |
+| `c` | cut a clip |
 | `e` | playlist |
 | `Ctrl-Z` | back to the shell; `fg` returns |
 | `?` | everything else |
@@ -61,22 +62,32 @@ In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip wi
 ```
 :12:34     :+30      :50%      :1.25x
 :au jpn    :sub off  :vol 80   :theme
-:sub2 jpn  :w        :w ~/Pictures/
+:sub2 jpn  :w        :clip
 ```
 
 `:w` saves the frame as a PNG at the film's own size, with the subtitles that are on it.
 
-The mouse works on the timeline. Hover, and the line rises into a wave in the colours of the film, with a preview of the frame above it. Click to seek. Scrolling changes the volume.
+## Find a scene by its colour
+
+<img src="docs/images/wave.webp" width="960" alt="A pointer moves along the timeline of Sintel. Under it the thin line rises into a wave in the colours of the film: grey snow at the beginning, orange firelight, green bamboo, blue night. Above the crest stand the time, the chapter and the picture of that moment.">
+
+Move the pointer over the timeline and the line rises into a wave in the colours of the film. Snow, fire and night show before you get there, and the frame itself stands above the crest. Click to seek. Scrolling over the picture changes the volume.
 
 ## Read the dialogue
 
-<img src="docs/images/dialogue.webp" width="960" alt="The dialogue list open beside the film: each line with its time, and the line being spoken lit. Below both, the timeline with the names of the chapters, and the status line.">
+<img src="docs/images/dialogue.webp" width="960" alt="The dialogue list open beside the film: each line with its time, and the line being spoken lit. The lines are grouped by chapter. Under the film, the timeline with a tick wherever somebody speaks.">
 
 `D` lists every line with its time. Move with `j` and `k`, narrow the list with `/`, and press Enter to play from there.
 
 The same list fixes subtitles that are out of step. Pause just as someone starts to speak after a silence, move to the line they are saying and press `=`. kinetty shows the delay it worked out. Press `=` again to apply it to the whole track, or `u` to undo.
 
 This needs text subtitles: a local SRT, VTT or ASS file, or a track inside a local video. Subtitles stored as images can't be searched.
+
+## Keep a moment
+
+<img src="docs/images/clip.webp" width="960" alt="The clip view with a scene from Sprite Fright: the first picture of the clip on the left and the last one on the right, each with its time and the line being spoken. Below them a strip of small pictures, bright inside the clip and dark outside, with the length of 3.750 seconds, and the keys.">
+
+`c` cuts a clip. It starts with the line being spoken, or with your loop, and shows the first and last frame side by side. Move an end by a frame with `h` and `l`, change to the other with `Tab`, and play the result with `Space`. Enter saves an MP4 with the subtitles in the picture; `s` leaves them out. The film goes on while the clip is written.
 
 ## Pick up where you stopped
 
@@ -119,4 +130,4 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md) for the map and [CONVENTIONS.md](CONVENT
 
 ## License
 
-[MIT](LICENSE). The film in the captures is [Sintel](https://durian.blender.org/), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+[MIT](LICENSE). The films in the captures are [Sintel](https://durian.blender.org/), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), and [Sprite Fright](https://studio.blender.org/projects/sprite-fright/pages/about/), (CC) Blender Foundation | studio.blender.org, under the Creative Commons Attribution licence named on that page.

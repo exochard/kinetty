@@ -24,6 +24,7 @@ Every key, command and setting. The [README](../README.md) covers building from 
 | M then a–z | save the current time under a letter |
 | ' then a–z | jump to a saved mark |
 | v | set loop start, set end, clear loop |
+| c | [cut a clip](#cut-a-clip) and save it as MP4 |
 | , . | step one frame backward or forward |
 | e | playlist or episode list |
 | a s S | next audio track, next subtitles, next second subtitles |
@@ -46,9 +47,9 @@ Prefix a step with a count. With the default bindings, `3l` seeks forward
 long seeks, speed and subtitle delay. Esc cancels a prefix. A digit bound
 in `[keys.playback]` keeps its assigned action.
 
-The controls stand under the film: a timeline that fills as the file plays, with a gap where each chapter starts and marks as their letter. The play head carries the state and the time above the line and the chapter below it. What differs from normal, such as the volume, the speed or a loop, stands at the far end. The name of the film and its tracks are above the picture. Panels open beside it, or below it in a terminal narrower than 100 columns.
+The controls stand under the film: a timeline that fills as the file plays, with a gap where each chapter starts and marks as their letter. The play head carries the state and the time above the line and the chapter below it. What differs from normal, such as the volume, the speed or a loop, stands at the far end. The name of the film and its tracks are above the picture; a window of fewer than 12 rows, or one with a panel under the film, leaves them out, and `t` still lists the tracks. Panels open beside the picture, or below it in a terminal narrower than 100 columns.
 
-Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Under the pointer the line rises into a wave in the colours of the film, so that a night, a fire or a snowfield is easy to find again. For a local file kinetty looks at up to 192 moments the first time you hover. Over a network it knows only the colours of the previews you asked for. With `NO_COLOR` or ASCII characters the line stays flat. Press `?` for the key list.
+Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Under the pointer the line rises into a wave in the colours of the film, so that a night, a fire or a snowfield is easy to find again. The first time you hover over a film on this machine, kinetty looks at up to 192 moments of it, and the colours fill in as they are read. Over a network it knows only the colours of the previews you asked for. With previews off, all of the wave stays violet. With `NO_COLOR` or ASCII characters the line stays flat and a mark shows where you point. Press `?` for the key list.
 
 Press `D` to open the dialogue at the line being spoken, or at the next one during a silence. Type `/` and a phrase to narrow the list as you type. The phrase is marked in every line, the lines are grouped by chapter, and ticks on the timeline show where they are spoken. In a film full of talk only the busiest places get a tick. Enter keeps the filter and Esc brings back the previous one. Move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Files in an older encoding use the text mpv decoded, which needs a libmpv with the `sub-lines` property. Image subtitles and text burned into the picture have no searchable cues.
 
@@ -84,6 +85,7 @@ A sign moves relative to the playhead. A clock time or percentage picks a positi
 :1x        :1.25x       :+0.1x
 :vol 80    :sd +0.2     :au ja      :sub off
 :sub2 ja   :w           :w! shot.png
+:clip      :clip ~/Videos/
 ```
 
 `:sub2` shows a second track of subtitles at the top of the picture. It takes the same words as `:sub`: a language, a track number, `next` or `off`. A language can be written with two letters or three, so `ja` and `jpn` pick the same track. The track panel has a row for it. A track shows in one place at a time, so picking it with `:sub` frees the top.
@@ -99,6 +101,26 @@ Use `:b 3` to play the third item directly.
 With an episode list, `:ls` opens it and `:b 3` plays episode 3. Use `:n` for the next episode and `:N` for the previous one. Within an episode, `:ch 3` goes to chapter 3.
 
 `:set` opens settings. To change one value during playback, use `:set vol=80` or `:set sub=eng`. Choose a theme with `:colo`, open help with `:h` and quit with `:q`. Long commands such as `:seek +30` and `:speed 1` still work.
+
+## Cut a clip
+
+Press `c` and the film gives way to the first and last pictures of a clip, side by side, each with its time and the line spoken there. The strip below shows the film around them, bright where it belongs to the clip.
+
+| Key | Action |
+| --- | --- |
+| h l, ← → | move the chosen end one frame |
+| H L | move it one second |
+| Tab, j k | choose the other end |
+| Space | play the clip, or stop |
+| s | subtitles in the clip or not |
+| Enter | save |
+| Esc | back to the film, where it was |
+
+A click on a picture chooses that end, and the strip takes a click or a drag. The clip begins as the loop you set with `v`. Without a loop it is the line being spoken, and in a silence the next five seconds. The first frame is in the clip; the time of the end is where the film would go on, so a clip from 1:00 to 1:05 lasts five seconds.
+
+Enter saves an MP4 with H.264 video at the film's own size and AAC sound, in the audio track you hear and with the subtitles you see drawn into the picture. The film goes on meanwhile and the row under the timeline counts up. The file is named after the film and both times, as in `film-00.03.28.750-00.03.34.667.mp4`, in the folder you started in. `:clip NAME` opens the view with a name or a folder of your own, and `:clip! NAME` may replace a file. Quitting waits for a clip on its way; a second `q` leaves without it, and no half of it stays behind.
+
+A clip needs a film with a length that can seek, and a window of at least 40 columns and 12 rows. An HDR film is saved as 10-bit H.264 in its own colours, which only an HDR player shows right.
 
 ## Install from an archive
 
