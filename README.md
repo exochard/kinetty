@@ -67,11 +67,11 @@ In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip wi
 
 `:w` saves the frame as a PNG at the film's own size, with the subtitles that are on it.
 
-## Find a scene by its colour
+## Look before you seek
 
-<img src="docs/images/wave.webp" width="960" alt="A pointer moves along the timeline of Sintel. Under it the thin line rises into a wave in the colours of the film: grey snow at the beginning, orange firelight, green bamboo, blue night. Above the crest stand the time, the chapter and the picture of that moment.">
+<img src="docs/images/wave.webp" width="960" alt="A pointer moves along the timeline of Sintel. Under it the thin line swells a little and glides along. Above it stand the time, the chapter and the picture of that moment.">
 
-Move the pointer over the timeline and the line rises into a wave in the colours of the film. Snow, fire and night show before you get there, and the frame itself stands above the crest. Click to seek. Scrolling over the picture changes the volume.
+Move the pointer over the timeline and the frame at that moment stands above it, with its time and chapter. The line swells a little where you point. Click to seek. Scrolling over the picture changes the volume.
 
 ## Read the dialogue
 

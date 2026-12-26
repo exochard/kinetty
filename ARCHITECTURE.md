@@ -11,7 +11,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 | `render` (`render.rs`) | libmpv's render context | frames to the writer; of the client API it calls only the clock |
 | `tty-writer` (`term.rs`) | every byte written to the terminal | nothing; coalesces frames |
 | `input` (`input.rs`) | reading `/dev/tty` and the resize signal | key, mouse, paste and resize events to main; the terminal's answers to the link |
-| `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures, the strip of a clip and the colours of the film, to main |
+| `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures and the strip of a clip, to main |
 | `thumbnails`, a second one while a clip is cut | a core that decodes with full care | the two ends of the clip, to main |
 | `settings` (`config.rs`) | writes to the settings file | failures to main |
 | `save` (`save.rs`), one for each picture or clip | the file it writes, and for a clip the mpv core that encodes it (`clip.rs`) | how far it is, and the end of it, to main |
@@ -38,7 +38,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `cues.rs` parses SRT, WebVTT and ASS into rows with a start and an end. A row's index identifies it until the track changes.
 - `navigation.rs` holds per-file marks, loop points and the filtered cue list. It finds the line spoken at a given time.
 - `timeline.rs` maps media time to terminal columns and tracks jumps and pending seeks.
-- `wave.rs`: the timeline under a cursor. `Wave` holds the height of each cell and moves it on with time; `Colours` holds what is known of the film's colours.
+- `wave.rs`: the timeline under a cursor. `Wave` moves its swell on with time and draws it as a small picture with clear edges, `Swell`.
 - `schedule.rs` chooses the next redraw and wake-up deadlines.
 - `watch.rs` saves standalone local playback under the XDG state directory. Caller sessions bypass this store.
 - `recent.rs` prints the films of that store for `kinetty -r`, picks one by number or name, and feeds the shell completions in `completions/`. Titles come out of film files: every reader treats them as text and never lets a shell evaluate one.
@@ -53,9 +53,9 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 ## Invariants
 
 - One writer. No other code writes to the terminal while a session runs, so graphics escapes never interleave with text.
-- Text never blends into the picture. Beside it, text stands on the terminal's own background without any paint. Over it, whole rows are painted in that colour, one step off, because Kitty lets a picture show through cells of exactly the default background. Only the crest of the wave stands on bare cells.
+- Text never blends into the picture. Beside it, text stands on the terminal's own background without any paint. Over it, whole rows are painted in that colour, one step off, because Kitty lets a picture show through cells of exactly the default background.
 - The controls never move or resize the picture. Only a panel does, a clip being cut, where the film gives way to stills, and `NO_COLOR`, where cells cannot cover it.
-- The wave costs nothing at rest: redraws at its pace end as soon as every cell has arrived. Its colours are read with 32x18 pictures of key frames, after any preview somebody waits for, and only from local files.
+- The swell under a cursor is a picture between the cells and their letters, in the colour of the line it stands on. It ends below the words over the timeline, so nothing makes room for it. It costs nothing at rest: it is sent again only when it looks different, and redraws at its pace end when it has arrived.
 - The stills of a clip lie one step below the film, and their markers are text over them. While a clip is cut the writer holds back pictures of the film, except where the clip plays in the place of an end.
 - A preview goes along with the cursor by its placement alone; the pixels are sent once. A picture under way is finished when another is wanted, for a quarter of a second at most. Otherwise a cursor on the move would never see one.
 - A preview decoder counts only what mpv tells after the answer to its own seek. A seek given up for a newer one still reports its end, and by that the old picture would pass for the new.

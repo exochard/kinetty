@@ -66,14 +66,12 @@ pub enum Role {
     /// The line between the picture and a panel, and the one under its title.
     Edge,
     /// The timeline: its cells, a spoken line, the one under the cursor, the
-    /// letter of a mark, the play head, and a cell in a colour of the film.
+    /// letter of a mark and the play head.
     Line(Part),
     Tick(Part),
     Chosen,
     Mark,
     Head,
-    Film(Rgb),
-    HeadIn(Rgb),
 }
 
 type Spans = Vec<(String, Role)>;
@@ -95,9 +93,11 @@ pub struct Layout {
     pub bar: Option<Rect>,
     /// The cell of the timeline the pointer or a precise seek is at.
     pub cursor: Option<usize>,
-    /// The time over the timeline, and the column it is for.
-    /// The state and the time, where a wave has their place over the line.
+    /// What each cell of the timeline is, whatever stands on it.
+    line: Vec<Role>,
+    /// The state and the time, where the time under the cursor has their place.
     aside: Option<Spans>,
+    /// The time over the timeline, and the column it is for.
     pub hover_tip: Option<(Rect, u16)>,
     controls_top: Option<u32>,
     /// Where the picture over that time begins.
@@ -196,8 +196,8 @@ impl Layout {
 
 struct Glyph {
     /// The timeline: what has played, what is buffered and the rest, a loop, a
-    /// spoken line, the one under the cursor, the play head, and the stem above
-    /// and below it.
+    /// spoken line, the one under the cursor, the play head, and where a clip
+    /// plays.
     parts: [char; 3],
     looped: char,
     tick: char,
@@ -248,9 +248,6 @@ const ASCII: Glyph = Glyph {
     here: "o",
     ell: true,
 };
-
-/// Blocks from an eighth to the whole of a cell.
-const BLOCKS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 /// Interface text in the characters the viewer chose. Titles and dialogue
 /// keep their own.
@@ -481,7 +478,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         if (app.settings.ui.timeline || app.ui.precision.is_some()) && app.media.can_seek() {
             layout_timeline(app, &mut l, c, columns, t, g);
         }
-        layout_state(app, &mut l, c, t, g);
+        layout_state(app, &mut l, c, t);
         // Low windows and stacked panels have no row for the name of the film.
         let plate = rows >= 12 && (beside || pane.is_none());
         layout_foot(app, &mut l, c, t, note, plate, g);
@@ -863,8 +860,8 @@ fn state(app: &App) -> (&'static str, Role) {
 
 const PAUSE: Option<Hit> = Some(Hit::Button(ActionId::TogglePause));
 
-/// The state and the time, on the play head like a flag on its pole.
-fn layout_state(app: &App, l: &mut Layout, c: Place, t: f64, g: &Glyph) {
+/// The state and the time, over the play head.
+fn layout_state(app: &App, l: &mut Layout, c: Place, t: f64) {
     let (word, tone) = state(app);
     let mut flag = vec![(word.to_string(), tone)];
     let reason = app.ui.waiting.then(|| format!("  {}", waits_for(app)));
@@ -893,21 +890,17 @@ fn layout_state(app: &App, l: &mut Layout, c: Place, t: f64, g: &Glyph) {
     flag.extend(reason.map(|text| (text, Role::Warning)));
     let wide = |flag: &Spans| flag.iter().map(|(text, _)| width(text) as u16).sum::<u16>();
     let end = width(&right) as u16;
-    // The wave has the cells around the cursor, and those of its wake.
     // Without a wave the time under the cursor stands in this row.
     let tip = l.hover_tip.map(|(tip, _)| tip).filter(|tip| tip.y == y);
-    let flat = |from: u16, w: u16| {
-        let apart = tip.is_none_or(|tip| from + w < tip.x || tip.right() < from);
-        apart && (from..from + w).all(|x| app.ui.wave.eighths((x - bar.x).into(), 1) == 0)
-    };
     let clear = |from: u16, w: u16| {
         let away = |at: u16| from + w + CLEAR < at || at + CLEAR < from;
-        flat(from, w) && l.cursor.is_none_or(|at| away(bar.x + at as u16))
+        let apart = |tip: Rect| from + w < tip.x || tip.right() < from;
+        tip.is_none_or(|tip| apart(tip) && l.cursor.is_none_or(|at| away(bar.x + at as u16)))
     };
-    // After the head, or before it where there is no room.
+    // From the head on, or up to it where there is no room.
     let places = |w: u16| {
-        let after = Some(head + 2).filter(|x| x + w <= c.right());
-        let before = head.checked_sub(w + 1).filter(|x| *x >= c.x);
+        let after = Some(head).filter(|x| x + w <= c.right());
+        let before = (head + 1).checked_sub(w).filter(|x| *x >= c.x);
         [after, before].into_iter().flatten()
     };
     if places(wide(&flag)).next().is_none() {
@@ -920,16 +913,12 @@ fn layout_state(app: &App, l: &mut Layout, c: Place, t: f64, g: &Glyph) {
     if place.is_none() {
         l.aside = Some(flag.clone());
     }
-    let (stem, end_clear) = (flat(head, 1), clear(c.right() - end.min(c.w), end));
-    let pole = pole(app, head - bar.x);
-    let last = place.map_or(0, |x| x + w).max(head + 1);
-    if stem {
-        push(&mut l.items, head, y, vec![(g.stem.into(), pole)], None, true);
-    }
+    let end_clear = clear(c.right() - end.min(c.w), end);
+    let last = place.map_or(0, |x| x + w);
     if let Some(x) = place {
         if l.cursor.is_none() {
-            // Coming along the row, the pointer reaches the flag before a wave
-            // rises and takes its place.
+            // Coming along the row, the pointer reaches the flag before the time
+            // under it takes its place.
             let from = x.saturating_sub(CLEAR + 1).max(bar.x);
             let to = (x + w + CLEAR + 1).min(bar.right());
             l.items.push(Item {
@@ -943,15 +932,6 @@ fn layout_state(app: &App, l: &mut Layout, c: Place, t: f64, g: &Glyph) {
     }
     if end_clear && last + 2 + end <= c.right() {
         push(&mut l.items, c.right() - end, y, vec![(right, Role::Muted)], None, true);
-    }
-}
-
-/// The play head, which in the strip stands on the colours of the film.
-fn pole(app: &App, cell: u16) -> Role {
-    if app.ui.wave.height(cell.into()) < 1.0 {
-        Role::Head
-    } else {
-        Role::Chosen
     }
 }
 
@@ -1017,18 +997,18 @@ fn layout_foot(app: &App, l: &mut Layout, c: Place, t: f64, note: Option<Note>, 
         let offers: Vec<String> = skip_offer(app).into_iter().flatten().collect();
         // An offer says itself what plays now.
         let name = match plate {
-            // The wave names the chapter it is in.
+            // The time under the cursor names the chapter it is in.
             _ if aside.is_some() => aside.iter().flatten().map(|(text, _)| text.as_str()).collect(),
             true if offers.is_empty() => chapter,
             true => String::new(),
             false => app.display_title(),
         };
         let gap = |name: &str| if name.is_empty() { 0 } else { 2 };
-        // Beside the stem, before it when there is more room.
-        let after = head.map_or(c.x, |head| head + 2);
+        // From the head on, or up to it when there is more room.
+        let after = head.unwrap_or(c.x);
         let room_after = usize::from(limit.saturating_sub(after));
-        let edge = head.map_or(c.x, |head| head.min(limit + 1));
-        let room_before = usize::from(edge.saturating_sub(c.x + 1));
+        let edge = head.map_or(c.x, |head| (head + 1).min(limit));
+        let room_before = usize::from(edge.saturating_sub(c.x));
         let need = |offer: &str| width(&name) + if offer.is_empty() { 0 } else { gap(&name) + width(offer) };
         let most = room_after.max(room_before);
         let least = |offer: &str| width(offer) + if name.is_empty() { 0 } else { 2 + width(&name).min(8) };
@@ -1053,18 +1033,7 @@ fn layout_foot(app: &App, l: &mut Layout, c: Place, t: f64, note: Option<Note>, 
             } else {
                 gap(&name) + width(&offer)
             };
-        let x = if before { edge - 1 - all as u16 } else { after };
-        if let Some(head) = head.filter(|head| head + 1 < limit || right.is_empty()) {
-            push(
-                &mut l.items,
-                head,
-                y,
-                vec![(g.stem.into(), pole(app, head - c.x))],
-                None,
-                true,
-            );
-        }
-        let mut x = x;
+        let mut x = if before { edge - all as u16 } else { after };
         if !name.is_empty() {
             let whole = |flag: &Spans| flag.iter().map(|(text, _)| width(text)).sum::<usize>() == width(&name);
             let (spans, hit) = match aside.filter(whole) {
@@ -1275,15 +1244,15 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, c: Plac
     }
 }
 
-/// The timeline, and over it the time and the wave where a cursor is.
+/// The timeline, and over it the time where a cursor is.
 fn layout_timeline(app: &App, l: &mut Layout, c: Place, columns: Rect, t: f64, g: &Glyph) {
     let bar = Rect::new(c.x, c.y, c.w, 1);
     l.bar = Some(bar);
     let d = app.media.duration.unwrap_or(1.0).max(0.001);
     let waves = !g.ell && !app.ui.no_color;
     // One row is hard to hit, so what is free above and below it counts as
-    // well. The wave is still the timeline.
-    let over = |up: u16| Rect::new(c.x, c.y - up.min(c.y), c.w, up.min(c.y) + 2);
+    // well.
+    let over = Rect::new(c.x, c.y - c.y.min(1), c.w, c.y.min(1) + 2);
     let at = if let Some(p) = app.ui.precision {
         let (start, span) = p.window(d);
         Some((
@@ -1291,12 +1260,11 @@ fn layout_timeline(app: &App, l: &mut Layout, c: Place, columns: Rect, t: f64, g
             p.cursor,
         ))
     } else {
-        let reach = over(crate::wave::CREST - 1);
         let on = |&(col, row): &(u16, u16)| {
             let hit = app.ui.layout.hit(col, row);
             let button = matches!(hit, Some(Hit::Button(_) | Hit::Skip));
-            // The wave stays while the pointer is on what it covers.
-            let stays = app.ui.layout.cursor.is_some() && reach.contains((col, row).into()) && !button;
+            // The time stays while the pointer is on what it covers.
+            let stays = app.ui.layout.cursor.is_some() && over.contains((col, row).into()) && !button;
             app.ui.scrub.is_some() || stays || hit == Some(Hit::Timeline)
         };
         let hover = app
@@ -1311,11 +1279,7 @@ fn layout_timeline(app: &App, l: &mut Layout, c: Place, columns: Rect, t: f64, g
         })
     };
     l.cursor = at.map(|(col, _)| col.into());
-    let reach = match at {
-        _ if app.ui.prompt.is_some() => bar,
-        Some(_) => over(crate::wave::CREST - 1),
-        None => over(1),
-    };
+    let reach = if app.ui.prompt.is_some() { bar } else { over };
     l.items.push(Item {
         rect: reach,
         spans: Vec::new(),
@@ -1336,7 +1300,8 @@ fn layout_timeline(app: &App, l: &mut Layout, c: Place, columns: Rect, t: f64, g
             }
         }
     }
-    let up = if waves { crate::wave::CREST } else { 1 };
+    // The state and the time keep the row between, where a wave marks the place.
+    let up = if waves { 2 } else { 1 };
     let Some(y) = bar.y.checked_sub(up) else { return };
     let time = match app.ui.precision {
         Some(_) => crate::timeline::timestamp(at),
@@ -1406,8 +1371,7 @@ pub fn key_label(k: &str) -> String {
 
 /// The timeline: a line with a gap where a chapter starts, which fills as the
 /// film plays. Marks and the ends of a loop show their letter, and with the
-/// dialogue open each spoken line has a tick. Under a cursor it rises as a wave
-/// in the colours of the film.
+/// dialogue open each spoken line has a tick.
 fn line_items(app: &App, l: &mut Layout, bar: Rect, t: f64, g: &Glyph) {
     let w = usize::from(bar.width);
     let d = app.media.duration.unwrap_or(1.0).max(0.001);
@@ -1438,6 +1402,7 @@ fn line_items(app: &App, l: &mut Layout, bar: Rect, t: f64, g: &Glyph) {
             }
         })
         .collect();
+    l.line = cells.iter().map(|(_, role)| *role).collect();
     // Chapters of the file, or the parts a caller marked when it has none.
     let mut parts: Vec<f64> = app.chapters().iter().map(|c| c.time).collect();
     if parts.is_empty() {
@@ -1474,55 +1439,14 @@ fn line_items(app: &App, l: &mut Layout, bar: Rect, t: f64, g: &Glyph) {
             cells[*i] = (' ', Role::Text);
         }
     }
-    let palette = app.palette();
-    let film = |i: usize, height: f32| {
-        let Some(colour) = app.film_colour(time_of(i)) else {
-            let part = if played(i) { 50 } else { 30 };
-            return mix(palette.accent, palette.panel, part, 100);
-        };
-        // What is still to come is quieter, but not where the crest is.
-        let mut quiet = if played(i) {
-            0.0
-        } else {
-            0.5 * (2.0 - height).clamp(0.0, 1.0)
-        };
-        // The start of a chapter is a gap in the strip and a shade in the crest.
-        if gaps.contains(&i) {
-            quiet = 0.7;
-        }
-        crate::wave::shown(colour, palette.panel, (100.0 - 100.0 * quiet) as u16)
-    };
-    let wave = &app.ui.wave;
-    for row in 0..crate::wave::CREST.min(bar.y + 1) {
-        let mut run: Option<(usize, Spans)> = None;
-        let mut runs: Vec<(usize, Spans)> = Vec::new();
-        for (i, (glyph, role)) in cells.iter().enumerate() {
-            let gap = gaps.contains(&i) && wave.height(i) < 1.25;
-            let high = if gap { 0 } else { wave.eighths(i, row) };
-            // The thin line lies in the middle of its cell, where half a block
-            // ends.
-            let block = (high > if row == 0 { 3 } else { 0 })
-                .then(|| (BLOCKS[high - 1].into(), Role::Film(film(i, wave.height(i)))));
-            let fixed = row == 0 && *role == Role::Chosen;
-            let cell = match block {
-                Some(block) if !fixed => Some(block),
-                _ if row == 0 => Some((glyph.to_string(), *role)),
-                _ => None,
-            };
-            match (cell, &mut run) {
-                (Some((text, role)), Some((_, spans))) => match spans.last_mut() {
-                    Some(last) if last.1 == role => last.0.push_str(&text),
-                    _ => spans.push((text, role)),
-                },
-                (Some(cell), None) => run = Some((i, vec![cell])),
-                (None, _) => runs.extend(run.take()),
-            }
-        }
-        runs.extend(run.take());
-        for (i, spans) in runs {
-            push(&mut l.items, bar.x + i as u16, bar.y - row, spans, None, row == 0);
+    let mut spans: Spans = Vec::new();
+    for (glyph, role) in cells {
+        match spans.last_mut() {
+            Some(last) if last.1 == role => last.0.push(glyph),
+            _ => spans.push((glyph.into(), role)),
         }
     }
+    push(&mut l.items, bar.x, bar.y, spans, None, true);
     let marks = app.nav.marks.iter().map(|(name, time)| (*name, *time));
     let ends = [('A', app.nav.loop_start), ('B', app.nav.loop_end)];
     let ends = ends.into_iter().filter_map(|(name, time)| Some((name, time?)));
@@ -1532,21 +1456,8 @@ fn line_items(app: &App, l: &mut Layout, bar: Rect, t: f64, g: &Glyph) {
         .map(|(n, at)| (col_of(at), n))
         .collect();
     if let Some(head) = head {
-        // In the strip it stands on the colour that is there.
-        let high = wave.height(head);
-        let role = if high < 1.0 {
-            Role::Head
-        } else {
-            Role::HeadIn(film(head, high))
-        };
-        push(
-            &mut l.items,
-            bar.x + head as u16,
-            bar.y,
-            vec![(if high < 1.0 { g.head.into() } else { g.post.into() }, role)],
-            None,
-            true,
-        );
+        let cross = vec![(g.head.into(), Role::Head)];
+        push(&mut l.items, bar.x + head as u16, bar.y, cross, None, true);
     }
     // Where no wave rises, a mark says where the cursor is.
     let flat = g.ell || app.ui.no_color;
@@ -1560,7 +1471,7 @@ fn line_items(app: &App, l: &mut Layout, bar: Rect, t: f64, g: &Glyph) {
             true,
         );
     }
-    // A letter at the play head takes its place; the stem still marks it.
+    // A letter at the play head takes its place.
     for (i, name) in &letters {
         push(
             &mut l.items,
@@ -2417,6 +2328,16 @@ fn preview_y(s: Size, tip: Rect, h: u32) -> Option<u32> {
     (u32::from(tip.y) * s.cell_h()).checked_sub(h + s.cell_h() / 3)
 }
 
+/// The colour of each cell of the timeline.
+pub fn line_colours(app: &App) -> Vec<Rgb> {
+    let palette = app.palette();
+    let colour = |role: &Role| match style(&palette, false, *role, false).fg {
+        Some(TColor::Rgb(r, g, b)) => [r, g, b],
+        _ => palette.accent,
+    };
+    app.ui.layout.line.iter().map(colour).collect()
+}
+
 fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
     if nc {
         let plain = Style::default();
@@ -2432,13 +2353,10 @@ fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
             | Role::Danger
             | Role::Heading
             | Role::Head
-            | Role::HeadIn(_)
             | Role::Chosen
             | Role::Line(Part::Played | Part::Loop)
             | Role::Tick(Part::Played | Part::Loop) => plain.add_modifier(Modifier::BOLD),
-            Role::Text | Role::Muted | Role::Edge | Role::Line(_) | Role::Tick(_) | Role::Film(_) | Role::Swatch(_) => {
-                plain
-            }
+            Role::Text | Role::Muted | Role::Edge | Role::Line(_) | Role::Tick(_) | Role::Swatch(_) => plain,
         };
     }
     let rgb = |[r, g, b]: Rgb| TColor::Rgb(r, g, b);
@@ -2473,8 +2391,6 @@ fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
         Role::Line(Part::Rest) => base(mix(mix(p.accent, p.muted, 1, 2), p.panel, 5, 8)),
         Role::Tick(_) => base(p.muted),
         Role::Mark => on(p.panel, p.accent).add_modifier(Modifier::BOLD),
-        Role::Film(colour) => base(colour),
-        Role::HeadIn(colour) => on(p.text, colour).add_modifier(Modifier::BOLD),
     }
 }
 
