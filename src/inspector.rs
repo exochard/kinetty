@@ -117,6 +117,20 @@ impl Inspector {
         self.add("Renderer", Some(renderer.into()));
         self.add("Scaler setting", prop(if gpu { "scale" } else { "sws-scaler" }));
         self.add("Transport", Some(delivery.into()));
+        if delivery != "shared memory" {
+            let size = stats.size.load(Ordering::Relaxed);
+            let format = if writer.compresses() { "PNG" } else { "RGB" };
+            self.add(
+                "Sent as",
+                (size > 0).then(|| format!("{format} {}×{}", size >> 32, size as u32)),
+            );
+            self.add(
+                "Link",
+                writer
+                    .link()
+                    .map(|(rate, trip)| format!("{:.1} MB/s · {:.0} ms away", rate / 1e6, trip * 500.0)),
+            );
+        }
         self.add("Rendered", Some(frames.to_string()));
         self.add(
             "Written",

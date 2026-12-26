@@ -79,9 +79,11 @@ Local files keep their position and marks, even if you close the terminal while 
 
 ## Over SSH
 
-On your own machine, frames travel through shared memory. Over SSH they are sent uncompressed: 1280×720 at 24 frames a second is about 90 MB/s, most of a gigabit link. On anything slower, use a smaller terminal.
+On your own machine, frames travel through shared memory. Over SSH they go through the connection as PNG. kinetty measures how long each one takes and shrinks the next until every frame arrives; your terminal stretches it back to full size. Pause, and the picture turns sharp.
 
-Press `i` to see how it is going. The panel shows the source, the decoder and live frame counts. If `Replaced` climbs, the terminal isn't keeping up.
+In a 1280×720 terminal, a 24 fps film plays at 23 frames a second over a 3 MB/s link, sent at 320×180. It keeps its full rate at 538×303 over 12 MB/s and at 1076×605 over 40 MB/s.
+
+Press `i` to see the size it is sent at, the speed of the link and live frame counts.
 
 ## Themes and settings
 

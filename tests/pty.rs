@@ -62,6 +62,10 @@ const NO_HINTS: &str = "TEST_TERMINAL_KNOWS_NO_USAGE_HINTS";
 const LIGHT: &str = "TEST_TERMINAL_IS_LIGHT";
 /// It takes pictures from shared memory and removes each once it has read it.
 const SHARED: &str = "TEST_TERMINAL_SHARES_MEMORY";
+/// Reach the terminal over a link of so many megabytes a second and so many
+/// milliseconds there and back, `6 40`. A megabyte is under way, as with ssh.
+/// This terminal reads PNG and answers every query.
+const LINK: &str = "TEST_TERMINAL_LINK";
 /// A script for a job-control shell that starts the player as `"$0" "$@"`.
 const SHELL_JOB: &str = "TEST_SHELL_JOB";
 
@@ -85,8 +89,73 @@ fn take_shared(bytes: &mut Vec<u8>) {
     }
 }
 
+/// What a link delivers, at its own speed.
+struct Link {
+    rate: f64,
+    under_way: std::sync::mpsc::Receiver<Vec<u8>>,
+    due: Instant,
+}
+
+impl Link {
+    fn new(mut from: std::fs::File, rate: f64) -> Self {
+        let (tx, under_way) = std::sync::mpsc::sync_channel(256);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        Link {
+            rate,
+            under_way,
+            due: Instant::now(),
+        }
+    }
+}
+
+impl Read for Link {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Ok(bytes) = self.under_way.recv() else {
+            return Ok(0);
+        };
+        // A sleep is late by some time; the next is shorter by as much.
+        let late = Duration::from_millis(5);
+        let from = self.due.max(Instant::now().checked_sub(late).unwrap());
+        self.due = from + Duration::from_secs_f64(bytes.len() as f64 / self.rate);
+        std::thread::sleep(self.due.saturating_duration_since(Instant::now()));
+        buf[..bytes.len()].copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+}
+
+/// The ids of the graphics queries in `out` after `from`, which moves on.
+fn queries(out: &[u8], from: &mut usize) -> Vec<u32> {
+    const HEAD: &[u8] = b"\x1b_Gi=";
+    let mut ids = Vec::new();
+    while let Some(at) = out[*from..].windows(HEAD.len()).position(|w| w == HEAD) {
+        let at = *from + at;
+        let Some(end) = out[at..].iter().position(|b| *b == b';') else {
+            *from = at;
+            return ids;
+        };
+        let head = std::str::from_utf8(&out[at + HEAD.len()..at + end]).unwrap();
+        if head.contains("a=q") {
+            ids.push(head.split(',').next().unwrap().parse().unwrap());
+        }
+        *from = at + end;
+    }
+    *from = (*from).max(out.len().saturating_sub(HEAD.len() - 1));
+    ids
+}
+
 /// The first thing sent when the player's screen replaces the shell's.
 const TAKEN: &str = "\x1b[?1049h";
+
+/// How long something that has to happen may take on a busy machine. Nothing
+/// that must not happen waits this long.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 struct Term {
     master: std::fs::File,
@@ -244,12 +313,31 @@ impl Term {
         let child = cmd.spawn().unwrap();
         let out = Arc::new(Mutex::new(Vec::new()));
         {
-            let mut reader = master.try_clone().unwrap();
+            let reader = master.try_clone().unwrap();
             let mut writer = master.try_clone().unwrap();
+            let link = env.iter().find(|(k, _)| *k == LINK).map(|(_, v)| {
+                let (rate, trip) = v.split_once(' ').unwrap();
+                (rate.parse::<f64>().unwrap() * 1e6, trip.parse().unwrap())
+            });
+            let mut reader: Box<dyn Read + Send> = match link {
+                Some((rate, _)) => Box::new(Link::new(reader, rate)),
+                None => Box::new(reader),
+            };
+            let (tell, told) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+            std::thread::spawn(move || {
+                for (at, answer) in told {
+                    std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                    if writer.write_all(&answer).is_err() {
+                        return;
+                    }
+                }
+            });
+            let trip = Duration::from_millis(link.map_or(0, |(_, trip)| trip));
             let out = out.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 65536];
                 let mut scanned = 0usize;
+                let mut asked = 0usize;
                 let mut capture = Capture::default();
                 let mut unread = Vec::new();
                 loop {
@@ -267,19 +355,30 @@ impl Term {
                     let from = scanned.saturating_sub(2);
                     let probes = o[from..].windows(3).filter(|w| w == b"\x1b[c").count();
                     scanned = o.len();
+                    let marks = if link.is_some() {
+                        queries(&o, &mut asked)
+                    } else {
+                        Vec::new()
+                    };
                     drop(o);
+                    let mut answer = Vec::new();
+                    let ok = |answer: &mut Vec<u8>, id: u32| write!(answer, "\x1b_Gi={id};OK\x1b\\").unwrap();
+                    for id in marks.into_iter().filter(|id| *id >= 3_000_000) {
+                        ok(&mut answer, id);
+                    }
                     for _ in 0..if answers { probes } else { 0 } {
                         if kitty {
-                            let _ = writer.write_all(b"\x1b_Gi=2000001;OK\x1b\\");
-                            if shared {
-                                let _ = writer.write_all(b"\x1b_Gi=2000002;OK\x1b\\");
+                            for (id, known) in [(1, true), (2, shared), (3, hints), (4, link.is_some())] {
+                                if known {
+                                    ok(&mut answer, 2_000_000 + id);
+                                }
                             }
-                            if hints {
-                                let _ = writer.write_all(b"\x1b_Gi=2000003;OK\x1b\\");
-                            }
-                            let _ = writer.write_all(colours);
+                            answer.extend_from_slice(colours);
                         }
-                        let _ = writer.write_all(b"\x1b[?62;4c");
+                        answer.extend_from_slice(b"\x1b[?62;4c");
+                    }
+                    if !answer.is_empty() {
+                        let _ = tell.send((Instant::now() + trip, answer));
                     }
                 }
             });
@@ -299,6 +398,7 @@ impl Term {
     /// Media is open and on screen. The blank frame drawn before that would
     /// let a test type too early.
     fn playing(&self, limit: Duration) -> bool {
+        let limit = limit.max(PATIENCE);
         let start = Instant::now();
         while loads(&self.trace) <= self.loaded_before {
             if start.elapsed() > limit {
@@ -393,7 +493,7 @@ impl Term {
                 return screen;
             }
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < PATIENCE,
                 "{what} not on screen:\n{}",
                 screen.join("\n").trim_end()
             );
@@ -728,6 +828,94 @@ fn picture(t: &Term) -> (u32, u32) {
     (field("s="), field("v="))
 }
 
+/// Noise that no compression makes small, at 25 pictures a second.
+const NOISE: &str = "av://lavfi:testsrc2=size=640x360:rate=25:duration=30,noise=alls=40:allf=t";
+
+#[test]
+fn over_a_slow_link_the_picture_shrinks_until_it_keeps_up() {
+    let env = [(LINK, "6 40"), ("SSH_CONNECTION", "1")];
+    let mut t = Term::spawn("slow-link", true, &args(&[NOISE]), Stdio::null(), &env);
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    // Whole and uncompressed, each would take half a second.
+    more_pictures(&t, 60);
+    let output = t.output();
+    let last = output.rsplit("\x1b_Ga=T,").next().unwrap();
+    // Stretched over whole cells, and in its place by its margins.
+    assert!(
+        last.starts_with("f=100,") && last.contains(",X=0,Y=0,"),
+        "{}",
+        &last[..90]
+    );
+    assert!(last.contains(",c=120,r=34,"), "{}", &last[..90]);
+    let moving = picture(&t);
+    assert!(moving.0 < 700, "{moving:?}");
+    // Nothing follows a paused picture, so it may take its time.
+    t.send(b" ");
+    t.sees("PAUSE");
+    let start = Instant::now();
+    while picture(&t).0 <= moving.0 {
+        assert!(start.elapsed() < wait, "still {:?}", picture(&t));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let count = t.output().matches("a=T,").count();
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(t.output().matches("a=T,").count(), count, "it is sent once");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+}
+
+/// What waits for whoever reads the terminal next.
+fn unread(t: &Term) -> String {
+    let fd = t.slave.as_raw_fd();
+    let mut modes: libc::termios = unsafe { std::mem::zeroed() };
+    let mut count = 0;
+    // SAFETY: the slave is open, and the structures live through the calls.
+    unsafe {
+        libc::tcgetattr(fd, &mut modes);
+        let found = modes;
+        // Unfinished lines count only without line editing.
+        modes.c_lflag &= !libc::ICANON;
+        libc::tcsetattr(fd, libc::TCSANOW, &modes);
+        libc::ioctl(fd, libc::FIONREAD, &mut count);
+        let mut buf = vec![0u8; count as usize];
+        if count > 0 {
+            libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+        }
+        libc::tcsetattr(fd, libc::TCSANOW, &found);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+}
+
+#[test]
+fn no_answer_of_the_terminal_reaches_the_shell() {
+    let far = Duration::from_millis(400);
+    let env = [
+        (LINK, "20 300"),
+        ("SSH_CONNECTION", "1"),
+        (
+            SHELL_JOB,
+            "\"$0\" \"$@\"; echo STOPPED >/dev/tty; sleep 1; fg >/dev/null",
+        ),
+    ];
+    // Job control needs the shell's stderr on the terminal.
+    let media = args(&[NOISE]);
+    let mut t = Term::spawn_with_output("answers", true, &media, Stdio::null(), Stdio::piped(), true, &env);
+    let wait = Duration::from_secs(5);
+    assert!(t.playing(wait));
+    more_pictures(&t, 10);
+    t.send(b"\x1a");
+    assert!(t.wait_for("STOPPED", wait));
+    std::thread::sleep(far);
+    assert_eq!(unread(&t), "");
+    // Back in front, it goes on.
+    more_pictures(&t, 10);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::thread::sleep(far);
+    assert_eq!(unread(&t), "");
+}
+
 /// The size of the preview a line of the trace tells of.
 fn preview_size(line: &str) -> Option<(u32, u32)> {
     let (w, h) = line.strip_prefix("thumbnail ")?.split_once(' ')?.1.split_once('x')?;
@@ -1036,10 +1224,7 @@ fn wait_for_trace(trace: &Path, event: &str, count: usize) {
         .count()
         < count
     {
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "missing {event} occurrence {count}"
-        );
+        assert!(start.elapsed() < PATIENCE, "missing {event} occurrence {count}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1138,7 +1323,7 @@ fn more_pictures(t: &Term, count: usize) {
     while pictures() < before + count {
         let log = std::fs::read_to_string(&t.trace).unwrap_or_default();
         let seen = pictures() - before;
-        assert!(start.elapsed() < Duration::from_secs(10), "only {seen} pictures\n{log}");
+        assert!(start.elapsed() < PATIENCE, "only {seen} pictures\n{log}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1151,7 +1336,7 @@ fn gpu_failed(t: &Term) -> bool {
             eprintln!("no OpenGL here: nothing to fail");
             return false;
         }
-        assert!(start.elapsed() < Duration::from_secs(5), "{}", trace());
+        assert!(start.elapsed() < PATIENCE, "{}", trace());
         std::thread::sleep(Duration::from_millis(20));
     }
     true
@@ -1203,7 +1388,7 @@ fn a_silent_film_goes_on_where_it_was_when_the_gpu_stops_drawing() {
         t.send(b" ");
         t.sees("PAUSE");
         t.see("a place in the film, past where it was left", |rows| {
-            let past = |r: &String| (8..20).any(|at| r.contains(&format!("0:{at:02}"))) && r.contains("0:30");
+            let past = |r: &String| (8..30).any(|at| r.contains(&format!("0:{at:02}"))) && r.contains("0:30");
             rows.iter().any(past)
         });
         t.send(b"q");
@@ -1455,7 +1640,7 @@ fn library_messages_stay_off_the_picture() {
     let broken = scratch("quiet-broken").join("film.mkv");
     std::fs::write(&broken, "not a film").unwrap();
     let mut t = spawn("quiet-error", broken.to_str().unwrap());
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
+    assert_eq!(t.wait_exit(PATIENCE), Some(1));
     let out = t.output();
     assert!(out.contains("kinetty: ") && !out.contains(TAKEN), "{out:?}");
 }

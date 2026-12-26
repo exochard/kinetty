@@ -9,12 +9,13 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::kitty::{self, Frame};
+use crate::kitty::{self, Frame, FramePixels};
+use crate::link::{Link, Plan};
 
 /// Cells and pixels of the terminal window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -110,20 +111,22 @@ const LEAVE: &[u8] = b"\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[0m\x1b[2
 /// signal can never end the process while the terminal is still taken.
 pub struct Signals {
     pub end: Arc<AtomicBool>,
-    pub winch: Arc<AtomicBool>,
+    /// Has a byte to read when the window changed its size.
+    pub resized: UnixStream,
 }
 
 impl Signals {
     pub fn install() -> io::Result<Self> {
         use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
+        let (resized, tell) = UnixStream::pair()?;
         let signals = Signals {
             end: Arc::default(),
-            winch: Arc::default(),
+            resized,
         };
         for sig in [SIGTERM, SIGINT, SIGHUP, SIGQUIT] {
             signal_hook::flag::register(sig, signals.end.clone())?;
         }
-        signal_hook::flag::register(SIGWINCH, signals.winch.clone())?;
+        signal_hook::low_level::pipe::register(SIGWINCH, tell)?;
         Ok(signals)
     }
 }
@@ -367,6 +370,7 @@ struct Slots {
     last_write_us: AtomicU64,
     written: AtomicU64,
     replaced: AtomicU64,
+    link: Mutex<Link>,
 }
 
 impl Slots {
@@ -374,12 +378,18 @@ impl Slots {
         *self.spare.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
     }
 
-    fn take(&self) -> Vec<Frame> {
+    fn link(&self) -> std::sync::MutexGuard<'_, Link> {
+        self.link.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The frames to write now, and whether a video frame has to wait for the
+    /// link.
+    fn take(&self, free: bool) -> (Vec<Frame>, bool) {
         self.woken.store(false, Ordering::SeqCst);
-        [&self.video, &self.thumb]
-            .into_iter()
-            .filter_map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take())
-            .collect()
+        let slot = |s: &Mutex<Option<Frame>>| s.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let video = if free { slot(&self.video) } else { None };
+        let waits = !free && self.video.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        (video.into_iter().chain(slot(&self.thumb)).collect(), waits)
     }
 }
 
@@ -397,9 +407,27 @@ impl FrameSender {
         spare.filter(|b| b.len() == len).unwrap_or_else(|| vec![0; len])
     }
 
-    /// What the last picture took to reach the terminal.
-    pub fn write_time(&self) -> Duration {
-        Duration::from_micros(self.slots.last_write_us.load(Ordering::Relaxed))
+    /// How long before its time a picture has to be put.
+    pub fn lead(&self) -> Duration {
+        let written = || Duration::from_micros(self.slots.last_write_us.load(Ordering::Relaxed));
+        self.slots.link().lead().unwrap_or_else(written)
+    }
+
+    /// The film has a new picture.
+    pub fn film(&self, now: Instant) {
+        self.slots.link().frame(now);
+    }
+
+    /// How a picture shown at this size is to be sent inline.
+    pub fn plan(&self, width: u32, height: u32, moving: bool) -> Plan {
+        self.slots.link().plan(width, height, moving, Instant::now())
+    }
+
+    /// The terminal answered the query with this id.
+    pub fn read(&self, id: u32, now: Instant) {
+        if self.slots.link().read(id, now) {
+            let _ = self.tx.send(Out::Wake);
+        }
     }
 
     /// Replace the waiting frame of this role. False once the writer is gone.
@@ -411,7 +439,7 @@ impl FrameSender {
         };
         let old = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(frame);
         if let Some(old) = old.filter(|f| f.z < 0) {
-            if let kitty::FramePixels::Bytes(b) = old.pixels {
+            if let FramePixels::Bytes(b) = old.pixels {
                 self.slots.recycle(b);
             }
             self.slots.replaced.fetch_add(1, Ordering::Relaxed);
@@ -473,14 +501,17 @@ pub struct Writer {
 
 impl Writer {
     /// The writer takes the screen for `session` along with the first picture.
-    pub fn spawn(session: &Session) -> io::Result<Self> {
+    pub fn spawn(session: &Session, link: Link) -> io::Result<Self> {
         let (cancel, wake) = UnixStream::pair()?;
         let tty = Output {
             tty: output_tty()?,
             cancel: wake,
         };
         let (tx, rx) = mpsc::channel();
-        let slots = Arc::new(Slots::default());
+        let slots = Arc::new(Slots {
+            link: Mutex::new(link),
+            ..Slots::default()
+        });
         let (theirs, taken) = (slots.clone(), session.taken.clone());
         let handle = std::thread::Builder::new()
             .name("tty-writer".into())
@@ -529,6 +560,30 @@ impl Writer {
         self.sync()
     }
 
+    /// Whether pictures go out as PNG.
+    pub fn compresses(&self) -> bool {
+        self.slots.link().png
+    }
+
+    /// What the way to the terminal carries, in bytes a second, and the
+    /// seconds there and back.
+    pub fn link(&self) -> Option<(f64, f64)> {
+        let link = self.slots.link();
+        Some((link.rate()?, link.trip()))
+    }
+
+    /// Wait until the terminal has answered for every picture, so that no
+    /// answer reaches the shell. A picture that waits for the link stays unsent.
+    pub fn settle(&self, tty: &File) {
+        *self.slots.video.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let start = Instant::now();
+        let writing = || self.handle.as_ref().is_some_and(|h| !h.is_finished());
+        while !self.slots.link().quiet() && start.elapsed() < SETTLED && writing() && !hung_up(tty) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.slots.link().forget();
+    }
+
     /// Block until queued output has been written, or for two seconds.
     pub fn sync(&self) -> bool {
         let (tx, rx) = mpsc::channel();
@@ -547,6 +602,13 @@ impl Drop for Writer {
     }
 }
 
+/// How long the shell may have to wait for the last answers. A picture takes
+/// half a second at most.
+const SETTLED: Duration = Duration::from_millis(1500);
+/// How soon a picture that waits for the link looks at it again. An answer
+/// comes sooner; this is for the one that never does.
+const LOOK: Duration = Duration::from_millis(250);
+
 /// The ids of images currently placed, alternating so the old frame stays
 /// until the new one is down.
 struct Shown {
@@ -557,7 +619,18 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
     let mut shown = Shown { video: None };
     let mut tty = io::BufWriter::with_capacity(1 << 16, tty);
     let mut buf = Vec::new();
-    while let Ok(first) = rx.recv() {
+    let mut waits = false;
+    loop {
+        let first = if waits {
+            rx.recv_timeout(LOOK)
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        let first = match first {
+            Ok(m) => m,
+            Err(RecvTimeoutError::Timeout) => Out::Wake,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         let mut syncs = Vec::new();
         let mut last = false;
         let mut show = false;
@@ -572,8 +645,11 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
         while let Ok(m) = rx.try_recv() {
             handle(m, &mut buf);
         }
-        let mut frames = slots.take();
-        if slots.held.load(Ordering::SeqCst) {
+        let held = slots.held.load(Ordering::SeqCst);
+        let free = held || slots.link().free(Instant::now());
+        let mut frames;
+        (frames, waits) = slots.take(free);
+        if held {
             frames.clear();
             buf.clear();
             show = false;
@@ -590,25 +666,46 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
             }
             continue;
         }
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let written = (|| -> io::Result<()> {
             if enter {
                 taken.store(true, Ordering::SeqCst);
                 tty.write_all(ENTER)?;
             }
             for f in &mut frames {
+                let video = f.z < 0;
+                let mut encoded = None;
+                if f.stretch.is_some() || slots.link().png {
+                    let start = Instant::now();
+                    if let Some(raw) = f.compress() {
+                        encoded = Some((u64::from(f.width) * u64::from(f.height), start.elapsed()));
+                        if video {
+                            slots.recycle(raw);
+                        }
+                    }
+                }
                 // Pick the spare ID here, after the slot has coalesced frames.
                 // Alternating on the render thread could reuse the visible ID.
-                if f.z < 0 {
+                if video {
                     let [a, b] = crate::render::VIDEO_IDS;
                     f.image_id = if shown.video == Some(a) { b } else { a };
                 }
                 tty.write_all(&buf)?;
                 buf.clear();
+                let marks = match f.pixels {
+                    FramePixels::Bytes(_) | FramePixels::Png(_) if video => {
+                        slots.link().send(Instant::now(), f.size(), encoded)
+                    }
+                    _ => None,
+                };
+                if let Some([before, _]) = marks {
+                    kitty::mark(&mut tty, before)?;
+                }
                 f.encode(&mut tty)?;
-                if f.z < 0
-                    && let Some(old) = shown.video.replace(f.image_id)
-                {
+                if let Some([_, after]) = marks {
+                    kitty::mark(&mut tty, after)?;
+                }
+                if video && let Some(old) = shown.video.replace(f.image_id) {
                     kitty::delete_image(&mut buf, old);
                 }
             }
@@ -625,7 +722,7 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
                 slots.write_us.fetch_add(took, Ordering::Relaxed);
                 slots.last_write_us.store(took, Ordering::Relaxed);
                 slots.written.fetch_add(1, Ordering::Relaxed);
-                if let kitty::FramePixels::Bytes(b) = frame.pixels {
+                if let FramePixels::Bytes(b) = frame.pixels {
                     slots.recycle(b);
                     continue;
                 }
@@ -700,7 +797,7 @@ impl Write for TextSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kitty::{FramePixels, Placement};
+    use crate::kitty::Placement;
 
     fn frame(z: i32, tag: u8) -> Frame {
         Frame {
@@ -708,6 +805,7 @@ mod tests {
             height: 1,
             pixels: FramePixels::Bytes(vec![tag; 4]),
             place: Placement::default(),
+            stretch: None,
             z,
             image_id: 1,
             transient: false,
@@ -728,7 +826,7 @@ mod tests {
         assert!(writer.frames().put(frame(10, 2)));
         writer.remove_preview();
         // The writer puts text first, so a preview left here would come back.
-        let left = slots.take();
+        let (left, _) = slots.take(true);
         assert_eq!(left.iter().map(|f| f.z).collect::<Vec<_>>(), [-5]);
         let sent: Vec<Out> = rx.try_iter().collect();
         assert!(matches!(&sent[1], Out::Text(t) if t.starts_with(b"\x1b_Ga=d")));
@@ -751,7 +849,12 @@ mod tests {
         assert_eq!(sender.slots.replaced.load(Ordering::Relaxed), 49);
         assert_eq!(sender.video_buffer(4), vec![48; 4]);
         assert_eq!(sender.video_buffer(8), vec![0; 8]);
-        let held = sender.slots.take();
+        // The link is full: the picture waits, and the preview does not.
+        let (now, waits) = sender.slots.take(false);
+        assert!(waits && now.len() == 1 && now[0].z > 0);
+        assert!(sender.put(frame(10, 99)));
+        let (held, waits) = sender.slots.take(true);
+        assert!(!waits);
         assert_eq!(held.len(), 2);
         let video = held.iter().find(|f| f.z < 0).unwrap();
         assert!(matches!(&video.pixels, FramePixels::Bytes(b) if b[0] == 49));

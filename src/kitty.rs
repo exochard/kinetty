@@ -2,7 +2,7 @@
 //!
 //! Frames go out in one of two ways. Shared memory hands kitty a POSIX shm
 //! object it maps and unlinks; direct transport sends base64 chunks through
-//! the TTY. Two image ids alternate so the previous picture stays on screen
+//! the TTY, as they are or as PNG. Two image ids alternate so the previous picture stays on screen
 //! until its replacement has been placed.
 
 use std::collections::VecDeque;
@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 
+use crate::png::Margins;
+
 /// What the terminal answered to the probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -30,6 +32,8 @@ pub struct Answers {
     pub transport: Transport,
     /// It takes the hint that a picture is short-lived and keeps it off the disk.
     pub transient: bool,
+    /// It reads PNG.
+    pub png: bool,
     /// Its own text and background colours.
     pub ink: Option<[u8; 3]>,
     pub paper: Option<[u8; 3]>,
@@ -60,9 +64,15 @@ impl std::error::Error for ProbeError {}
 const PROBE_DIRECT: u32 = 2_000_001;
 const PROBE_SHM: u32 = 2_000_002;
 const PROBE_TRANSIENT: u32 = 2_000_003;
+const PROBE_PNG: u32 = 2_000_004;
+
+/// Whether the terminal is on another machine; sshd sets this.
+pub fn remote() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some()
+}
 
 pub fn allow_shm() -> bool {
-    std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("KINETTY_NO_SHM").is_none()
+    !remote() && std::env::var_os("KINETTY_NO_SHM").is_none()
 }
 
 /// Ask the terminal which transport works. The TTY must already be in raw
@@ -94,6 +104,8 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Ans
         B64.encode([0u8; 3])
     )
     .map_err(ProbeError::Io)?;
+    let dot = crate::png::encode(&[0; 4], 1, Margins::default());
+    write!(query, "\x1b_Gi={PROBE_PNG},a=q,t=d,f=100;{}\x1b\\", B64.encode(dot)).map_err(ProbeError::Io)?;
     query.extend_from_slice(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c");
     tty.write_all(&query).map_err(ProbeError::Io)?;
     tty.flush().map_err(ProbeError::Io)?;
@@ -127,6 +139,7 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Ans
             Transport::Direct
         },
         transient: accepted(PROBE_TRANSIENT),
+        png: accepted(PROBE_PNG),
         ink: colour_reply(&text, 10),
         paper: colour_reply(&text, 11),
     })
@@ -444,10 +457,20 @@ pub struct Placement {
     pub y_off: u32,
 }
 
+/// A picture sent smaller than it is shown. The terminal stretches it over
+/// whole cells; the margins keep it to its place in them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stretch {
+    pub cols: u32,
+    pub rows: u32,
+    pub margins: Margins,
+}
+
 /// Pixels ready for the terminal.
 pub enum FramePixels {
     Shared(SharedFrame),
     Bytes(Vec<u8>),
+    Png(Vec<u8>),
 }
 
 pub struct Frame {
@@ -455,6 +478,8 @@ pub struct Frame {
     pub height: u32,
     pub pixels: FramePixels,
     pub place: Placement,
+    /// Only a PNG has margins, so only a PNG is stretched.
+    pub stretch: Option<Stretch>,
     /// Kitty z-index: video sits under text, thumbnails above it.
     pub z: i32,
     pub image_id: u32,
@@ -462,24 +487,53 @@ pub struct Frame {
     pub transient: bool,
 }
 
+/// Ask the terminal to answer with this id once it has read this far.
+pub fn mark(out: &mut impl Write, id: u32) -> io::Result<()> {
+    write!(out, "\x1b_Gi={id},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\")
+}
+
 impl Frame {
+    /// Turn plain pixels into a PNG and hand their memory back.
+    pub fn compress(&mut self) -> Option<Vec<u8>> {
+        let FramePixels::Bytes(raw) = &mut self.pixels else {
+            return None;
+        };
+        let raw = std::mem::take(raw);
+        let margins = self.stretch.map(|s| s.margins).unwrap_or_default();
+        self.pixels = FramePixels::Png(crate::png::encode(&raw, self.width, margins));
+        Some(raw)
+    }
+
+    /// About how many bytes [`Self::encode`] writes for the pixels.
+    pub fn size(&self) -> usize {
+        match &self.pixels {
+            FramePixels::Shared(shm) => shm.name.len(),
+            // Three of four bytes go out, as four of three.
+            FramePixels::Bytes(b) => b.len(),
+            FramePixels::Png(b) => b.len().div_ceil(3) * 4,
+        }
+    }
+
     /// Escape sequences that display this frame without moving the cursor.
     pub fn encode(&self, out: &mut impl Write) -> io::Result<()> {
         let Placement { col, row, x_off, y_off } = self.place;
         // Save cursor, move, transmit+place, restore cursor.
         write!(out, "\x1b7\x1b[{};{}H", row + 1, col + 1)?;
-        let depth = match self.pixels {
+        let format = match self.pixels {
             FramePixels::Shared(_) => 32,
             FramePixels::Bytes(_) => 24,
+            FramePixels::Png(_) => 100,
         };
-        let head = format!(
-            "a=T,f={depth},s={},v={},i={},p=1,q=2,C=1,X={x_off},Y={y_off},z={}{}",
-            self.width,
-            self.height,
-            self.image_id,
-            self.z,
-            if self.transient { ",N=1" } else { "" }
+        let mut head = format!(
+            "a=T,f={format},s={},v={},i={},p=1,q=2,C=1,X={x_off},Y={y_off},z={}",
+            self.width, self.height, self.image_id, self.z,
         );
+        if let Some(Stretch { cols, rows, .. }) = self.stretch {
+            head += &format!(",c={cols},r={rows}");
+        }
+        if self.transient {
+            head += ",N=1";
+        }
         match &self.pixels {
             FramePixels::Shared(shm) => {
                 write!(
@@ -493,26 +547,18 @@ impl Frame {
                 // Controls are already blended. Drop opaque alpha while packing
                 // one Kitty packet, without allocating a second frame.
                 let mut rgb = [0; 3072];
-                let mut packet = [0; 4096];
-                let chunks = bytes.chunks(4096);
-                let count = chunks.len();
-                for (i, chunk) in chunks.enumerate() {
-                    let more = u8::from(i + 1 < count);
-                    if i == 0 {
-                        write!(out, "\x1b_G{head},t=d,m={more};")?;
-                    } else {
-                        write!(out, "\x1b_Gm={more},q=2;")?;
-                    }
+                packets(out, &head, bytes.chunks(4096), |chunk, packet| {
                     let pixels = chunk.as_chunks::<4>().0;
                     for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
                         dst.copy_from_slice(&src[..3]);
                     }
-                    let n = B64
-                        .encode_slice(&rgb[..pixels.len() * 3], &mut packet)
-                        .expect("one Kitty packet");
-                    out.write_all(&packet[..n])?;
-                    out.write_all(b"\x1b\\")?;
-                }
+                    B64.encode_slice(&rgb[..pixels.len() * 3], packet)
+                })?;
+            }
+            FramePixels::Png(bytes) => {
+                packets(out, &head, bytes.chunks(3072), |chunk, packet| {
+                    B64.encode_slice(chunk, packet)
+                })?;
             }
         }
         out.write_all(b"\x1b8")
@@ -527,6 +573,29 @@ impl Frame {
             pool().give(std::mem::take(&mut shm.name), buffer);
         }
     }
+}
+
+/// Kitty takes at most 4096 bytes of base64 in one command.
+fn packets<'a>(
+    out: &mut impl Write,
+    head: &str,
+    chunks: impl ExactSizeIterator<Item = &'a [u8]>,
+    mut fill: impl FnMut(&[u8], &mut [u8]) -> Result<usize, base64::EncodeSliceError>,
+) -> io::Result<()> {
+    let mut packet = [0; 4096];
+    let count = chunks.len();
+    for (i, chunk) in chunks.enumerate() {
+        let more = u8::from(i + 1 < count);
+        if i == 0 {
+            write!(out, "\x1b_G{head},t=d,m={more};")?;
+        } else {
+            write!(out, "\x1b_Gm={more},q=2;")?;
+        }
+        let n = fill(chunk, &mut packet).expect("one Kitty packet");
+        out.write_all(&packet[..n])?;
+        out.write_all(b"\x1b\\")?;
+    }
+    Ok(())
 }
 
 /// Delete an image and free its data.
@@ -577,6 +646,7 @@ mod tests {
             height: 1,
             pixels: FramePixels::Shared(shm),
             place: Placement::default(),
+            stretch: None,
             z: -1,
             image_id: 1,
             transient: false,
@@ -697,6 +767,7 @@ mod tests {
                 x_off: 1,
                 y_off: 0,
             },
+            stretch: None,
             z: -1,
             image_id: 1,
             transient: false,

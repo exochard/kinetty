@@ -10,7 +10,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 | `mpv-events` (`engine.rs`) | the only caller of `mpv_wait_event` | typed `EngineEvent`s to main |
 | `render` (`render.rs`) | libmpv's render context | frames to the writer; of the client API it calls only the clock |
 | `tty-writer` (`term.rs`) | every byte written to the terminal | nothing; coalesces frames |
-| `input` | crossterm's reader on `/dev/tty` | key, mouse, paste and resize events to main |
+| `input` (`input.rs`) | reading `/dev/tty` and the resize signal | key, mouse, paste and resize events to main; the terminal's answers to the link |
 | `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures to main |
 | `settings` (`config.rs`) | writes to the settings file | failures to main |
 | `rescue` (`term.rs`) | nothing until closing takes too long | restores the terminal, writes the result and ends the process |
@@ -21,7 +21,10 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `engine.rs`: options, observed properties, track and cache parsing. `admit` decides about every item before mpv opens it.
 - `inspector.rs` samples mpv and process memory while the statistics menu is open. The writer counts flushed and replaced video images.
 - `render.rs`: render loop and target geometry. The terminal writer alternates image IDs after coalescing frames.
-- `kitty.rs`: the probe (transport, usage hints, the terminal's colours), shared-memory and direct frame transport.
+- `kitty.rs`: the probe (transport, usage hints, PNG, the terminal's colours), shared-memory and direct frame transport.
+- `link.rs`: how large a picture a remote terminal gets and when the next may leave, from the time the last ones took.
+- `png.rs`: the PNG encoder. Strips of rows are compressed on several threads and joined into one stream.
+- `input.rs`: decodes what the terminal sends into crossterm's event types and the ids of answered graphics queries.
 - `term.rs`: process signals, terminal modes (`Session`), job control, size, the writer.
 - `text.rs`: display text. It cleans metadata, names streams and cuts credentials out of addresses. `from_bytes` and `to_path` carry file names that are not UTF-8.
 - `dialogue.rs` reads local subtitles on a worker and owns the optional FFmpeg extraction process.
@@ -45,6 +48,8 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - The shell keeps its screen until the first picture, which the writer sends in the same write that takes the screen. Text drawn before that waits in the writer. Without a picture the main loop asks for the screen after half a second.
 - The previous frame stays until its replacement is placed: frames alternate between image ids 1 and 2, and the old id is deleted after the new placement.
 - Shared memory is used again only after the terminal has reached a later picture: it reads in order and removes each name as it goes. A lock on every buffer lets the next start sweep what a killed player left.
+- Every picture for a remote terminal is written between two queries with ids of their own. A write that returns says nothing there, because ssh holds a megabyte or two. The writer starts no picture the link has no room for, and nothing is measured on a local terminal, whose cost is unpacking.
+- The player leaves the terminal only after its last answers have come, or a second and a half later. Otherwise the shell would read them as typed.
 - A finished picture waits for the time mpv gave it. A new target or a new frame ends the wait.
 - When the GPU renderer fails, the software one takes over. mpv plays to its `null` output in between, because it drops the picture of an item that loses its renderer. Nothing is reopened, so a stream or standard input goes on as well.
 - The software renderer cannot turn a picture. `engine::turn_for_software` adds a filter that does, for the player and for previews.

@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::kitty::{self, Frame, FramePixels, Placement, SharedFrame, Transport};
+use crate::kitty::{self, Frame, FramePixels, Placement, SharedFrame, Stretch, Transport};
+use crate::link::Plan;
 use crate::mpv::{Mpv, RenderContext};
+use crate::png::Margins;
 use crate::term::FrameSender;
 
 pub const VIDEO_IDS: [u32; 2] = [1, 2];
@@ -24,13 +26,72 @@ pub struct Target {
     pub width: u32,
     pub height: u32,
     pub place: Placement,
+    /// Width and height of one cell.
+    pub cell: (u32, u32),
     /// Hidden while a full-screen overlay covers the picture.
     pub visible: bool,
+}
+
+/// A picture as it is sent: its size, and how it comes to cover its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    width: u32,
+    height: u32,
+    place: Placement,
+    stretch: Option<Stretch>,
+}
+
+impl Target {
+    /// The target at `scale`. A terminal stretches a picture over whole cells
+    /// only, so a small one also gets the rest of the cells it touches.
+    fn shape(&self, scale: f64) -> Shape {
+        let Target {
+            width, height, place, ..
+        } = *self;
+        if scale >= 1.0 {
+            return Shape {
+                width,
+                height,
+                place,
+                stretch: None,
+            };
+        }
+        let fit = |offset: u32, size: u32, cell: u32| {
+            let cells = (offset + size).div_ceil(cell.max(1));
+            let small = |v: u32| (f64::from(v) * scale).round() as u32;
+            let (before, whole) = (small(offset), small(cells * cell).max(1));
+            let end = small(offset + size).max(before + 1);
+            (cells, before, end - before, whole.saturating_sub(end))
+        };
+        let (cols, left, width, right) = fit(place.x_off, width, self.cell.0);
+        let (rows, top, height, bottom) = fit(place.y_off, height, self.cell.1);
+        Shape {
+            width,
+            height,
+            place: Placement {
+                x_off: 0,
+                y_off: 0,
+                ..place
+            },
+            stretch: Some(Stretch {
+                cols,
+                rows,
+                margins: Margins {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+            }),
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Stats {
     pub frames: AtomicU64,
+    /// Width and height of the last picture, in one number.
+    pub size: AtomicU64,
     pub render_us: AtomicU64,
     pub readback_us: AtomicU64,
     /// Set after shared memory failed and frames went inline instead.
@@ -154,6 +215,8 @@ const FAILURES_BEFORE_REPORT: u32 = 12;
 
 /// From handing over a picture to seeing it, in a terminal on this machine.
 const LATENCY: Duration = Duration::from_millis(2);
+/// Without a new picture for this long, the film stands still.
+const STANDING: Duration = Duration::from_millis(250);
 /// mpv hands frames over at most this early.
 const LONGEST_HOLD: Duration = Duration::from_millis(100);
 
@@ -180,8 +243,11 @@ fn render_loop(
     let mut seen_gen = 0u64;
     let mut failures = 0u32;
     let mut started = false;
+    let mut fresh = Instant::now();
+    // The picture on the screen is smaller than it could be.
+    let mut reduced = false;
     while !stop.load(Ordering::SeqCst) {
-        signal.wait(Duration::from_millis(250));
+        signal.wait(STANDING);
         if stop.load(Ordering::SeqCst) {
             break;
         }
@@ -190,7 +256,13 @@ fn render_loop(
         let resized = generation != seen_gen;
         // Before mpv's first frame there would be only black to show.
         started |= new_frame;
-        if !started || !(new_frame || resized) || !t.visible || t.width == 0 || t.height == 0 {
+        if new_frame {
+            fresh = Instant::now();
+            out.film(fresh);
+        }
+        // What is left on the screen gets the time its link needs.
+        let moving = fresh.elapsed() < STANDING;
+        if !started || !(new_frame || resized || reduced && !moving) || !t.visible || t.width == 0 || t.height == 0 {
             if resized {
                 seen_gen = generation;
             }
@@ -198,8 +270,14 @@ fn render_loop(
         }
         seen_gen = generation;
         let due = ctx.frame_due().map(|left| Instant::now() + left).filter(|_| new_frame);
-        let stride = t.width as usize * 4;
-        let len = stride * t.height as usize;
+        let plan = match transport {
+            Transport::SharedMemory => Plan::WHOLE,
+            Transport::Direct => out.plan(t.width, t.height, moving),
+        };
+        reduced = plan.scale < 1.0 && moving;
+        let shape = t.shape(plan.scale);
+        let stride = shape.width as usize * 4;
+        let len = stride * shape.height as usize;
         let started = Instant::now();
         let pixels = match transport {
             Transport::SharedMemory => match render_shared(&mut ctx, t, stride, len) {
@@ -218,7 +296,7 @@ fn render_loop(
             },
             Transport::Direct => {
                 let mut scratch = out.video_buffer(len);
-                match ctx.render(t.width, t.height, stride, &mut scratch) {
+                match ctx.render(shape.width, shape.height, stride, &mut scratch) {
                     Ok(()) => Ok(FramePixels::Bytes(scratch)),
                     Err(e) => Err(e.to_string()),
                 }
@@ -280,19 +358,22 @@ fn render_loop(
         }
         stats.frames.fetch_add(1, Ordering::Relaxed);
         if let Some(due) = due {
-            hold(&signal, due, LATENCY + out.write_time());
+            hold(&signal, due, LATENCY + out.lead());
         }
         // A resize can finish while libmpv is still drawing the old size.
         // Leave the displayed image in place until the new target is ready.
         let latest = target.lock().unwrap_or_else(|e| e.into_inner()).0;
-        if (latest.width, latest.height, latest.place) != (t.width, t.height, t.place) {
+        if latest != t {
             continue;
         }
+        let size = u64::from(shape.width) << 32 | u64::from(shape.height);
+        stats.size.store(size, Ordering::Relaxed);
         let frame = Frame {
-            width: t.width,
-            height: t.height,
+            width: shape.width,
+            height: shape.height,
             pixels,
-            place: t.place,
+            place: shape.place,
+            stretch: shape.stretch,
             z: VIDEO_Z,
             image_id: VIDEO_IDS[0],
             transient: screen.transient,
@@ -331,6 +412,41 @@ fn render_shared(ctx: &mut RenderContext, t: Target, stride: usize, len: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_picture_covers_the_place_of_the_large_one() {
+        let target = Target {
+            width: 1066,
+            height: 600,
+            place: Placement {
+                col: 3,
+                row: 2,
+                x_off: 7,
+                y_off: 5,
+            },
+            cell: (11, 23),
+            visible: true,
+        };
+        assert_eq!(target.shape(1.0).stretch, None);
+        for step in 1..=12 {
+            let scale = 0.5f64.powf(f64::from(step) / 4.0);
+            let shape = target.shape(scale);
+            let Stretch { cols, rows, margins } = shape.stretch.unwrap();
+            assert_eq!((shape.place.col, shape.place.row), (3, 2));
+            assert_eq!((shape.place.x_off, shape.place.y_off), (0, 0));
+            // What the terminal makes of it, against where it belongs.
+            let check = |cells: u32, cell: u32, before: u32, size: u32, after: u32, from: u32, to: u32| {
+                let stretch = f64::from(cells * cell) / f64::from(before + size + after);
+                let start = f64::from(before) * stretch;
+                let end = f64::from(before + size) * stretch;
+                let near = 0.75 / scale;
+                assert!((start - f64::from(from)).abs() <= near, "{scale}: {start} for {from}");
+                assert!((end - f64::from(to)).abs() <= near, "{scale}: {end} for {to}");
+            };
+            check(cols, 11, margins.left, shape.width, margins.right, 7, 7 + 1066);
+            check(rows, 23, margins.top, shape.height, margins.bottom, 5, 5 + 600);
+        }
+    }
 
     #[test]
     fn a_picture_waits_for_its_time_unless_something_new_comes() {

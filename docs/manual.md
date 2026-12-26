@@ -158,11 +158,19 @@ The default look asks the terminal for its text and background colours and build
 | Environment | What to check |
 | --- | --- |
 | Local Linux with kitty | Run `kinetty --check` for graphics support and pixel dimensions. |
-| SSH | Direct graphics use the shell connection. Open `i` and compare Written with Replaced if playback stutters. |
+| SSH | Pictures use the shell connection, see below. The terminal has to read PNG, as kitty does; without it they go whole and uncompressed, about 90 MB/s for 1280×720 at 24 frames a second. |
 | A multiplexer or another terminal | Run the check inside the pane. Graphics replies and pixel dimensions must reach the player, which refuses to start without them. Clipboard requests depend on OSC 52 support. |
 | A script without a controlling terminal | Use `--capabilities` or `--list-marks FILE`. Playback requires a terminal. |
 
 `kinetty --list-marks FILE` reads local history without opening the player. Its JSON has the shape `{"contract":1,"marks":{"a":3.0}}`. Times are seconds. A file without saved marks returns an empty marks object. A caller can check for `list-marks` in the features array from `--capabilities`.
+
+## Over SSH
+
+Each picture goes out between two small graphics queries. The time between the answers shows how long the link and the terminal needed for it, and the next picture gets the size that fits between two frames of the film, down to about 320×180. The size drops within a few frames when the link slows down, and grows again after a second and a half with room to spare. Pictures wait on this side until the link is free, so keys and seeks take effect without a queue in front of them.
+
+A paused film is sent once more, as sharp as half a second allows. `i` shows the size, the speed and the distance under Sent as and Link.
+
+`SSH_CONNECTION` marks a remote terminal. Closing waits up to a second and a half for the last answers, so none of them ends up at the shell's prompt.
 
 ## Remote addresses
 

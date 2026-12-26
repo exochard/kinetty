@@ -19,7 +19,9 @@ use crate::actions::ActionId;
 use crate::command::{self, ChapterPick, Command, Editor, Panel, SeekTarget, TrackPick};
 use crate::config::{self, Controls, Settings};
 use crate::engine::{Chapter, Engine, EngineEvent, Prop, Rules, Track, TrackKind};
+use crate::input::{Heard, Input, Listener};
 use crate::kitty::{self, Frame, FramePixels};
+use crate::link::Link;
 use crate::mpv::EndReason;
 use crate::navigation::Prefix;
 use crate::playlist::{self, Edit};
@@ -32,6 +34,7 @@ use crate::ui::{self, Hit, Layout};
 
 pub enum AppEvent {
     Input(TermEvent),
+    Resized,
     InputClosed,
     Engine(EngineEvent),
     Thumb(Thumb),
@@ -420,8 +423,12 @@ pub fn run(
         );
     }
     let (tx, rx) = mpsc::channel::<AppEvent>();
-    let writer = term::Writer::spawn(&session)?;
-    let input = InputThread::spawn(tx.clone(), tty.try_clone()?)?;
+    let writer = term::Writer::spawn(&session, Link::new(screen.png && kitty::remote()))?;
+    let input = InputThread::spawn(
+        tx.clone(),
+        Listener::new(tty.try_clone()?, signals.resized.try_clone()?),
+        writer.frames(),
+    )?;
 
     let mut options = crate::engine::base_options();
     // yt-dlp reads pages a person asked for. An address from a caller, or from
@@ -633,8 +640,10 @@ pub fn run(
         saver.flush();
         saver.written()
     });
-    input.stop();
     renderer.shutdown();
+    // The answers still to come are the player's, not the shell's.
+    writer.settle(&tty);
+    input.stop();
     engine.stop_events();
     drop(app);
     drop(renderer);
@@ -739,23 +748,30 @@ struct InputThread {
 }
 
 impl InputThread {
-    fn spawn(tx: Sender<AppEvent>, tty: std::fs::File) -> std::io::Result<Self> {
+    fn spawn(tx: Sender<AppEvent>, mut terminal: Listener, frames: term::FrameSender) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = std::thread::Builder::new().name("input".into()).spawn(move || {
-            // crossterm reads the end of a closed terminal over and over.
-            while !flag.load(Ordering::SeqCst) && !term::hung_up(&tty) {
-                match crossterm::event::poll(Duration::from_millis(100)) {
-                    Ok(false) => continue,
-                    Ok(true) => match crossterm::event::read() {
-                        Ok(ev) => {
+            while !flag.load(Ordering::SeqCst) {
+                let inputs = match terminal.listen(Duration::from_millis(100)) {
+                    Ok(Heard::Inputs(inputs)) => inputs,
+                    Ok(Heard::Resized) => {
+                        let _ = tx.send(AppEvent::Resized);
+                        continue;
+                    }
+                    Ok(Heard::Nothing) => continue,
+                    Ok(Heard::Closed) | Err(_) => break,
+                };
+                let now = Instant::now();
+                for input in inputs {
+                    match input {
+                        Input::Read(id) => frames.read(id, now),
+                        Input::Event(ev) => {
                             if tx.send(AppEvent::Input(ev)).is_err() {
                                 return;
                             }
                         }
-                        Err(_) => break,
-                    },
-                    Err(_) => break,
+                    }
                 }
             }
             if !flag.load(Ordering::SeqCst) {
@@ -1112,10 +1128,6 @@ impl App {
             if io.signals.end.swap(false, Ordering::SeqCst) {
                 self.end.get_or_insert((EndKind::Cancelled, None));
             }
-            if io.signals.winch.swap(false, Ordering::SeqCst) {
-                self.refresh_layout(io);
-                schedule.dirty = true;
-            }
             if self.end.is_some() {
                 break;
             }
@@ -1298,7 +1310,7 @@ impl App {
                     false
                 }
             }
-            AppEvent::Input(TermEvent::Resize(_, _)) => {
+            AppEvent::Resized => {
                 self.refresh_layout(io);
                 true
             }
@@ -3125,7 +3137,11 @@ impl App {
     fn suspend(&mut self, io: &mut Io<'_>) {
         let was_paused = self.media.paused;
         let _ = self.engine.command(&["set", "pause", "yes"]);
-        let left = io.writer.hold(true) && io.session.suspend().is_ok();
+        let written = io.writer.hold(true);
+        if written {
+            io.writer.settle(io.tty);
+        }
+        let left = written && io.session.suspend().is_ok();
         if left {
             let mut asked;
             loop {
@@ -3381,6 +3397,7 @@ impl App {
             height: t.height,
             pixels: FramePixels::Bytes(t.pixels),
             place,
+            stretch: None,
             z: 10,
             image_id: render::THUMB_ID,
             transient: self.ui.screen.transient,
@@ -3419,6 +3436,7 @@ impl App {
             width: v.2,
             height: v.3,
             place: ui::pixel_place(self.ui.size, v.0, v.1),
+            cell: (self.ui.size.cell_w(), self.ui.size.cell_h()),
             visible: v.2 > 0 && v.3 > 0,
         });
     }

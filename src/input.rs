@@ -1,0 +1,518 @@
+//! What the terminal sends: keys, the mouse, pastes, and its own answers.
+//!
+//! crossterm's reader drops answers it did not ask for, and the player times
+//! its pictures by them (see `link.rs`). Its event types stay in use.
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    Event(Event),
+    /// The answer to the graphics query with this id: everything sent before
+    /// the query has been read.
+    Read(u32),
+}
+
+/// What to do with the bytes at the front of the buffer.
+enum Step {
+    /// This many bytes made this input, or nothing the player knows.
+    Take(usize, Option<Input>),
+    /// The rest has not arrived.
+    More,
+}
+
+/// Longer than any answer or key; pastes have no limit.
+const LONGEST: usize = 4096;
+const PASTE: &[u8] = b"\x1b[200~";
+const PASTED: &[u8] = b"\x1b[201~";
+
+#[derive(Default)]
+pub struct Decoder {
+    held: Vec<u8>,
+}
+
+impl Decoder {
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Input>) {
+        self.held.extend_from_slice(bytes);
+        self.decode(out);
+    }
+
+    /// Something began and has not ended. An escape byte looks like that until
+    /// it is clear that nothing follows it.
+    pub fn waiting(&self) -> bool {
+        !self.held.is_empty() && !self.held.starts_with(PASTE)
+    }
+
+    /// Nothing followed: what is held was a key, or the start of nothing.
+    pub fn give_up(&mut self, out: &mut Vec<Input>) {
+        if !self.waiting() {
+            return;
+        }
+        let input = match self.held.as_slice() {
+            [0x1b] => Some(key(KeyCode::Esc, KeyModifiers::NONE)),
+            [0x1b, _] => match with_alt(&self.held) {
+                Step::Take(_, input) => input,
+                Step::More => None,
+            },
+            _ => None,
+        };
+        self.held.clear();
+        out.extend(input);
+    }
+
+    fn decode(&mut self, out: &mut Vec<Input>) {
+        let mut at = 0;
+        while at < self.held.len() {
+            match step(&self.held[at..]) {
+                Step::Take(n, input) => {
+                    out.extend(input);
+                    at += n;
+                }
+                Step::More => break,
+            }
+        }
+        self.held.drain(..at);
+        if self.held.len() > LONGEST && self.waiting() {
+            self.held.clear();
+        }
+    }
+}
+
+fn key(code: KeyCode, modifiers: KeyModifiers) -> Input {
+    Input::Event(Event::Key(KeyEvent::new(code, modifiers)))
+}
+
+fn step(b: &[u8]) -> Step {
+    let plain = |code| Step::Take(1, Some(key(code, KeyModifiers::NONE)));
+    let ctrl = |c: u8| Step::Take(1, Some(key(KeyCode::Char(c.into()), KeyModifiers::CONTROL)));
+    match b[0] {
+        0x1b => escape(b),
+        b'\r' | b'\n' => plain(KeyCode::Enter),
+        b'\t' => plain(KeyCode::Tab),
+        0x7f => plain(KeyCode::Backspace),
+        0 => ctrl(b' '),
+        c @ 0x01..=0x1a => ctrl(c - 1 + b'a'),
+        c @ 0x1c..=0x1f => ctrl(c - 0x1c + b'4'),
+        first => {
+            let len = match first {
+                0x00..=0x7f => 1,
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return Step::Take(1, None),
+            };
+            if b.len() < len {
+                return Step::More;
+            }
+            match std::str::from_utf8(&b[..len]).ok().and_then(|s| s.chars().next()) {
+                Some(c) => {
+                    let shift = if c.is_uppercase() {
+                        KeyModifiers::SHIFT
+                    } else {
+                        KeyModifiers::NONE
+                    };
+                    Step::Take(len, Some(key(KeyCode::Char(c), shift)))
+                }
+                None => Step::Take(1, None),
+            }
+        }
+    }
+}
+
+fn escape(b: &[u8]) -> Step {
+    let Some(&second) = b.get(1) else {
+        return Step::More;
+    };
+    match second {
+        b'[' => csi(b),
+        b'O' => match b.get(2) {
+            None => Step::More,
+            Some(&c) => Step::Take(3, letter(c).map(|code| key(code, KeyModifiers::NONE))),
+        },
+        // Answers of the terminal are strings that end with ESC \, or BEL for
+        // a colour. The byte that follows tells them from the key with Alt.
+        b'_' | b']' | b'P' => match (second, b.get(2)) {
+            (_, None) => Step::More,
+            (b'_', Some(b'G')) | (b']', Some(b'0'..=b'9')) | (b'P', Some(b'0'..=b'9' | b'>' | b'!' | b'$' | b'+')) => {
+                let end = b[2..].windows(2).position(|w| w == b"\x1b\\").map(|p| p + 4);
+                let bell = b.iter().position(|&c| second == b']' && c == 7).map(|p| p + 1);
+                match [end, bell].into_iter().flatten().min() {
+                    Some(n) => Step::Take(n, answer(&b[2..n]).map(Input::Read)),
+                    None => Step::More,
+                }
+            }
+            _ => with_alt(b),
+        },
+        0x1b => Step::Take(1, Some(key(KeyCode::Esc, KeyModifiers::NONE))),
+        _ => with_alt(b),
+    }
+}
+
+/// ESC and a key is that key with Alt.
+fn with_alt(b: &[u8]) -> Step {
+    match step(&b[1..]) {
+        Step::Take(n, Some(Input::Event(Event::Key(mut k)))) => {
+            k.modifiers |= KeyModifiers::ALT;
+            Step::Take(n + 1, Some(Input::Event(Event::Key(k))))
+        }
+        Step::Take(n, other) => Step::Take(n + 1, other),
+        Step::More => Step::More,
+    }
+}
+
+fn csi(b: &[u8]) -> Step {
+    // Linux consoles send ESC [ [ A for F1.
+    if b.get(2) == Some(&b'[') {
+        return match b.get(3) {
+            None => Step::More,
+            Some(&c @ b'A'..=b'E') => Step::Take(4, Some(key(KeyCode::F(1 + c - b'A'), KeyModifiers::NONE))),
+            Some(_) => Step::Take(4, None),
+        };
+    }
+    // Parameters and intermediates, then one final byte.
+    let Some(body) = b[2..].iter().position(|c| !(0x20..=0x3f).contains(c)) else {
+        return Step::More;
+    };
+    let (last, len) = (b[2 + body], body + 3);
+    // Another escape, or a control, where the end should be: cut short.
+    if !(0x40..=0x7e).contains(&last) {
+        return Step::Take(len - 1, None);
+    }
+    let body = std::str::from_utf8(&b[2..len - 1]).unwrap_or_default();
+    if (body, last) == ("200", b'~') {
+        let from = PASTE.len();
+        return match b[from..].windows(PASTED.len()).position(|w| w == PASTED) {
+            Some(n) => {
+                let text = String::from_utf8_lossy(&b[from..from + n]).into_owned();
+                Step::Take(from + n + PASTED.len(), Some(Input::Event(Event::Paste(text))))
+            }
+            None => Step::More,
+        };
+    }
+    // The three bytes of an old mouse report could read as keys.
+    if (body, last) == ("", b'M') {
+        return if b.len() < 6 { Step::More } else { Step::Take(6, None) };
+    }
+    if let Some(mouse) = body.strip_prefix('<') {
+        return Step::Take(len, mouse_event(mouse, last).map(|m| Input::Event(Event::Mouse(m))));
+    }
+    Step::Take(len, key_event(body, last).map(|k| Input::Event(Event::Key(k))))
+}
+
+/// The id in `G i=ID ; OK`, whatever the terminal says about it.
+fn answer(body: &[u8]) -> Option<u32> {
+    let keys = body.strip_prefix(b"G")?.split(|&c| c == b';').next()?;
+    let keys = std::str::from_utf8(keys).ok()?;
+    keys.split(',').find_map(|k| k.strip_prefix("i="))?.parse().ok()
+}
+
+/// The final letter of a cursor or function key.
+fn letter(c: u8) -> Option<KeyCode> {
+    Some(match c {
+        b'A' => KeyCode::Up,
+        b'B' => KeyCode::Down,
+        b'C' => KeyCode::Right,
+        b'D' => KeyCode::Left,
+        b'F' => KeyCode::End,
+        b'H' => KeyCode::Home,
+        b'P'..=b'S' => KeyCode::F(1 + c - b'P'),
+        _ => return None,
+    })
+}
+
+/// `CSI number ; modifiers : kind ~`, the same with a letter, or with a
+/// codepoint and `u`.
+fn key_event(body: &str, last: u8) -> Option<KeyEvent> {
+    let mut fields = body.split(';');
+    let first = fields.next().unwrap_or_default();
+    let (mask, kind) = match fields.next() {
+        Some(field) => {
+            let mut parts = field.split(':').map(|p| p.parse::<u8>().ok());
+            (parts.next()??, parts.next().flatten().unwrap_or(1))
+        }
+        None => (1, 1),
+    };
+    let held = mask.saturating_sub(1);
+    let mut modifiers = KeyModifiers::NONE;
+    for (bit, name) in [
+        (1, KeyModifiers::SHIFT),
+        (2, KeyModifiers::ALT),
+        (4, KeyModifiers::CONTROL),
+        (8, KeyModifiers::SUPER),
+    ] {
+        if held & bit != 0 {
+            modifiers |= name;
+        }
+    }
+    let code = match last {
+        b'Z' => {
+            modifiers |= KeyModifiers::SHIFT;
+            KeyCode::BackTab
+        }
+        b'~' => match first.parse::<u8>().ok()? {
+            1 | 7 => KeyCode::Home,
+            2 => KeyCode::Insert,
+            3 => KeyCode::Delete,
+            4 | 8 => KeyCode::End,
+            5 => KeyCode::PageUp,
+            6 => KeyCode::PageDown,
+            v @ 11..=15 => KeyCode::F(v - 10),
+            v @ 17..=21 => KeyCode::F(v - 11),
+            v @ 23..=26 => KeyCode::F(v - 12),
+            v @ 28..=29 => KeyCode::F(v - 15),
+            v @ 31..=34 => KeyCode::F(v - 17),
+            _ => return None,
+        },
+        b'u' => {
+            let mut codes = first.split(':').map(|c| c.parse().ok().and_then(char::from_u32));
+            let (plain, shifted) = (codes.next()??, codes.next().flatten());
+            match (plain, shifted.filter(|_| modifiers.contains(KeyModifiers::SHIFT))) {
+                ('\x1b', _) => KeyCode::Esc,
+                ('\r' | '\n', _) => KeyCode::Enter,
+                ('\x7f', _) => KeyCode::Backspace,
+                ('\t', _) if modifiers.contains(KeyModifiers::SHIFT) => KeyCode::BackTab,
+                ('\t', _) => KeyCode::Tab,
+                // Keys with no letter of their own: keypad, media, modifiers.
+                ('\u{e000}'..='\u{f8ff}', _) => return None,
+                (_, Some(c)) => {
+                    modifiers -= KeyModifiers::SHIFT;
+                    KeyCode::Char(c)
+                }
+                (c, None) => KeyCode::Char(c),
+            }
+        }
+        // F3 with modifiers looks like a cursor position report, and nothing
+        // asks for one of those.
+        c => letter(c)?,
+    };
+    let kind = match kind {
+        2 => KeyEventKind::Repeat,
+        3 => KeyEventKind::Release,
+        _ => KeyEventKind::Press,
+    };
+    Some(KeyEvent::new_with_kind(code, modifiers, kind))
+}
+
+/// `CSI < button ; column ; row M`, or `m` for a release.
+fn mouse_event(body: &str, last: u8) -> Option<MouseEvent> {
+    let mut fields = body.split(';');
+    let button = fields.next()?.parse::<u8>().ok()?;
+    let mut place = || fields.next()?.parse::<u16>().ok()?.checked_sub(1);
+    let (column, row) = (place()?, place()?);
+    let named = match button & 0b11 {
+        0 => Some(MouseButton::Left),
+        1 => Some(MouseButton::Middle),
+        2 => Some(MouseButton::Right),
+        _ => None,
+    };
+    let kind = match (button >> 6, button & 0x20 != 0, named) {
+        (0, false, Some(b)) if last == b'm' => MouseEventKind::Up(b),
+        (0, false, Some(b)) => MouseEventKind::Down(b),
+        (0, true, Some(b)) => MouseEventKind::Drag(b),
+        (0, true, None) => MouseEventKind::Moved,
+        (1, false, _) => match button & 0b11 {
+            0 => MouseEventKind::ScrollUp,
+            1 => MouseEventKind::ScrollDown,
+            2 => MouseEventKind::ScrollLeft,
+            _ => MouseEventKind::ScrollRight,
+        },
+        _ => return None,
+    };
+    let mut modifiers = KeyModifiers::NONE;
+    for (bit, name) in [
+        (4, KeyModifiers::SHIFT),
+        (8, KeyModifiers::ALT),
+        (16, KeyModifiers::CONTROL),
+    ] {
+        if button & bit != 0 {
+            modifiers |= name;
+        }
+    }
+    matches!(last, b'M' | b'm').then_some(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers,
+    })
+}
+
+/// What came of one wait.
+pub enum Heard {
+    Inputs(Vec<Input>),
+    /// The window changed its size.
+    Resized,
+    Nothing,
+    /// The terminal is gone.
+    Closed,
+}
+
+/// Reads the terminal, and hears of a new size from the signal's pipe.
+pub struct Listener {
+    tty: File,
+    resized: UnixStream,
+    decoder: Decoder,
+}
+
+/// How long an escape byte may wait for the rest of a sequence before it is the
+/// Escape key. Over a network the two can come apart.
+const ESCAPE: Duration = Duration::from_millis(40);
+/// The same for a sequence nobody could have typed.
+const SEQUENCE: Duration = Duration::from_secs(1);
+
+impl Listener {
+    pub fn new(tty: File, resized: UnixStream) -> Self {
+        Listener {
+            tty,
+            resized,
+            decoder: Decoder::default(),
+        }
+    }
+
+    /// Wait for something, `limit` at most.
+    pub fn listen(&mut self, limit: Duration) -> io::Result<Heard> {
+        let limit = match self.decoder.held.as_slice() {
+            [] => limit,
+            [0x1b] | [0x1b, _] => ESCAPE,
+            _ => SEQUENCE,
+        };
+        let poll = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut fds = [poll(self.tty.as_raw_fd()), poll(self.resized.as_raw_fd())];
+        // SAFETY: two valid pollfds for the duration of the call.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, limit.as_millis() as i32) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            return match e.kind() {
+                io::ErrorKind::Interrupted => Ok(Heard::Nothing),
+                _ => Err(e),
+            };
+        }
+        let mut inputs = Vec::new();
+        if n == 0 {
+            self.decoder.give_up(&mut inputs);
+            return Ok(if inputs.is_empty() {
+                Heard::Nothing
+            } else {
+                Heard::Inputs(inputs)
+            });
+        }
+        let mut buf = [0; 4096];
+        if fds[1].revents != 0 {
+            let _ = self.resized.read(&mut buf);
+            return Ok(Heard::Resized);
+        }
+        if fds[0].revents & libc::POLLIN == 0 {
+            return Ok(Heard::Closed);
+        }
+        match self.tty.read(&mut buf) {
+            Ok(0) => Ok(Heard::Closed),
+            Ok(n) => {
+                self.decoder.feed(&buf[..n], &mut inputs);
+                Ok(Heard::Inputs(inputs))
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(Heard::Nothing),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(chunks: &[&[u8]]) -> Vec<Input> {
+        let (mut decoder, mut out) = (Decoder::default(), Vec::new());
+        for chunk in chunks {
+            decoder.feed(chunk, &mut out);
+        }
+        decoder.give_up(&mut out);
+        out
+    }
+
+    fn keys(bytes: &[u8]) -> Vec<String> {
+        read(&[bytes])
+            .iter()
+            .map(|i| match i {
+                Input::Event(Event::Key(k)) => crate::app::key_name(k).unwrap_or_else(|| format!("{k:?}")),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keys_read_as_every_terminal_sends_them() {
+        assert_eq!(
+            keys(b"jG \r\t\x7f\x03"),
+            ["j", "G", "space", "enter", "tab", "backspace", "ctrl-c"]
+        );
+        assert_eq!(keys("è日".as_bytes()), ["è", "日"]);
+        assert_eq!(
+            keys(b"\x1b[A\x1bOB\x1b[1;2C\x1b[1;5D"),
+            ["up", "down", "shift-right", "ctrl-left"]
+        );
+        assert_eq!(
+            keys(b"\x1b[5~\x1b[6;2~\x1b[Z\x1b[H\x1b[4~"),
+            ["pageup", "shift-pagedown", "shift-backtab", "home", "end"]
+        );
+        assert_eq!(
+            keys(b"\x1bOP\x1b[15~\x1b[24~\x1b[1;2R\x1b[[C"),
+            ["f1", "f5", "f12", "shift-f3", "f3"]
+        );
+        assert_eq!(keys(b"\x1bx\x1b\x1b\x1b"), ["alt-x", "esc", "esc", "esc"]);
+        assert_eq!(
+            keys(b"\x1b[27u\x1b[97;5u\x1b[10u\n"),
+            ["esc", "ctrl-a", "enter", "enter"]
+        );
+        // Alt with a byte that also begins an answer does not eat the next key.
+        for c in "_]P^X[O".chars() {
+            assert_eq!(keys(format!("\x1b{c}").as_bytes()), [format!("alt-{c}")]);
+        }
+        assert_eq!(
+            keys(b"\x1b_q\x1b]q\x1bPq\x1b^q\x1bXq").concat(),
+            "alt-_qalt-]qalt-Pqalt-^qalt-Xq"
+        );
+    }
+
+    #[test]
+    fn a_sequence_cut_anywhere_is_still_one_key() {
+        let whole = b"\x1b[1;2C\x1b[<0;12;7M\xe6\x97\xa5\x1b_Gi=7;OK\x1b\\\x1b[200~a\x1b[Ab\x1b[201~q";
+        let expected = read(&[whole]);
+        assert_eq!(expected.len(), 6);
+        for cut in 1..whole.len() {
+            assert_eq!(read(&[&whole[..cut], &whole[cut..]]), expected, "cut at {cut}");
+        }
+        let bytes: Vec<&[u8]> = whole.chunks(1).collect();
+        assert_eq!(read(&bytes), expected);
+    }
+
+    #[test]
+    fn answers_never_read_as_keys() {
+        let both = b"\x1b_Gi=1;OK\x1b\\\x1b_Gi=3000002,p=1;ENOSPC:no room\x1b\\";
+        assert_eq!(read(&[both]), [Input::Read(1), Input::Read(3_000_002)]);
+        for answer in [
+            "\x1b_Gp=1;OK\x1b\\",
+            "\x1b[0n",
+            "\x1b]11;rgb:1010/1010/1414\x1b\\",
+            "\x1b]11;rgb:1010/1010/1414\x07",
+            "\x1b[?62;4c",
+            "\x1b[>1;4000;29c",
+            "\x1b[?2026;2$y",
+            "\x1bP>|kitty(0.51.1)\x1b\\",
+            "\x1b[3n",
+            "\x1b[I",
+        ] {
+            assert_eq!(keys(format!("{answer}q").as_bytes()), ["q"], "{answer:?}");
+        }
+        // One that never ends does not hold up the keys behind it for good.
+        assert!(keys(b"\x1b_Gi=1;OK").is_empty());
+    }
+}
