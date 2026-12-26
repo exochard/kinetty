@@ -112,6 +112,9 @@ pub struct Palette {
     pub muted: Rgb,
     pub accent: Rgb,
     pub panel: Rgb,
+    /// The panel is the terminal's own background, which needs no paint where
+    /// no picture lies under it.
+    pub own: bool,
     /// The row under the cursor.
     pub row: Rgb,
     pub warning: Rgb,
@@ -124,6 +127,10 @@ pub type Rgb = [u8; 3];
 pub fn mix(a: Rgb, b: Rgb, part: u16, whole: u16) -> Rgb {
     let blend = |i: usize| ((u16::from(a[i]) * part + u16::from(b[i]) * (whole - part)) / whole) as u8;
     [blend(0), blend(1), blend(2)]
+}
+
+pub fn is_light(colour: Rgb) -> bool {
+    luma(colour) > 127
 }
 
 fn luma([r, g, b]: Rgb) -> u32 {
@@ -168,18 +175,22 @@ impl Theme {
             Color::Rgb(r, g, b) => [r, g, b],
             Color::Terminal => own,
         };
-        let panel = or(self.panel, mix(ink, paper, 1, 16));
-        let light = luma(panel) > 127;
+        // The picture shows through cells of exactly the terminal's colour.
+        let beside = |[r, g, b]: Rgb| [r, g, if b < 128 { b + 1 } else { b - 1 }];
+        let panel = or(self.panel, beside(paper));
+        let light = is_light(panel);
         let pick = |on_light: Rgb, on_dark: Rgb| if light { on_light } else { on_dark };
         // A theme that sets only its panel can clash with the terminal's text.
         let readable = luma(ink).abs_diff(luma(panel)) > 90;
         let text = or(self.text, if readable { ink } else { pick([0x1c; 3], [0xe4; 3]) });
-        let row = mix(text, panel, 1, 10);
+        let accent = or(self.accent, pick([0x59, 0x3d, 0xc2], [0xb9, 0xa7, 0xf5]));
+        let row = mix(accent, panel, 1, 9);
         Palette {
             text,
             muted: or(self.muted, quiet(text, panel, row)),
-            accent: or(self.accent, pick([0x00, 0x5f, 0xaf], [0x87, 0xaf, 0xd7])),
+            accent,
             panel,
+            own: self.panel == Color::Terminal,
             row,
             warning: or(self.warning, pick([0x87, 0x5f, 0x00], [0xd7, 0xaf, 0x5f])),
             danger: or(self.danger, pick([0xaf, 0x1f, 0x1f], [0xe8, 0x8a, 0x80])),
@@ -1113,8 +1124,8 @@ mod tests {
     fn the_default_palette_follows_the_terminal_and_stays_readable() {
         let theme = Theme::default();
         for (ink, paper, accent) in [
-            ([0xd8, 0xd8, 0xdc], [0x10, 0x10, 0x14], [0x87, 0xaf, 0xd7]),
-            ([0x20, 0x20, 0x20], [0xfa, 0xf8, 0xf4], [0x00, 0x5f, 0xaf]),
+            ([0xd8, 0xd8, 0xdc], [0x10, 0x10, 0x14], [0xb9, 0xa7, 0xf5]),
+            ([0x20, 0x20, 0x20], [0xfa, 0xf8, 0xf4], [0x59, 0x3d, 0xc2]),
         ] {
             let p = theme.palette(Some(ink), Some(paper));
             assert_eq!((p.text, p.accent), (ink, accent));

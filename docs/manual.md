@@ -31,7 +31,7 @@ Every key, command and setting. The [README](../README.md) covers building from 
 | u | undo a subtitle delay change |
 | [ ] | previous or next chapter |
 | < > | previous or next item |
-| Tab | skip the opening or ending under the play head; where one begins, the status line comes up with the key |
+| Tab | skip the opening or ending under the play head; where one begins, the controls come up with the key |
 | t o i | tracks, settings, playback inspector |
 | ? | keys and commands |
 | : | command line |
@@ -46,11 +46,11 @@ Prefix a step with a count. With the default bindings, `3l` seeks forward
 long seeks, speed and subtitle delay. Esc cancels a prefix. A digit bound
 in `[keys.playback]` keeps its assigned action.
 
-The row above the status line is the timeline. It fills as the file plays, names the chapters where they start and shows marks as their letter. A name in the way of the play head or a mark moves ahead of it, so that both stay readable. Panels open beside the picture, or below it in a terminal narrower than 100 columns.
+The controls stand under the film: a timeline that fills as the file plays, with a gap where each chapter starts and marks as their letter. The play head carries the state and the time above the line and the chapter below it. What differs from normal, such as the volume, the speed or a loop, stands at the far end. The name of the film and its tracks are above the picture. Panels open beside it, or below it in a terminal narrower than 100 columns.
 
-Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Press `?` for the key list.
+Click the picture to pause or scroll to change the volume. Hover over the timeline to preview a frame, then click or drag to seek. Under the pointer the line rises into a wave in the colours of the film, so that a night, a fire or a snowfield is easy to find again. For a local file kinetty looks at up to 192 moments the first time you hover. Over a network it knows only the colours of the previews you asked for. With `NO_COLOR` or ASCII characters the line stays flat. Press `?` for the key list.
 
-Press `D` to open the dialogue at the line being spoken, or at the next one during a silence. Type `/` and a phrase to narrow the list as you type. The phrase is marked in every line, and dots on the timeline show where the matches are; under a chapter name its letters are underlined. Enter keeps the filter and Esc brings back the previous one. Move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Files in an older encoding use the text mpv decoded, which needs a libmpv with the `sub-lines` property. Image subtitles and text burned into the picture have no searchable cues.
+Press `D` to open the dialogue at the line being spoken, or at the next one during a silence. Type `/` and a phrase to narrow the list as you type. The phrase is marked in every line, the lines are grouped by chapter, and ticks on the timeline show where they are spoken. In a film full of talk only the busiest places get a tick. Enter keeps the filter and Esc brings back the previous one. Move with `j` and `k`, then press Enter to play the line or Esc to return. From the picture, `/` jumps straight to a match. Both paths respect subtitle delay. Select a local VTT, SRT or ASS file, or install FFmpeg to search embedded text in a local video. Files in an older encoding use the text mpv decoded, which needs a libmpv with the `sub-lines` property. Image subtitles and text burned into the picture have no searchable cues.
 
 If a matching track is out of sync, pause at the first voice after a silence. Press D, select the line that should start there and press = to sync the subtitles to it. The heading shows the resulting delay. Press = again to apply it to the whole track, or Esc to take it back. Press u to go back. Use z for earlier or x for later. The command :delay 0 restores the original timing. If the lines describe another scene throughout the episode, switch tracks or sources.
 
@@ -159,7 +159,7 @@ With a GPU renderer, decoded frames stay on the GPU when mpv supports it. Set `h
 
 Software decoding uses four threads below 4K. UHD and tracks with unknown dimensions use mpv’s automatic thread selection. Set `vd-lavc-threads` under `[engine.options]` to override this per-file choice.
 
-Playback fits the entire picture by default, keeping its aspect ratio as you resize. Controls lie over the picture without taking space from it; with `NO_COLOR` set, two rows are kept free for them. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
+Playback fits the entire picture by default, keeping its aspect ratio as you resize. The controls use the space a wide film leaves free. Where there is none they cover its lowest rows and never change its size. With `NO_COLOR` set, three rows below and one above are kept free of the picture. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
 
 In a small window the captions grow until they are about as tall as the terminal's own text. The size you choose counts from there. A `sub-scale` or `sub-font-size` under `[engine.options]` turns this off.
 
@@ -174,7 +174,7 @@ The settings panel saves its choices the same way: theme, characters, controls, 
 
 A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bundled palette of the same name. `NO_COLOR` uses reverse video for focus.
 
-The default look asks the terminal for its text and background colours and builds the panels from them, with one blue accent. It follows a light terminal too. Amber marks waiting, red an error. A theme or a single colour under `[theme]` replaces any of them; `"terminal"` leaves that one to the terminal.
+The default look stands on the terminal's own background, takes its text colour and adds one violet accent. It follows a light terminal too. Amber marks waiting, red an error. A theme or a single colour under `[theme]` replaces any of them; `"terminal"` leaves that one to the terminal.
 
 `:reload` reads the file again and applies what changed to the playing item. Volume and captions you adjusted by hand stay unless the file asks for something new. Options under `[engine]` need a restart. A broken file keeps the working settings and names the key and line.
 

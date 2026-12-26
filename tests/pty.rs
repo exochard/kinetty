@@ -589,10 +589,8 @@ fn help_shows_jump_keys_over_video() {
     assert!(t.wait_for("Keys and commands", wait));
     // The panel stands beside the picture, which keeps its own columns.
     let screen = t.sees("Previous position");
-    assert!(
-        screen[..38].iter().all(|r| r.find('│') == screen[0].find('│')),
-        "{screen:?}"
-    );
+    let line = |r: &String| r.chars().nth(73) == Some('│');
+    assert!(screen[1..39].iter().all(line), "{screen:?}");
     assert!(t.wait_for("Alt-h", wait));
     assert!(t.wait_for("Alt-l", wait));
     t.send(b"q");
@@ -1217,11 +1215,13 @@ fn paused_controls_show_only_contextual_actions() {
     let output = t.output();
     assert!(!output.contains("quit"));
     assert!(output.contains("38;2;"), "expected coloured text");
-    // Words stand on the last two rows, and the picture above has none.
-    let screen = t.screen();
-    assert!(screen[..38].iter().all(String::is_empty), "{screen:?}");
+    // The name stands above the picture and the rest below it: the state and
+    // the time on the play head, the timeline and the offer.
+    let screen = t.see("the offer", |s| s[39].contains("Tab skip opening"));
+    assert!(screen[0].ends_with("fixture-30s.mkv"), "{screen:?}");
+    assert!(screen[1..37].iter().all(String::is_empty), "{screen:?}");
     assert!(
-        screen[38].contains("Part A") && screen[39].contains("PAUSE"),
+        screen[37].contains("│ PAUSE  0:0") && screen[37].ends_with("0:30") && screen[38].contains('╋'),
         "{screen:?}"
     );
     // The test terminal is 1200x800. A 16:9 clip fits in 1200x675.
@@ -1298,7 +1298,7 @@ fn pictures_are_marked_short_lived_only_where_the_terminal_knows_the_hint() {
     }
 }
 
-/// The interface stays with the terminal's own colours, greys and one blue;
+/// The interface stays with the terminal's own colours, greys and one violet;
 /// amber means attention and red an error.
 #[test]
 fn the_default_look_keeps_to_its_few_colours() {
@@ -1331,7 +1331,7 @@ fn the_default_look_keeps_to_its_few_colours() {
         assert!(seen.len() > 5, "{seen:?}");
         for c @ [r, g, b] in seen {
             let grey = c.iter().max().unwrap() - c.iter().min().unwrap() <= 14;
-            assert!(grey || (b > g && g > r), "{name}: {c:?} is neither grey nor blue");
+            assert!(grey || (b > r && r > g), "{name}: {c:?} is neither grey nor violet");
         }
     }
 }
@@ -1832,7 +1832,7 @@ fn signed_addresses_stay_out_of_every_output() {
     );
     let wait = Duration::from_secs(5);
     assert!(t.playing(wait));
-    assert!(t.wait_for("part.mkv", wait), "no name on the status line");
+    assert!(t.wait_for("part.mkv", wait), "no name with the controls");
     t.send(b" i");
     assert!(t.wait_for("Playback inspector", wait));
     for (panel, title) in [
@@ -2032,10 +2032,11 @@ fn the_inspector_distinguishes_the_stream_rate_and_video_clock() {
         "2.16 Mb/s",
         "Written",
         "Encode + flush",
-        "Player RSS",
     ] {
         assert!(t.wait_for(expected, wait), "missing {expected}");
     }
+    t.send(b"l");
+    t.sees("Player RSS");
     t.send(b"h");
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
@@ -2284,8 +2285,7 @@ fn a_seek_to_what_has_not_arrived_says_that_it_waits() {
     );
     assert!(t.playing(Duration::from_secs(8)), "{}", t.output());
     let state = |screen: &[String]| {
-        let waits =
-            |row: &String| row.trim_start().starts_with("WAIT") && row.contains("0:21/") && row.contains("seeking");
+        let waits = |row: &String| row.contains("WAIT  0:21  seeking") && row.ends_with("0:30");
         screen.iter().any(waits)
     };
     t.see("the end of the opening", |screen| !state(screen));
@@ -3108,7 +3108,12 @@ fn captions_keep_their_limits_beside_a_film_of_any_name() {
     assert!(t.playing(wait));
     t.send(b" t");
     let screen = t.sees("* film.srt");
-    let captions = |screen: &[String]| screen.iter().filter(|r| r.contains('│') && r.contains(".srt")).count();
+    let captions = |screen: &[String]| {
+        screen
+            .iter()
+            .filter(|r| r.rsplit_once('│').is_some_and(|(_, panel)| panel.contains(".srt")))
+            .count()
+    };
     assert_eq!(captions(&screen), 1, "{screen:?}");
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
@@ -3280,9 +3285,10 @@ fn a_film_that_claims_an_absurd_shape_ends_nothing() {
         let mut t = Term::spawn(&format!("absurd-{name}"), true, &args(&[film]), Stdio::null(), &[]);
         wait_for_trace(&t.trace, "file loaded", 1);
         t.send(b" ");
-        t.sees("PAUSE");
+        let screen = t.sees("PAUSE");
         // The pointer comes to rest on the timeline.
-        t.send(b"\x1b[<35;42;39M");
+        let row = screen.iter().position(|r| r.contains('╋')).unwrap() + 1;
+        t.send(format!("\x1b[<35;42;{row}M").as_bytes());
         wait_for_trace(&t.trace, "thumbnail ", 1);
         let shot = dir.join(name);
         t.send(format!(":w {}\r", shot.display()).as_bytes());
@@ -3820,7 +3826,7 @@ fn a_delay_does_not_change_which_lines_are_known() {
     t.sees("0:10");
     t.send(b":8x\r ");
     t.see("the film goes on", |s| {
-        (16..25).any(|at| s[39].contains(&format!("0:{at}")))
+        (16..25).any(|at| s[37].contains(&format!("0:{at}")))
     });
     t.send(b"r");
     wait_for_trace(&t.trace, "seek 15.000 absolute", 1);
@@ -4468,43 +4474,58 @@ fn paused(name: &str, extra: &[&str], cols: u16, rows: u16) -> Term {
     assert!(t.playing(Duration::from_secs(5)));
     t.send(b" ");
     wait_for_trace(&t.trace, "cycle pause", 1);
+    let before = (t.sees("PAUSE").len(), t.output().matches("PAUSE").count());
     t.resize(cols, rows);
-    t.see("the resized status row", |s| s[rows as usize - 1].contains("PAUSE"));
+    // What stands there after a change of size was drawn anew.
+    t.see("the resized controls", |s| {
+        let drawn = t.output().matches("PAUSE").count();
+        (before.0 == s.len() || drawn > before.1) && s.iter().any(|r| r.contains("PAUSE"))
+    });
     t
 }
 
+/// The rows of the controls: over the timeline, the timeline and under it.
+fn controls(screen: &[String]) -> Option<[&str; 3]> {
+    let row = screen.iter().position(|r| r.contains('╋'))?;
+    Some([&screen[row - 1], &screen[row], &screen[row + 1]])
+}
+
 #[test]
-fn the_names_on_the_timeline_stay_whole() {
+fn the_play_head_carries_the_state_the_time_and_the_chapter() {
     for no_color in [false, true] {
         let env = [("NO_COLOR", "1")];
         let (film, env) = (clip(30), if no_color { &env[..] } else { &[] });
-        let mut t = Term::spawn(&format!("ruler-{no_color}"), true, &args(&[&film]), Stdio::null(), env);
+        let mut t = Term::spawn(&format!("head-{no_color}"), true, &args(&[&film]), Stdio::null(), env);
         assert!(t.playing(Duration::from_secs(5)));
-        t.send(b" ");
-        t.sees("PAUSE");
-        // The second part starts at 0:02. The play head pushes its name ahead
-        // for as long as it would cover a letter.
-        let has = |s: &[String], what: &str| s.iter().any(|r| r.contains(what));
-        for at in ["2.200", "2.500", "3.000"] {
-            t.send(format!(":{at}\r").as_bytes());
-            wait_for_trace(&t.trace, &format!("seek {at} absolute"), 1);
-            t.see("both names", |s| {
-                has(s, " Openi… ▏") && has(s, "Part A") && !has(s, "▏Part A")
-            });
-        }
-        // Past it the name is back. Without colour lines stand for the film,
-        // and a block for the play head.
-        t.send(b":15\r");
-        t.see("the name in its place", |s| {
-            has(s, "▏Part A") && has(s, "Part A ━━━━━") == no_color && has(s, "━█") == no_color
+        t.send(b" :15\r");
+        // One column for the cross and what hangs on it, and a gap where the
+        // second chapter begins.
+        t.see("the head in the middle", |s| {
+            controls(s).is_some_and(|[over, line, under]| {
+                let at = |row: &str, c: char| row.chars().position(|x| x == c);
+                over.contains("│ PAUSE  0:15")
+                    && under.contains("│ Part A")
+                    && at(over, '│') == at(line, '╋')
+                    && at(under, '│') == at(line, '╋')
+                    && line.contains("━ ━")
+            })
         });
-        // It goes beside a mark as well, not under it.
-        t.send(b":3\rMm:15\r");
-        t.sees("m Part A");
+        // Where the space after it ends, they stand before it.
+        t.send(b":29\r");
+        t.see("the head at the end", |s| {
+            controls(s).is_some_and(|[over, _, under]| over.contains("PAUSE  0:29 │") && under.contains("Part A │"))
+        });
+        // A mark keeps its letter.
+        t.send(b":20\rMm:15\r");
+        t.see("the mark", |s| {
+            controls(s).is_some_and(|[_, line, _]| line.contains("─m─"))
+        });
         // A precise seek says which part of the film it shows.
         t.send(b"pkkkk");
         t.see("the ends", |s| {
-            has(s, "SEEK") && has(s, "zoom 16×") && has(s, "0:14") && has(s, "0:15 ")
+            controls(s).is_some_and(|[over, _, under]| {
+                under.contains("16×") && under.contains("Enter seek") && over.contains("0:14") && over.contains("0:15")
+            })
         });
         t.send(b"\x1b");
         t.sees("PAUSE");
@@ -4513,8 +4534,45 @@ fn the_names_on_the_timeline_stay_whole() {
     }
 }
 
-/// It looks at another place than the film, so it needs a picture of its own.
-/// The captions go above that instead of under it.
+#[test]
+fn a_wave_follows_the_pointer_and_sinks_when_it_leaves() {
+    let blocks = |row: &str| row.chars().filter(|c| ('▁'..='█').contains(c)).count();
+    let film = clip(30);
+    let mut t = paused("wave", &["--set", "ui.hide_after=60", &film], 120, 40);
+    let flat = |s: &[String]| s.iter().all(|r| blocks(r) == 0);
+    t.see("a line", flat);
+    for col in [60, 90] {
+        t.send(format!("\x1b[<35;{col};39M").as_bytes());
+        t.see("a crest over the pointer", |s| {
+            let at = |i: usize| s[i].chars().nth(col - 1).unwrap_or(' ');
+            // The strip is whole, and its crest in the third row at the pointer only.
+            blocks(&s[38]) > 100 && at(36) == '▆' && at(37) == '█' && (1..40).contains(&blocks(&s[36]))
+        });
+        // The pointer reaches the timeline on the crest as well.
+        t.send(format!("\x1b[<35;{col};37M").as_bytes());
+    }
+    // On the picture it is not.
+    t.send(b"\x1b[<35;60;20M");
+    t.see("a line again", flat);
+    // A precise seek has one too.
+    t.send(b"p");
+    t.see("the crest of a precise seek", |s| blocks(&s[36]) > 0);
+    t.send(b"\x1b");
+    t.see("a line after it", flat);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+
+    // Without colours it would say nothing.
+    let mut t = Term::spawn("no-wave", true, &args(&[&film]), Stdio::null(), &[("NO_COLOR", "1")]);
+    assert!(t.playing(PATIENCE));
+    t.send(b" \x1b[<35;60;39M");
+    t.sees(" 0:14 ");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(flat(&t.screen()), "{}", t.screen().join("\n"));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+}
+
 #[test]
 fn a_precise_seek_shows_the_picture_it_looks_at() {
     let (dir, film) = captioned("precise", STATION.as_bytes());
@@ -4544,7 +4602,7 @@ fn a_precise_seek_shows_the_picture_it_looks_at() {
     for again in [true, false] {
         stand(&t, |at| at < 80);
         t.send(b"\x1b");
-        t.see("the film again", |s| s[44].contains("PAUSE"));
+        t.sees("PAUSE");
         stand(&t, |at| at > 90);
         if again {
             t.send(b"p");
@@ -4552,16 +4610,16 @@ fn a_precise_seek_shows_the_picture_it_looks_at() {
     }
     t.resize(30, 20);
     t.send(b"pkkkk");
-    t.see("the zoom", |s| s[19].contains("zoom 16×"));
+    t.sees("16×");
     t.send(b"\x1b");
-    t.see("the film again", |s| s[19].contains("PAUSE"));
+    t.sees("PAUSE");
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The key that skips an opening shows for a while where one begins, on the
-/// status line and never by itself.
+/// controls and never by itself.
 #[test]
 fn the_key_to_skip_comes_with_the_status_line() {
     let film = clip(30);
@@ -4572,18 +4630,20 @@ fn the_key_to_skip_comes_with_the_status_line() {
     t.see("nothing", |s| s[39].is_empty());
     t.send(b":0\r");
     t.see("the offer", |s| {
-        s[39].contains("Tab skip opening") && s[39].contains("0:0")
+        s[39].contains("Tab skip opening") && s[37].contains("0:0")
     });
     t.see("nothing again", |s| s[39].is_empty());
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
     // Without room for the offer it takes none from the others.
-    let mut t = paused("skip-narrow", &[&film], 32, 12);
+    let mut t = paused("skip-narrow", &[&film], 20, 12);
     t.send(b":0\rm");
-    t.see("the sound", |s| s[11].contains("muted") && !s[11].contains("Tab"));
+    t.see("the sound", |s| {
+        s.iter().any(|r| r.contains("muted")) && !s.concat().contains("opening")
+    });
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    // Where the status line never shows, a message has the same words.
+    // Where the controls never show, a message has the same words.
     let options = ["--start", "5", "--set", "ui.controls=hidden", &film];
     let mut t = Term::spawn("skip-words", true, &args(&options), Stdio::null(), &[]);
     assert!(t.playing(PATIENCE));
@@ -4612,7 +4672,7 @@ fn every_setting_changes_both_ways() {
     };
     t.sees("Show controls");
     for _ in 0..30 {
-        if t.screen().iter().any(|r| r.contains("▎  Show controls")) {
+        if t.screen().iter().any(|r| r.contains("┣   Show controls")) {
             break;
         }
         t.send(b"j");
@@ -4639,16 +4699,15 @@ fn the_status_line_keeps_the_title_as_long_as_it_can() {
     let mut t = paused("title-tty", &[film.to_str().unwrap()], 100, 30);
     t.send(b":0\r");
     let has = |s: &[String], words: &[&str]| words.iter().all(|w| s.last().unwrap().contains(w));
-    t.see("all of it", |s| has(s, &["Tab skip opening", "the-long-way-home"]));
-    // The words of the offer go before a letter of the title does.
-    t.resize(56, 12);
-    t.see("a short offer", |s| {
-        has(s, &["the-long-way-home.mkv   Tab skip"]) && !has(s, &["opening"])
+    t.see("all of it", |s| {
+        has(s, &["Tab skip opening"]) && s[0].contains("the-long-way-home.mkv")
     });
-    t.resize(100, 30);
-    t.send(b"s");
-    t.see("both", |s| has(s, &["the-long-way-home", "No subtitles"]));
-    t.resize(44, 12);
+    // A low window has one row for both. The words of the offer go before a
+    // letter of the title does.
+    t.resize(36, 9);
+    t.see("a short offer", |s| {
+        has(s, &["the-long-way-home.mkv", "Tab skip"]) && !has(s, &["opening"])
+    });
     t.send(b"s");
     t.see("the message", |s| {
         has(s, &["No subtitles"]) && !has(s, &["the-long-way-home"])
@@ -4671,7 +4730,11 @@ fn the_status_line_keeps_the_title_as_long_as_it_can() {
     t.sees("notes.mp4 did not play: unrecognized file format");
     t.resize(70, 12);
     t.see("both", |s| {
-        has(s, &["the-lon", "notes.mp4 did not play"]) && !has(s, &["play:"])
+        has(s, &["notes.mp4 did not play: unrecognized file format"]) && s[0].contains("the-long-way-home")
+    });
+    t.resize(40, 12);
+    t.see("less of it", |s| {
+        has(s, &["notes.mp4 did not play"]) && !has(s, &["play:"])
     });
     // What a panel shows is not taken for its cause.
     t.send(b"e");
@@ -4686,7 +4749,7 @@ fn the_status_line_keeps_the_title_as_long_as_it_can() {
 fn small_captions_leave_less_room_below_themselves() {
     let options = ["--set", "subtitles.scale=0.5", &clip(30)];
     let mut t = paused("half-captions", &options, 100, 30);
-    wait_for_trace(&t.trace, "set sub-pos 98", 1);
+    wait_for_trace(&t.trace, "set sub-pos 91", 1);
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
 }
@@ -4709,19 +4772,22 @@ fn names_in_any_script_fit_the_timeline() {
         assert!(ffmpeg.status().unwrap().success());
         for no_color in ["", "1"] {
             let env = [("NO_COLOR", no_color)];
+            // Under the play head, whatever the name before it is made of.
             let film = args(&[film.to_str().unwrap()]);
             let mut t = Term::spawn(&format!("scripts-{i}-{no_color}"), true, &film, Stdio::null(), &env);
             assert!(t.playing(PATIENCE), "{}", t.stderr());
             t.send(b" ");
             for cols in [60, 100, 101] {
                 t.resize(cols, 30);
-                t.see("the timeline", |s| s[29].contains("PAUSE") && s[28].contains("One"));
-            }
-            // A part without a name leaves the line as it is.
-            t.send(b":15\r");
-            t.see("the play head", |s| s[29].contains("0:15"));
-            if (name.as_str(), no_color) == ("", "1") {
-                t.see("an unbroken line", |s| s[28].starts_with("━━━"));
+                for (at, name) in [("0:15", "One"), ("0:28", name.as_str())] {
+                    t.send(format!(":{at}\r").as_bytes());
+                    t.see("the play head", |s| {
+                        let row = s.iter().position(|r| r.contains('╋'));
+                        // The replay keeps one character of each cell.
+                        let first: String = name.chars().take(1).collect();
+                        row.is_some_and(|i| s[i - 1].contains(&format!("PAUSE  {at}")) && s[i + 1].contains(&first))
+                    });
+                }
             }
             t.send(b"q");
             assert_eq!(t.wait_exit(PATIENCE), Some(0), "{}", t.stderr());
@@ -4755,8 +4821,8 @@ fn captions_stay_readable_in_a_small_window() {
     // 38 units high in a picture of 720: 17 pixels here, and a cell has 20.
     let mut t = paused("small-captions", &[&clip(30)], 57, 16);
     wait_for_trace(&t.trace, "set sub-scale 1.48", 1);
-    // Above the two rows of the controls, less what they leave free themselves.
-    wait_for_trace(&t.trace, "set sub-pos 91", 1);
+    // Above the three rows of the controls, less what they leave free themselves.
+    wait_for_trace(&t.trace, "set sub-pos 85", 1);
     // Three times is the most, for the picture above a panel. What the settings
     // say counts from there, both ways.
     t.send(b"o");
@@ -4825,9 +4891,8 @@ fn the_wheel_reaches_both_ends_of_a_panel() {
 #[test]
 fn narrow_terminals_keep_the_time_and_a_usable_panel() {
     let mut t = paused("narrow", &["--set", "ui.controls=always", &clip(30)], 18, 7);
-    let status = |s: &[String]| s[6].clone();
-    let shown = t.see("the time", |s| status(s).contains(" 0:0"));
-    assert!(status(&shown).chars().count() <= 18);
+    let shown = t.see("the time", |s| s.iter().any(|r| r.contains(" 0:0")));
+    assert!(shown.iter().all(|r| r.chars().count() <= 18));
     t.send(b"o");
     t.sees("Size");
     t.send(b"jj");
@@ -4865,13 +4930,13 @@ fn times_reach_the_last_frame_and_forward_never_goes_back() {
 #[test]
 fn a_drag_lands_where_the_button_is_released() {
     let mut t = paused("release", &[&clip(30)], 42, 12);
-    t.see("the ruler", |s| s[10].contains("Part A"));
-    // Column 32 of 42, 1-based, is cell 31 of 41.
+    t.see("the timeline", |s| s[10].starts_with("  ╋"));
+    // Column 32 of 42, 1-based, is cell 29 of 37.
     t.send(b"\x1b[<0;12;11M\x1b[<32;22;11M\x1b[<0;32;11m");
-    wait_for_trace(&t.trace, "seek 22.683 absolute", 1);
+    wait_for_trace(&t.trace, "seek 23.514 absolute", 1);
     // A release beside the row keeps following the column.
     t.send(b"\x1b[<0;12;11M\x1b[<32;22;11M\x1b[<0;12;4m");
-    wait_for_trace(&t.trace, "seek 8.049 absolute", 1);
+    wait_for_trace(&t.trace, "seek 7.297 absolute", 1);
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
 }
@@ -5103,7 +5168,9 @@ fn the_films_played_before_are_listed_and_play_on() {
     let mut t = Term::spawn("recent-raw", true, &both, Stdio::null(), &env);
     wait_for_trace(&t.trace, "file loaded", 2);
     t.send(b" ");
-    t.see("no length", |s| s[39].contains("live  raw.h264"));
+    t.see("no length", |s| {
+        s.iter().any(|r| r.contains("PAUSE  live")) && s.concat().contains("raw.h264")
+    });
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0), "{}", t.stderr());
     let (list, _) = told(&state, &["-r"]);

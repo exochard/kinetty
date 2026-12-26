@@ -29,6 +29,7 @@ mod thumbs;
 mod timeline;
 mod ui;
 mod watch;
+mod wave;
 
 use std::ffi::OsString;
 use std::io::IsTerminal;

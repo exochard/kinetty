@@ -66,7 +66,7 @@ In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip wi
 
 `:w` saves the frame as a PNG at the film's own size, with the subtitles that are on it.
 
-The mouse works on the timeline: hover to preview a frame, click to seek. Scrolling changes the volume.
+The mouse works on the timeline. Hover, and the line rises into a wave in the colours of the film, with a preview of the frame above it. Click to seek. Scrolling changes the volume.
 
 ## Read the dialogue
 

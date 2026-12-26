@@ -11,7 +11,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 | `render` (`render.rs`) | libmpv's render context | frames to the writer; of the client API it calls only the clock |
 | `tty-writer` (`term.rs`) | every byte written to the terminal | nothing; coalesces frames |
 | `input` (`input.rs`) | reading `/dev/tty` and the resize signal | key, mouse, paste and resize events to main; the terminal's answers to the link |
-| `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures to main |
+| `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures, and the colours of the film, to main |
 | `settings` (`config.rs`) | writes to the settings file | failures to main |
 | `save` (`save.rs`), one for each picture | the file it writes | the end of it to main |
 | `dialogue` (`dialogue.rs`) | reading one subtitle track | its text to main |
@@ -35,11 +35,12 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `cues.rs` parses SRT, WebVTT and ASS into rows with a start and an end. A row's index identifies it until the track changes.
 - `navigation.rs` holds per-file marks, loop points and the filtered cue list. It finds the line spoken at a given time.
 - `timeline.rs` maps media time to terminal columns and tracks jumps and pending seeks.
+- `wave.rs`: the timeline under a cursor. `Wave` holds the height of each cell and moves it on with time; `Colours` holds what is known of the film's colours.
 - `schedule.rs` chooses the next redraw and wake-up deadlines.
 - `watch.rs` saves standalone local playback under the XDG state directory. Caller sessions bypass this store.
 - `recent.rs` prints the films of that store for `kinetty -r`, picks one by number or name, and feeds the shell completions in `completions/`. Titles come out of film files: every reader treats them as text and never lets a shell evaluate one.
 - `app.rs`: the event loop, actions, the command line, mouse handling.
-- `ui.rs`: the ruler, the status line and the panels. An open panel is a split: the picture gets the cells beside or above it. `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
+- `ui.rs`: the controls under the film, its name above it, and the panels. `Place` says where the timeline goes, and all else is laid out from that. An open panel is a split: the picture gets the cells beside or above it. `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
 - `actions.rs`: the action registry used by bindings, help and the config sample.
 - `command.rs`: `:` command parsing, completion and the line editor.
 - `playlist.rs`: standalone playlist snapshots, selection and edits through libmpv.
@@ -49,7 +50,9 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 ## Invariants
 
 - One writer. No other code writes to the terminal while a session runs, so graphics escapes never interleave with text.
-- Text stands on solid cells and never blends into the picture, so it reads the same on a white frame as on a black one. Frames leave mpv unshaded.
+- Text never blends into the picture. Beside it, text stands on the terminal's own background without any paint. Over it, whole rows are painted in that colour, one step off, because Kitty lets a picture show through cells of exactly the default background. Only the crest of the wave stands on bare cells.
+- The controls never move or resize the picture. Only a panel does, and `NO_COLOR`, where cells cannot cover it.
+- The wave costs nothing at rest: redraws at its pace end as soon as every cell has arrived. Its colours are read with 32x18 pictures of key frames, after any preview somebody waits for, and only from local files.
 - The shell keeps its screen until the first picture, which the writer sends in the same write that takes the screen. Text drawn before that waits in the writer. Without a picture the main loop asks for the screen after half a second.
 - The previous frame stays until its replacement is placed: frames alternate between image ids 1 and 2, and the old id is deleted after the new placement.
 - Shared memory is used again only after the terminal has reached a later picture: it reads in order and removes each name as it goes. A lock on every buffer lets the next start sweep what a killed player left.
@@ -62,7 +65,9 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - An item counts as typed when mpv knows no list or folder it came out of, and a saved queue remembers which of its files were. Any other item has to be a file or a network address, and yt-dlp sees only typed pages and what it found on them.
 - `opening::enter` keeps an item to itself, for the player and for previews. It sets mpv's `access-references` and `demuxer` and FFmpeg's format and protocol whitelists, which nested files inherit. An item whose limits cannot be set does not open. The player never reads a list to judge what mpv would make of it.
 - One set of limits holds for all that opens at the same time, so an item opens in two steps. What reaches further than captions may opens alone, and what lies beside it follows in mpv's `on_preloaded` hook. Cover art always waits, because no mpv option names its reader. Other captions and sound open together with the film: mpv compares the tracks with those of the film before to keep the viewer's choice, and does so before that hook.
-- A viewer's own `demuxer-lavf-o` is extended from the text it was set with. mpv drops the quoting from what it hands back.
+- mpv opens the parts of an edit list with its own streams, wherever the list came from, so `stream-lavf-o` holds the same protocols as `demuxer-lavf-o`. No protocol that waits for a sender is among them unless the address of the item itself waits. What a caller adds beside a film may wait only when the film is in one piece, since late parts would open with that permission.
+- For RTSP to a group the server names the port, so only a typed address may use it. `one_to_one` holds the others to UDP and TCP.
+- A viewer's own `demuxer-lavf-o` and `stream-lavf-o` are extended from the text they were set with, because mpv drops the quoting from what it hands back. The limits stand before and after it: one separator too many makes mpv lose the pair that follows.
 - Nothing on the main thread waits for a preview decoder. It ends on its own and is joined when the player closes.
 - A caller's captions open on the mpv event thread. A slow file there costs the main thread nothing, and keys are heard meanwhile.
 - mpv finds the second file of picture captions by cutting four bytes off the whole path. `opening::second` does the same, and only a plain file in the same folder may open.

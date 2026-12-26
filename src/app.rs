@@ -350,6 +350,7 @@ pub struct Ui {
     pub message: Option<Message>,
     pub full_terminal: bool,
     pub layout: Layout,
+    pub wave: crate::wave::Wave,
     pub precision: Option<crate::timeline::Precision>,
     pub thumb_shown: Option<f64>,
     /// The time and size of the preview under the pointer.
@@ -430,6 +431,10 @@ struct Previews {
     /// Told to stop, but not gone yet.
     leaving: Vec<JoinHandle<()>>,
     source: String,
+    /// What the decoder saw of the film's colours, and whether it was asked to
+    /// look at all of it.
+    colours: crate::wave::Colours,
+    surveyed: bool,
     options: Vec<(String, String)>,
     tx: Sender<AppEvent>,
 }
@@ -703,6 +708,8 @@ pub fn run(
         worker: None,
         leaving: Vec::new(),
         source: String::new(),
+        colours: Default::default(),
+        surveyed: false,
         options: options.clone(),
         tx,
     };
@@ -1176,6 +1183,7 @@ impl App {
                 message: None,
                 full_terminal: full,
                 layout: Layout::default(),
+                wave: Default::default(),
                 precision: None,
                 thumb_shown: None,
                 thumb_asked: None,
@@ -1205,6 +1213,8 @@ impl App {
                 worker: None,
                 leaving: Vec::new(),
                 source: String::new(),
+                colours: Default::default(),
+                surveyed: false,
                 options: Vec::new(),
                 tx: mpsc::channel().0,
             },
@@ -1227,6 +1237,11 @@ impl App {
             .map(|s| s.target)
             .or(self.ui.pending_seek.map(|s| s.target))
             .or(self.media.time)
+    }
+
+    /// The colour of the film around a time, as far as it is known.
+    pub fn film_colour(&self, time: f64) -> Option<config::Rgb> {
+        self.previews.colours.at(time, self.media.duration?)
     }
 
     pub fn controls_visible(&self, now: Instant) -> bool {
@@ -1340,6 +1355,7 @@ impl App {
     fn event_loop(&mut self, io: &mut Io<'_>) -> anyhow::Result<()> {
         self.refresh_layout(io);
         let mut schedule = crate::schedule::Schedule::new(Instant::now());
+        let mut pace = Duration::from_millis(30);
         loop {
             // The first picture takes the screen from the shell. When that is
             // slow or there is none to come, the controls do.
@@ -1391,8 +1407,13 @@ impl App {
             } else {
                 self.inspector.hide();
             }
-            if schedule.draw_due(Instant::now()) {
-                self.draw(io)?;
+            if schedule.draw_due(Instant::now(), pace) {
+                let moving = self.draw(io)?;
+                schedule.dirty |= moving;
+                // Smooth where drawing costs nothing, and not at the expense
+                // of the picture on a link.
+                let steps = moving && self.ui.screen.transport == kitty::Transport::SharedMemory;
+                pace = Duration::from_millis(if steps { 16 } else { 30 });
             }
         }
         Ok(())
@@ -1634,7 +1655,7 @@ impl App {
         }
     }
 
-    /// Where a part begins that can be skipped, the status line comes up with
+    /// Where a part begins that can be skipped, the controls come up with
     /// the key for it. Without one a message has the words.
     fn offer_skip(&mut self) -> bool {
         let Some([offer, _]) = ui::skip_offer(self) else {
@@ -1686,7 +1707,7 @@ impl App {
             AppEvent::Engine(e) => self.on_engine(e, io),
             AppEvent::Thumb(t) => {
                 self.show_thumb(t, io);
-                false
+                self.ui.layout.cursor.is_some()
             }
             AppEvent::DialogueRead | AppEvent::NotSaved | AppEvent::PictureSaved => false,
         }
@@ -3226,7 +3247,8 @@ impl App {
         }
         if let Some(mut p) = self.ui.precision {
             let duration = self.media.duration.unwrap_or_default();
-            let cell = crate::timeline::time_at(1, self.ui.size.cols.into(), duration / p.zoom);
+            let width = self.ui.layout.bar.map_or(self.ui.size.cols, |bar| bar.width);
+            let cell = crate::timeline::time_at(1, width.into(), duration / p.zoom);
             self.ui.message = None;
             match k.code {
                 KeyCode::Esc => return self.close_precision(io),
@@ -3949,6 +3971,15 @@ impl App {
                 let dur = self.media.duration.unwrap_or(1.0);
                 let q = (dur / 400.0).max(1.0);
                 let t = self.ui.precision.map_or_else(|| (t / q).round() * q, |p| p.cursor);
+                // The picture on the screen goes when the pointer has left it
+                // behind: it would stand over a time it does not show.
+                let width = f64::from(ui::thumb_size(self).0) / f64::from(self.ui.size.cell_w());
+                let span = self.ui.precision.map_or(dur, |p| p.window(dur).1);
+                let bar = self.ui.layout.bar.map_or(1.0, |bar| f64::from(bar.width));
+                let left = |shown: &mut f64| (*shown - t).abs() / span * bar > width / 2.0;
+                if self.ui.thumb_shown.take_if(left).is_some() {
+                    io.writer.remove_preview();
+                }
                 self.ask_preview(t);
             }
             None => {
@@ -3974,6 +4005,20 @@ impl App {
         let Some(thumbs) = self.preview_worker() else { return };
         thumbs.request(time, size.0, size.1, exact);
         self.ui.thumb_asked = Some((time, size));
+        self.survey();
+    }
+
+    /// Learn the colours of the whole film, once. Over a network it would be
+    /// fetched for it, so there only the previews teach them.
+    fn survey(&mut self) {
+        let p = &mut self.previews;
+        if p.surveyed || !std::path::Path::new(&p.source).is_file() {
+            return;
+        }
+        if let (Some(worker), Some(duration)) = (&p.worker, self.media.duration) {
+            worker.look(crate::wave::moments(duration));
+            p.surveyed = true;
+        }
     }
 
     /// The decoder for the item playing now, started on demand.
@@ -3992,6 +4037,8 @@ impl App {
             let w = Thumbnailer::spawn(path.clone(), options, headers, origin, p.tx.clone()).ok()?;
             self.previews.worker = Some(w);
             self.previews.source = path;
+            self.previews.colours = Default::default();
+            self.previews.surveyed = false;
         }
         self.previews.worker.as_ref()
     }
@@ -4001,6 +4048,7 @@ impl App {
         if t.source != self.previews.source {
             return;
         }
+        self.previews.colours.learn(t.time, t.colour);
         let Some((asked, size)) = self.ui.thumb_asked else {
             return;
         };
@@ -4093,7 +4141,8 @@ impl App {
         }
     }
 
-    fn draw(&mut self, io: &mut Io<'_>) -> anyhow::Result<()> {
+    /// Returns whether the wave on the timeline is still moving.
+    fn draw(&mut self, io: &mut Io<'_>) -> anyhow::Result<bool> {
         let now = Instant::now();
         // A preview belongs to the visible timeline; it goes when that hides.
         if !self.controls_visible(now) || self.ui.prompt.is_some() || !self.ui.menus.is_empty() {
@@ -4116,6 +4165,15 @@ impl App {
                 self.relayout(now);
             }
         }
+        let moves = self.settings.ui.glyphs == config::Glyphs::Unicode && !self.ui.no_color && {
+            let (bar, cursor) = (self.ui.layout.bar, self.ui.layout.cursor);
+            let before = self.ui.wave.at_rest();
+            let moves = self.ui.wave.step(bar.map_or(0, |bar| bar.width.into()), cursor, now);
+            if moves || !before {
+                self.relayout(now);
+            }
+            moves
+        };
         self.fit_captions();
         // Respect explicit placement and authored ASS styling. Move only
         // default text captions, without changing the video viewport.
@@ -4143,7 +4201,7 @@ impl App {
         self.update_target(io);
         let app = &*self;
         io.terminal.draw(|f| ui::draw(f, app, &app.ui.layout))?;
-        Ok(())
+        Ok(moves)
     }
 }
 

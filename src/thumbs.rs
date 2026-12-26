@@ -2,12 +2,14 @@
 //! main picture never waits for them. Only the newest request is kept; a
 //! request that is superseded while decoding is dropped.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::config::Rgb;
 use crate::mpv::{Event, Mpv, RenderContext};
 use crate::opening::{self, Origin};
 
@@ -17,12 +19,19 @@ pub struct Thumb {
     pub time: f64,
     pub width: u32,
     pub height: u32,
+    /// Empty when only the colour was asked for.
     pub pixels: Vec<u8>,
+    pub colour: Rgb,
 }
+
+/// Time, width, height, and whether the very frame is meant.
+type Want = (f64, u32, u32, bool);
 
 #[derive(Default)]
 struct Slot {
-    want: Mutex<Option<(f64, u32, u32, bool)>>,
+    want: Mutex<Option<Want>>,
+    /// Moments whose colour is wanted when no picture is.
+    colours: Mutex<VecDeque<f64>>,
     cond: Condvar,
 }
 
@@ -76,6 +85,14 @@ impl Thumbnailer {
     /// Ask for a picture at `time`, replacing any earlier request.
     pub fn request(&self, time: f64, width: u32, height: u32, exact: bool) {
         *self.slot.want.lock().unwrap_or_else(|e| e.into_inner()) = Some((time, width, height, exact));
+        self.slot.cond.notify_one();
+    }
+
+    /// Look at these moments for their colour, in this order.
+    pub fn look(&self, moments: Vec<f64>) {
+        *self.slot.colours.lock().unwrap_or_else(|e| e.into_inner()) = moments.into();
+        // The worker holds this one from its last look to its sleep.
+        let _want = self.slot.want.lock().unwrap_or_else(|e| e.into_inner());
         self.slot.cond.notify_one();
     }
 
@@ -138,18 +155,23 @@ fn run<T: From<Thumb>>(
     }
     let mut buf = Vec::new();
     while active() {
+        let colours = || slot.colours.lock().unwrap_or_else(|e| e.into_inner());
         let want = {
             let guard = slot.want.lock().unwrap_or_else(|e| e.into_inner());
             let guard = slot
                 .cond
-                .wait_while(guard, |w| w.is_none() && active())
+                .wait_while(guard, |w| w.is_none() && active() && colours().is_empty())
                 .unwrap_or_else(|e| e.into_inner());
             if !active() {
                 return Ok(());
             }
             *guard
         };
-        let Some((time, w, h, exact)) = want else { continue };
+        // A picture somebody waits for goes before the colours.
+        let look = want.is_none().then(|| colours().pop_front()).flatten();
+        let Some((time, w, h, exact)) = want.or(look.map(|time| (time, 32, 18, false))) else {
+            continue;
+        };
         let current = || *slot.want.lock().unwrap_or_else(|e| e.into_inner()) == want;
         let finish = || {
             let mut pending = slot.want.lock().unwrap_or_else(|e| e.into_inner());
@@ -201,9 +223,15 @@ fn run<T: From<Thumb>>(
             }
         }
         if !finish() || !drawn_after {
+            // Later, then: a picture was asked for meanwhile.
+            if let Some(time) = look.filter(|_| !drawn_after && started.elapsed() < Duration::from_secs(3)) {
+                colours().push_front(time);
+            }
             continue;
         }
-        crate::text::trace(&format!("thumbnail {time:.1} {w}x{h}"));
+        if look.is_none() {
+            crate::text::trace(&format!("thumbnail {time:.1} {w}x{h}"));
+        }
         if tx
             .send(
                 Thumb {
@@ -211,7 +239,8 @@ fn run<T: From<Thumb>>(
                     time,
                     width: w,
                     height: h,
-                    pixels: buf.clone(),
+                    pixels: if look.is_none() { buf.clone() } else { Vec::new() },
+                    colour: crate::wave::colour(&buf),
                 }
                 .into(),
             )
