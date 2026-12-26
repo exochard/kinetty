@@ -57,6 +57,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - The controls never move or resize the picture. Only a panel does, a clip being cut, where the film gives way to stills, and `NO_COLOR`, where cells cannot cover it.
 - The wave costs nothing at rest: redraws at its pace end as soon as every cell has arrived. Its colours are read with 32x18 pictures of key frames, after any preview somebody waits for, and only from local files.
 - The stills of a clip lie one step below the film, and their markers are text over them. While a clip is cut the writer holds back pictures of the film, except where the clip plays in the place of an end.
+- A preview goes along with the cursor by its placement alone; the pixels are sent once. A picture under way is finished when another is wanted, for a quarter of a second at most. Otherwise a cursor on the move would never see one.
 - A preview decoder counts only what mpv tells after the answer to its own seek. A seek given up for a newer one still reports its end, and by that the old picture would pass for the new.
 - The core that encodes a clip opens the film with the same `Rules` and `Gate` as the player. It runs at a lower priority, and its file gets its name only when every box of the MP4 is there.
 - mpv's encoder writes the last picture without a length, and players drop it. A filter therefore repeats that picture once, just behind the end: the repeat is lost and the clip has every frame.
