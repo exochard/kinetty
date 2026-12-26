@@ -439,8 +439,9 @@ fn below_4k(property: impl Fn(&str) -> Option<String>) -> Option<bool> {
 
 /// The software renderer draws a picture the way it is stored, though mpv
 /// counts on it to turn one that says it lies on its side. Turn it in a
-/// filter instead. Called before an item plays, and when the renderer changes.
-pub fn turn_for_software(mpv: &Mpv) {
+/// filter instead. Called before an item plays, and when the renderer changes,
+/// with the track that was put aside for that.
+pub fn turn_for_software(mpv: &Mpv, aside: Option<&str>) {
     // The second filter takes back the mark that says the picture lies on its side.
     const LABELS: [&str; 2] = ["@kinetty-turn", "@kinetty-turned"];
     if mpv.property("vf").is_some_and(|vf| vf.contains(LABELS[0])) {
@@ -450,7 +451,10 @@ pub fn turn_for_software(mpv: &Mpv) {
     }
     // Before a track is selected, `vid` is what somebody asked for.
     let id = |name| mpv.property(name)?.parse().ok();
-    let track = id("current-tracks/video/id").or_else(|| id("vid"));
+    let track = aside
+        .and_then(|id| id.parse().ok())
+        .or_else(|| id("current-tracks/video/id"))
+        .or_else(|| id("vid"));
     let turn = match rotation(track, |key| mpv.property(key)) {
         Some(90) => "transpose=clock",
         Some(180) => "hflip,vflip",

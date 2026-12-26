@@ -696,7 +696,6 @@ fn a_refused_save_still_applies_and_the_next_one_replaces_it() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Settings are written beside the interface, so a key returns before the file has changed.
 #[test]
 fn an_edit_to_a_file_the_player_cannot_write_is_read_again() {
     use std::os::unix::fs::PermissionsExt;
@@ -744,11 +743,16 @@ fn an_edit_to_a_file_the_player_cannot_write_is_read_again() {
     t.see("the panel closed", |s| !s.iter().any(|r| r.contains("Subtitles")));
     t.send(b":so\r");
     wait_for_trace(&t.trace, "set sub-scale 2.0", 1);
+    // The theme that was not saved gives way to one written by hand.
+    write("[subtitles]\nscale = 2.0\n[theme]\nname = \"by hand\"\n");
+    t.send(b":so\r");
+    wait_for_trace(&t.trace, "say No theme named \"by hand\"", 1);
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Settings are written beside the interface, so a key returns before the file has changed.
 fn becomes(file: &Path, want: &str) {
     let start = Instant::now();
     while std::fs::read_to_string(file).unwrap() != want && start.elapsed() < Duration::from_secs(5) {
@@ -1402,17 +1406,31 @@ fn a_silent_film_goes_on_where_it_was_when_the_gpu_stops_drawing() {
 
     // A caller hears of a mark set before the renderer changed.
     let (path, result) = manifest(&dir, &film, "", None);
+    let paused = dir.join("paused");
+    std::fs::create_dir_all(paused.join("kinetty")).unwrap();
+    std::fs::write(
+        paused.join("kinetty/config.toml"),
+        "[engine.options]\npause = \"yes\"\n",
+    )
+    .unwrap();
     let mut t = Term::spawn(
         "silent-session",
         true,
         &["--session", path.to_str().unwrap()],
         Stdio::null(),
-        &[("KINETTY_FAIL_GPU", "50")],
+        // A paused film draws nothing, so the mark comes first.
+        &[
+            ("KINETTY_FAIL_GPU", "50"),
+            ("XDG_CONFIG_HOME", paused.to_str().unwrap()),
+        ],
     );
     assert!(t.playing(wait));
     t.send(b"Mb");
     wait_for_trace(&t.trace, "say Mark b", 1);
+    t.send(b" ");
     assert!(gpu_failed(&t));
+    let log = std::fs::read_to_string(&t.trace).unwrap();
+    assert!(log.find("say Mark b") < log.find("GPU rendering failed"), "{log}");
     std::thread::sleep(Duration::from_millis(500));
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
@@ -1443,25 +1461,59 @@ fn a_film_on_standard_input_outlives_the_gpu() {
 }
 
 #[test]
-fn only_the_players_own_choice_of_decoder_changes_with_the_renderer() {
-    let clip = clip(30);
-    let sound = ["--set", "engine.options.ao=null"];
-    for (name, decoder, changes) in [("own-hwdec", None, true), ("user-hwdec", Some("no"), false)] {
-        let chosen = decoder.map(|d| format!("engine.options.hwdec={d}"));
-        let mut all = sound.to_vec();
-        all.extend(chosen.iter().flat_map(|c| ["--set", c]));
-        all.push(&clip);
-        let mut t = Term::spawn(name, true, &all, Stdio::null(), &[("KINETTY_FAIL_GPU", "10")]);
-        assert!(t.playing(Duration::from_secs(5)));
+fn a_live_stream_keeps_its_sound_when_the_gpu_stops_drawing() {
+    let dir = scratch("live");
+    let made = |args: &[&str], to: &Path| {
+        let made = Command::new("ffmpeg").args(["-v", "error"]).args(args).arg(to).status();
+        assert!(made.unwrap().success());
+    };
+    // A key frame every two seconds, as on the air.
+    let (film, turned, both) = (dir.join("live.mp4"), dir.join("turned.mp4"), dir.join("both.mkv"));
+    let inputs = [
+        "testsrc2=size=320x180:rate=25:duration=20",
+        "sine=frequency=440:duration=20",
+    ];
+    let mut flat = vec!["-f", "lavfi", "-i", inputs[0], "-f", "lavfi", "-i", inputs[1]];
+    flat.extend(["-c:v", "mpeg4", "-g", "50", "-c:a", "aac"]);
+    made(&flat, &film);
+    let film = film.to_str().unwrap();
+    made(&["-display_rotation", "90", "-i", film, "-c", "copy"], &turned);
+    let turned = turned.to_str().unwrap();
+    made(
+        &["-i", film, "-i", turned, "-map", "0", "-map", "1:v", "-c", "copy"],
+        &both,
+    );
+    let wait = Duration::from_secs(8);
+    // The second picture of the last one lies on its side.
+    for (name, media, track) in [("live-flat", film, "1"), ("live-turned", both.to_str().unwrap(), "2")] {
+        let log = dir.join(format!("{name}.log"));
+        // It comes no faster than it plays, and has no end yet.
+        let script = format!(
+            "exec \"$0\" \"$@\" < <(exec ffmpeg -v error -re -i '{media}' -map 0 -c copy -f matroska -live 1 - 2>/dev/null)"
+        );
+        let env = [(SHELL_JOB, &*script), ("KINETTY_FAIL_GPU", "60")];
+        let kept = format!("engine.options.log-file={:?}", log.to_str().unwrap());
+        let chosen = format!("engine.options.vid={track:?}");
+        let all = args(&["--set", &kept, "--set", &chosen, "-"]);
+        let mut t = Term::spawn(name, true, &all, Stdio::null(), &env);
         if !gpu_failed(&t) {
             return;
         }
-        wait_for_trace(&t.trace, "set vo libmpv", 1);
-        let log = std::fs::read_to_string(&t.trace).unwrap();
-        assert_eq!(log.contains("set hwdec auto-copy"), changes, "{name}: {log}");
+        wait_for_trace(&t.trace, &format!("set file-local-options/vid {track}"), 1);
+        more_pictures(&t, 10);
         t.send(b"q");
-        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+        assert_eq!(t.wait_exit(wait), Some(0));
+        let trace = std::fs::read_to_string(&t.trace).unwrap();
+        assert_eq!(trace.contains("turned by a filter"), name == "live-turned", "{trace}");
+        let said = std::fs::read_to_string(&log).unwrap();
+        let since = &said[said
+            .find("name=\"file-local-options/vid\", value=\"no\"")
+            .expect("put aside")..];
+        assert!(!since.contains("Enter buffering"), "{name}: the sound waited");
+        // Another decoder in the middle of a seek takes it back.
+        assert!(!since.contains("name=\"hwdec\""), "{name}: a new decoder");
     }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -3027,31 +3079,41 @@ fn a_caller_that_names_standard_input_does_not_get_the_keyboard() {
 #[test]
 fn a_callers_filters_are_left_out_and_the_viewer_is_told() {
     let dir = scratch("filters");
-    let (session, result) = manifest(&dir, &clip(30), "", None);
-    let text = std::fs::read_to_string(&session).unwrap();
-    // Either filter would fail loudly if mpv ever saw it.
-    let text = text.replace(
-        r#""hwdec":"no""#,
-        r#""hwdec":"no","vf":"vapoursynth=/x.py","af":"nonsense""#,
-    );
-    std::fs::write(&session, text).unwrap();
-    let mut t = Term::spawn(
-        "filters-tty",
-        true,
-        &["--session", session.to_str().unwrap()],
-        Stdio::null(),
-        &[],
-    );
-    let wait = Duration::from_secs(5);
-    assert!(t.wait_for("Left out from the caller: af, vf", wait));
-    assert!(t.playing(wait));
-    t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    let ended = std::fs::read_to_string(result).unwrap();
-    assert!(
-        ended.contains(r#""reason":"quit""#) && !ended.contains("error"),
-        "{ended}"
-    );
+    std::fs::write(dir.join("broken.srt"), [0; 3000]).unwrap();
+    let broken = dir.join("broken.srt").display().to_string();
+    let captions = serde_json::json!([
+        {"path": broken, "title": "First"},
+        {"path": broken, "lang": "it"},
+        {"path": dir.join("gone.srt")},
+    ]);
+    let captions = format!(r#","sub_files":{captions}"#);
+    for (extra, told) in [
+        ("", "Left out from the caller: af, vf"),
+        (
+            &*captions,
+            "Captions not opened: gone.srt, First, it. Left out from the caller: af, vf",
+        ),
+    ] {
+        let (session, result) = manifest(&dir, &clip(30), extra, None);
+        let text = std::fs::read_to_string(&session).unwrap();
+        // Either filter would fail loudly if mpv ever saw it.
+        let text = text.replace(
+            r#""hwdec":"no""#,
+            r#""hwdec":"no","vf":"vapoursynth=/x.py","af":"nonsense""#,
+        );
+        std::fs::write(&session, text).unwrap();
+        let session = ["--session", session.to_str().unwrap()];
+        let mut t = Term::spawn("filters-tty", true, &session, Stdio::null(), &[]);
+        let wait = Duration::from_secs(5);
+        assert!(t.wait_for(told, wait), "{}", std::fs::read_to_string(&t.trace).unwrap());
+        assert!(t.playing(wait));
+        t.send(b"q");
+        assert_eq!(t.wait_exit(wait), Some(0));
+        let ended = std::fs::read_to_string(result).unwrap();
+        assert!(ended.contains(r#""reason":"quit""#), "{ended}");
+        assert_eq!(ended.contains("error"), !extra.is_empty(), "{ended}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

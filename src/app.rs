@@ -140,8 +140,10 @@ pub struct Context {
     pub stream_bps: Option<u64>,
     pub result: Option<PathBuf>,
     pub options: Vec<(String, String)>,
-    /// Options of the caller's the player leaves out.
+    /// Options and sound of the caller's the player leaves out.
     pub ignored: Vec<String>,
+    /// Captions of the caller's that did not open.
+    pub unopened: Vec<String>,
     pub sharpen: Option<f64>,
     pub events: Events,
 }
@@ -172,6 +174,7 @@ impl Context {
             result: None,
             options: Vec::new(),
             ignored: Vec::new(),
+            unopened: Vec::new(),
             sharpen: None,
             events: Events::connect(None).expect("no socket means no failure"),
         }
@@ -179,13 +182,27 @@ impl Context {
 
     pub fn from_manifest(mut m: Manifest) -> Result<Self, String> {
         // These open beside the video, past the check its own address gets.
-        let count = m.audio_files.len() + m.sub_files.len();
-        m.audio_files = m.audio_files.iter().filter_map(|a| opening::track(a)).collect();
-        m.sub_files
-            .retain_mut(|s| opening::track(&s.path).map(|path| s.path = path).is_some());
-        if m.audio_files.len() + m.sub_files.len() < count {
-            m.ignored.push("a track that is not a file".into());
-        }
+        m.audio_files.retain_mut(|sound| match opening::track(sound) {
+            Some(path) => {
+                *sound = path;
+                true
+            }
+            None => {
+                m.ignored.push(crate::text::address_name(sound));
+                false
+            }
+        });
+        let mut unopened = Vec::new();
+        m.sub_files.retain_mut(|captions| match opening::track(&captions.path) {
+            Some(path) => {
+                captions.path = path;
+                true
+            }
+            None => {
+                unopened.push(captions_name(captions));
+                false
+            }
+        });
         let events = Events::connect(m.events.as_deref())?;
         Ok(Context {
             sources: vec![m.source],
@@ -226,6 +243,7 @@ impl Context {
             result: Some(m.result),
             options: m.options.into_iter().collect(),
             ignored: m.ignored,
+            unopened,
             sharpen: m.sharpen,
             events,
         })
@@ -331,6 +349,8 @@ pub struct App {
     pub overrides: Vec<String>,
     /// The `--set` values given at launch, which the player never saves over.
     launch_overrides: Vec<String>,
+    /// The theme the file named when another one could not be saved there.
+    theme_in_file: Option<Option<String>>,
     pub media: Media,
     pub ui: Ui,
     pub ctx: Context,
@@ -355,10 +375,10 @@ pub struct App {
     reported_failure: Option<String>,
     /// The picture is drawn by the GPU, as last seen, and the video track.
     on_gpu: bool,
-    /// The player chose to decode on the GPU, and may take that back.
-    decodes_on_gpu: bool,
     /// The GPU renderer is gone and the software one not there yet.
     between_renderers: bool,
+    /// The video track to choose again when it is there.
+    aside: Option<String>,
     dialogue: Option<crate::dialogue::Load>,
 }
 
@@ -388,6 +408,8 @@ struct Last {
     outcome: Outcome,
     /// The local history, and the marks the item opened with.
     store: Option<(crate::watch::Store, BTreeMap<char, f64>)>,
+    /// What is still being saved while the player closes.
+    unsaved: Vec<&'static str>,
 }
 
 impl Default for Last {
@@ -395,6 +417,7 @@ impl Default for Last {
         Last {
             outcome: Outcome::unplayed(EndKind::Cancelled, None),
             store: None,
+            unsaved: Vec::new(),
         }
     }
 }
@@ -410,6 +433,12 @@ impl Last {
             let _ = crate::session::write_result(path, outcome);
         } else if let Some(e) = outcome.error.as_ref().filter(|_| outcome.reason == EndKind::Error) {
             crate::text::complain(e);
+        }
+        if !self.unsaved.is_empty() {
+            crate::text::complain(&format!(
+                "closing took too long; not saved: {}",
+                self.unsaved.join(", ")
+            ));
         }
         outcome.exit_code().into()
     }
@@ -560,8 +589,8 @@ pub fn run(
             .skip(crate::engine::base_options().len())
             .any(|(k, _)| k == name || name == "vf" && k.starts_with("vf-"))
     };
-    let decodes_on_gpu = renderer.stats.gpu.load(Ordering::SeqCst) && !chosen("hwdec") && !chosen("vf");
-    if decodes_on_gpu {
+    // Should the software renderer take over, mpv passes to the copying decoders.
+    if renderer.stats.gpu.load(Ordering::SeqCst) && !chosen("hwdec") && !chosen("vf") {
         let _ = mpv.command(&["set", "hwdec", "auto-safe,auto-copy"]);
     }
     // Keep the shader available for mpv to reopen after a renderer reset.
@@ -609,7 +638,6 @@ pub fn run(
     };
     app.rules = rules;
     app.last = last.clone();
-    app.decodes_on_gpu = decodes_on_gpu;
     app.config_file = config_file;
     app.profile_arg = profile_arg;
     app.launch_overrides = overrides.clone();
@@ -625,12 +653,7 @@ pub fn run(
         )?);
     }
 
-    let left_out = Some(app.ctx.ignored.join(", ")).filter(|names| !names.is_empty());
-    let notes = [
-        app.no_theme(),
-        left_out.map(|names| format!("Left out from the caller: {names}")),
-    ];
-    let notes: Vec<String> = notes.into_iter().flatten().collect();
+    let notes: Vec<String> = [app.no_theme(), app.unused()].into_iter().flatten().collect();
     if !notes.is_empty() {
         app.say(Tone::Info, notes.join(". "));
     }
@@ -669,9 +692,17 @@ pub fn run(
     });
     // From here on mpv has to answer. The place needs only the disk, however
     // slow that is.
+    let (queue, setting) = ("the queue", "the last change of a setting");
+    let mut unsaved: Vec<&'static str> = app.ctx.store.iter().map(|_| queue).collect();
+    unsaved.extend((!app.unconfirmed.is_empty()).then_some(setting));
     *last.lock().unwrap_or_else(|e| e.into_inner()) = Last {
         outcome: outcome.clone(),
         store: None,
+        unsaved,
+    };
+    let saved_now = |what: &str| {
+        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        last.unsaved.retain(|name| *name != what);
     };
     rescue.closing();
     // mpv discards the active index on stop, so the queue is copied first.
@@ -679,8 +710,9 @@ pub fn run(
         if app.media.loaded {
             store.snapshot(&app.engine, &app.rules);
         }
-        let queue = store.save_queue();
-        saved = saved.map(|place| place.and(queue));
+        let written = store.save_queue();
+        saved_now(queue);
+        saved = saved.map(|place| place.and(written));
     }
     let _ = app.engine.command(&["stop"]);
 
@@ -692,6 +724,7 @@ pub fn run(
     }
     let unsaved = app.saver.take().map(|saver| {
         saver.flush();
+        saved_now(setting);
         saver.written()
     });
     renderer.shutdown();
@@ -894,6 +927,14 @@ pub fn key_name(k: &KeyEvent) -> Option<String> {
     Some(name)
 }
 
+fn captions_name(captions: &crate::session::SubFile) -> String {
+    let names = [&captions.title, &captions.lang];
+    match names.into_iter().find(|name| !name.is_empty()) {
+        Some(name) => crate::text::clean(name),
+        None => crate::text::address_name(&captions.path),
+    }
+}
+
 fn theme_override(name: &str) -> String {
     format!("theme.name={}", toml::Value::String(name.into()))
 }
@@ -974,6 +1015,7 @@ impl App {
             profile_arg: None,
             overrides: Vec::new(),
             launch_overrides: Vec::new(),
+            theme_in_file: None,
             media: Media {
                 volume: 100.0,
                 speed: 1.0,
@@ -1031,8 +1073,8 @@ impl App {
             rules: Rules::default(),
             last: Arc::default(),
             on_gpu,
-            decodes_on_gpu: false,
             between_renderers: false,
+            aside: None,
             dialogue: None,
         }
     }
@@ -1249,10 +1291,8 @@ impl App {
         }
         if self.on_gpu && self.renderer_stats.gpu_failed.load(Ordering::SeqCst) {
             self.on_gpu = false;
-            // mpv drops the picture of an item that loses its renderer, and
-            // with it a film without sound. This output needs none.
-            self.set_now("vo", "null");
             self.between_renderers = true;
+            self.leave_renderer();
             self.renderer_stats.released.store(true, Ordering::SeqCst);
         }
         if self.between_renderers && !self.renderer_stats.gpu.load(Ordering::SeqCst) {
@@ -1307,20 +1347,58 @@ impl App {
             let last = Last {
                 outcome: self.outcome(),
                 store: self.ctx.store.clone().map(|store| (store, self.nav.marks.clone())),
+                unsaved: Vec::new(),
             };
             *self.last.lock().unwrap_or_else(|e| e.into_inner()) = last;
         }
         dirty
     }
 
+    /// Take mpv off a renderer that is about to go.
+    fn leave_renderer(&mut self) {
+        // With another output mpv seeks to where the film is. In a live
+        // stream it cannot, and the sound would wait with the picture for the
+        // next key frame. Sound that is running carries the item without it.
+        if !self.can_go_back() && self.engine.property("audio-pts").is_some() {
+            self.aside = self.engine.property("current-tracks/video/id");
+        }
+        if self.aside.is_some() {
+            self.set_now("file-local-options/vid", "no");
+        }
+        // mpv drops the picture of an item that loses its renderer, and with
+        // it a film without sound. This output needs none.
+        self.set_now("vo", "null");
+    }
+
+    /// Whether mpv can seek to where the film is: in the file, or in what it
+    /// keeps of a stream. Whoever takes the picture away loses the latter.
+    fn can_go_back(&self) -> bool {
+        if self.engine.property("seekable").as_deref() == Some("yes") {
+            return true;
+        }
+        let read = |name| serde_json::from_str::<serde_json::Value>(&self.engine.property(name)?).ok();
+        let now = read("time-pos").and_then(|t| t.as_f64());
+        let kept = read("demuxer-cache-state");
+        let Some((now, kept)) = now.zip(kept) else {
+            return false;
+        };
+        let ranges = kept["seekable-ranges"].as_array();
+        let holds = |r: &serde_json::Value| {
+            let edge = |name: &str| r[name].as_f64();
+            // It plays on until both changes are made.
+            edge("start") <= Some(now) && edge("end") >= Some(now + 1.0)
+        };
+        ranges.is_some_and(|ranges| ranges.iter().any(holds))
+    }
+
     /// Bring the picture to the renderer that took over.
     fn show_in_software(&mut self) {
-        // It cannot read the GPU's memory.
-        if self.decodes_on_gpu {
-            self.set_now("hwdec", "auto-copy");
-        }
-        crate::engine::turn_for_software(&self.engine);
+        let aside = self.aside.take();
+        crate::engine::turn_for_software(&self.engine, aside.as_deref());
         self.set_now("vo", "libmpv");
+        if let Some(track) = aside {
+            self.set_now("file-local-options/vid", &track);
+        }
     }
 
     /// Set a property and wait until mpv has it.
@@ -1483,7 +1561,7 @@ impl App {
                         .command(&["set", "file-local-options/start", &format!("{at:.3}")]);
                 }
                 if !self.on_gpu {
-                    crate::engine::turn_for_software(&self.engine);
+                    crate::engine::turn_for_software(&self.engine, None);
                 }
                 self.open_captions(&opening);
                 self.engine.continue_hook(hook);
@@ -1494,6 +1572,7 @@ impl App {
                 false
             }
             EngineEvent::Starting => {
+                self.aside = None;
                 self.media.opening = true;
                 true
             }
@@ -1604,7 +1683,9 @@ impl App {
                 true
             }
             EngineEvent::Log(line) => {
-                if line.contains("error") {
+                // A live stream says so when its renderer changes, and goes on.
+                let refused_seek = ["Cannot seek in this stream", "--force-seekable"];
+                if line.contains("error") && !refused_seek.iter().any(|s| line.contains(s)) {
                     self.last_error = Some(crate::text::redact(&line));
                 }
                 false
@@ -1655,17 +1736,32 @@ impl App {
                 let mode = if primary && i == 0 { "select" } else { "auto" };
                 let mut args = vec!["sub-add".to_string(), s.path.clone(), mode.into()];
                 let title = if s.title.is_empty() { &s.lang } else { &s.title };
-                if title.is_empty() {
-                    return (crate::text::clean(&crate::text::address_name(&s.path)), args);
+                if !title.is_empty() {
+                    args.extend([title.clone(), s.lang.clone()]);
                 }
-                args.extend([title.clone(), s.lang.clone()]);
-                (crate::text::clean(title), args)
+                (captions_name(s), args)
             })
             .collect()
     }
 
     fn captions_failed(&mut self, name: &str) {
-        self.say(Tone::Error, format!("Captions not opened: {name}"));
+        if !self.ctx.unopened.iter().any(|n| n == name) {
+            self.ctx.unopened.push(name.into());
+        }
+        if let Some(names) = self.unused() {
+            self.say(Tone::Error, names);
+        }
+    }
+
+    /// What the caller sent and the player does not use.
+    fn unused(&self) -> Option<String> {
+        let list = |what: &str, names: &[String]| (!names.is_empty()).then(|| format!("{what}: {}", names.join(", ")));
+        let lists = [
+            list("Captions not opened", &self.ctx.unopened),
+            list("Left out from the caller", &self.ctx.ignored),
+        ];
+        let lists: Vec<String> = lists.into_iter().flatten().collect();
+        (!lists.is_empty()).then(|| lists.join(". "))
     }
 
     fn send_cmd(&mut self, args: &[&str]) -> Option<u64> {
@@ -2078,7 +2174,7 @@ impl App {
         s.origins.get(key).filter(|o| o.starts_with("profile ")).cloned()
     }
 
-    /// Write the current value of a setting to the settings file. False means
+    /// Write the current value of a setting to the settings file. `None` means
     /// it lasts for this run: a caller session, or a value a profile or the
     /// command line decides. A write that fails is reported by `check_saved`.
     fn save(&mut self, key: &'static str) -> Option<u64> {
@@ -2113,6 +2209,7 @@ impl App {
             if key == "theme.name" {
                 let name = self.settings.theme.name.as_deref().unwrap_or("default");
                 self.overrides.push(theme_override(name));
+                self.theme_in_file = Some(self.saved_theme());
             }
             self.say(Tone::Error, format!("Not saved: {e}"));
         }
@@ -2125,6 +2222,11 @@ impl App {
             let apply = Box::new(move |s: &mut Settings| *field(s) = now);
             self.unconfirmed.push(Unconfirmed { key, id, apply });
         }
+    }
+
+    fn saved_theme(&self) -> Option<String> {
+        let own = config::load(self.profile_arg.as_deref(), &[], self.config_file.as_deref());
+        own.ok()?.theme.name
     }
 
     fn theme_choice(&self, index: usize) -> Result<(config::Theme, Vec<String>), String> {
@@ -2724,6 +2826,11 @@ impl App {
             saver.flush();
         }
         let unsaved = self.check_saved();
+        // One the file did not take stays until somebody writes another there.
+        if self.theme_in_file.is_some() && self.theme_in_file != Some(self.saved_theme()) {
+            self.theme_in_file = None;
+            self.overrides.retain(|o| !o.starts_with("theme.name="));
+        }
         match config::load(profile.as_deref(), &self.overrides, self.config_file.as_deref()) {
             Ok(mut s) => {
                 let engine_changed = s.engine != self.settings.engine;

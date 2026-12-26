@@ -129,7 +129,7 @@ fn run<T: From<Thumb>>(
             }
             Event::NotOpened(id) => mpv.continue_hook(id),
             Event::Preloaded(id) => {
-                crate::engine::turn_for_software(&mpv);
+                crate::engine::turn_for_software(&mpv, None);
                 mpv.continue_hook(id);
             }
             Event::EndFile(_) | Event::Shutdown => return Ok(()),
