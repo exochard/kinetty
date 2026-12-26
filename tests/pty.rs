@@ -2748,7 +2748,7 @@ fn a_caller_reaches_nothing_through_a_file_or_a_server() {
         let session = ["--session", session.to_str().unwrap()];
         let mut t = Term::spawn(&format!("caller-tracks-{i}"), true, &session, Stdio::null(), &[]);
         assert!(t.playing(wait), "{source}");
-        wait_for_trace(&t.trace, "say Captions not opened: x.edl", 1);
+        wait_for_trace(&t.trace, "say Tracks not opened: x.edl", 1);
         t.send(b"q");
         assert_eq!(t.wait_exit(wait), Some(0));
         assert!(pipe.untouched(), "a track beside {source} read the pipe");
@@ -2823,6 +2823,18 @@ fn a_folder_opens_nothing_under_the_names_of_a_disc() {
         plays(&args(&[folder]), disc);
         plays(&session, disc);
     }
+    // Behind mpv the name of an image leads to the same names in any case.
+    let image = dir.join("disc.iso");
+    linked(&image, "video_ts/video_ts.ifo");
+    let mut t = Term::spawn(
+        "disc-image",
+        true,
+        &args(&[image.to_str().unwrap()]),
+        Stdio::null(),
+        &[],
+    );
+    assert_eq!(t.wait_exit(wait), Some(1));
+    assert!(pipe.untouched(), "the image read the pipe");
     for dir in [dir, other] {
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2919,7 +2931,7 @@ fn an_index_of_pictures_does_not_lead_to_a_pipe() {
     let session = ["--session", session.to_str().unwrap()];
     let mut t = Term::spawn("index-caller", true, &session, Stdio::null(), &[]);
     assert!(t.playing(wait));
-    wait_for_trace(&t.trace, "say Captions not opened: c", 1);
+    wait_for_trace(&t.trace, "say Tracks not opened: c", 1);
     t.send(b"q");
     assert_eq!(t.wait_exit(wait), Some(0));
     assert!(pipe.untouched(), "the caller's captions read the pipe");
@@ -3139,6 +3151,103 @@ fn a_callers_tracks_do_not_share_the_limits_of_the_film() {
         t.sees(shows);
         t.send(b"q");
         assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_callers_track_does_not_lend_its_reach_to_another() {
+    let dir = scratch("lent");
+    let (film, web) = (dir.join("film.mkv"), scratch("lent-web"));
+    std::fs::copy(clip(30), &film).unwrap();
+    std::fs::copy(clip(30), web.join("film.mkv")).unwrap();
+    ffmpeg(
+        &["-f", "lavfi", "-i", "sine=duration=30", "-c:a", "flac"],
+        &dir.join("own.mka"),
+    );
+    let (base, _) = serve(web.clone());
+    // Asked by a list on this machine, nobody should come here.
+    let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
+    let list = format!(
+        r#"<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"
+        mediaPresentationDuration="PT4S" minBufferTime="PT1S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+        <Period><AdaptationSet mimeType="video/mp2t"><Representation id="1" bandwidth="1" codecs="avc1.42c00d"
+        width="320" height="180"><BaseURL>http://{}/part.ts</BaseURL></Representation></AdaptationSet></Period></MPD>"#,
+        elsewhere.local_addr().unwrap()
+    );
+    let disguised = dir.join("disguised.ts");
+    std::fs::write(&disguised, list).unwrap();
+    let (film, disguised, own) = (film.to_str().unwrap(), disguised.to_str().unwrap(), dir.join("own.mka"));
+    let far = format!("{base}/film.mkv");
+    let wait = Duration::from_secs(8);
+    for (i, (source, sound, says)) in [
+        (&*far, disguised, Some("say Tracks not opened: disguised.ts")),
+        (disguised, &*far, None),
+        (film, disguised, None),
+        (&*far, own.to_str().unwrap(), Some("audio-add")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let extra = format!(r#","audio_files":["{sound}"]"#);
+        let (session, _) = manifest(&dir, source, &extra, None);
+        let session = ["--session", session.to_str().unwrap()];
+        let mut t = Term::spawn(&format!("lent-tty-{i}"), true, &session, Stdio::null(), &[]);
+        let plays = source != disguised;
+        if plays {
+            assert!(t.playing(wait), "{source} with {sound}");
+        }
+        if let Some(says) = says {
+            wait_for_trace(&t.trace, says, 1);
+        }
+        if sound.ends_with("own.mka") {
+            t.send(b" t");
+            // The caller's sound is the one that plays, not the film's own.
+            t.see("the caller's sound", |s| s.iter().any(|r| r.contains("* own.mka")));
+        }
+        if plays {
+            std::thread::sleep(Duration::from_millis(300));
+            t.send(b"q");
+        }
+        assert_eq!(t.wait_exit(wait), Some(i32::from(!plays)), "{source} with {sound}");
+        let came = elsewhere.accept();
+        assert!(came.is_err(), "{source} with {sound} went to another server");
+    }
+    for dir in [dir, web] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn a_film_that_claims_an_absurd_shape_ends_nothing() {
+    let dir = scratch("absurd");
+    let wait = Duration::from_secs(8);
+    for (name, size, pixel) in [("wide", "480x2160", "32767/1"), ("tall", "16x4096", "1/32767")] {
+        let film = dir.join(format!("{name}.mov"));
+        let source = format!("testsrc2=size={size}:rate=10:duration=20,setsar={pixel}");
+        ffmpeg(&["-f", "lavfi", "-i", &source, "-c:v", "mjpeg"], &film);
+        let film = film.to_str().unwrap();
+        let mut t = Term::spawn(&format!("absurd-{name}"), true, &args(&[film]), Stdio::null(), &[]);
+        wait_for_trace(&t.trace, "file loaded", 1);
+        t.send(b" ");
+        t.sees("PAUSE");
+        // The pointer comes to rest on the timeline.
+        t.send(b"\x1b[<35;42;39M");
+        wait_for_trace(&t.trace, "thumbnail ", 1);
+        let shot = dir.join(name);
+        t.send(format!(":w {}\r", shot.display()).as_bytes());
+        wait_for_trace(&t.trace, "say Saved", 1);
+        let png = std::fs::read(shot.with_extension("png")).unwrap();
+        let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+        assert!(
+            (1..=16384).contains(&side(16)) && (1..=16384).contains(&side(20)),
+            "{} {}",
+            side(16),
+            side(20)
+        );
+        t.send(b"q");
+        assert_eq!(t.wait_exit(wait), Some(0), "{name}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -3569,7 +3678,7 @@ fn a_callers_filters_are_left_out_and_the_viewer_is_told() {
         ("", "Left out from the caller: af, vf"),
         (
             &*captions,
-            "Captions not opened: gone.srt, First, it. Left out from the caller: af, vf",
+            "Tracks not opened: gone.srt, First, it. Left out from the caller: af, vf",
         ),
     ] {
         let (session, result) = manifest(&dir, &clip(30), extra, None);

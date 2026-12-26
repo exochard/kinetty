@@ -281,9 +281,16 @@ fn render_loop(
         }
         // It may take a frame that was waiting, so the screen is drawn again.
         while started && let Ok(Still { size: (w, h), answer }) = stills.try_recv() {
-            let mut pixels = vec![0; w as usize * h as usize * 4];
-            let drawn = ctx.render(w, h, w as usize * 4, &mut pixels);
-            let _ = answer.send(drawn.map(|()| pixels).map_err(|e| e.to_string()));
+            let len = w as usize * h as usize * 4;
+            let mut pixels = Vec::new();
+            let drawn = match pixels.try_reserve_exact(len) {
+                Ok(()) => {
+                    pixels.resize(len, 0);
+                    ctx.render(w, h, w as usize * 4, &mut pixels).map_err(|e| e.to_string())
+                }
+                Err(_) => Err("out of memory".into()),
+            };
+            let _ = answer.send(drawn.map(|()| pixels));
             seen_gen = 0;
             signal.notify();
         }
@@ -418,6 +425,21 @@ enum Fault {
     Render(String),
 }
 
+/// The size of a saved picture. A file can claim any shape for its pixels, so
+/// that a few bytes ask for more memory than there is.
+pub fn still_size(width: f64, height: f64) -> (u32, u32) {
+    const SIDE: f64 = 16384.0;
+    // Twice what an 8K film has.
+    const PIXELS: f64 = 66e6;
+    let (width, height) = (width.max(1.0), height.max(1.0));
+    let fits = (SIDE / width)
+        .min(SIDE / height)
+        .min((PIXELS / width / height).sqrt())
+        .min(1.0);
+    let side = |v: f64| (v * fits).round().max(1.0) as u32;
+    (side(width), side(height))
+}
+
 /// Debug builds fail the GPU renderer after the pictures `KINETTY_FAIL_GPU`
 /// names, so a test can watch the software one take over.
 fn fault(ctx: &RenderContext, stats: &Stats) -> Option<String> {
@@ -474,6 +496,23 @@ mod tests {
             };
             check(cols, 11, margins.left, shape.width, margins.right, 7, 7 + 1066);
             check(rows, 23, margins.top, shape.height, margins.bottom, 5, 5 + 600);
+        }
+    }
+
+    #[test]
+    fn a_saved_picture_has_the_size_of_the_film_within_reason() {
+        for size in [(1920, 1080), (7680, 4320), (1, 1), (16384, 1)] {
+            assert_eq!(still_size(size.0.into(), size.1.into()), size);
+        }
+        for size in [
+            (15_728_160.0, 2160.0),
+            (16.0, 268_427_264.0),
+            (1e9, 1e9),
+            (0.0, f64::NAN),
+        ] {
+            let (w, h) = still_size(size.0, size.1);
+            assert!((1..=16384).contains(&w) && (1..=16384).contains(&h), "{w}x{h}");
+            assert!(u64::from(w) * u64::from(h) <= 67_000_000, "{w}x{h}");
         }
     }
 

@@ -25,12 +25,16 @@ pub fn target(typed: &str, film: &str, time: f64, over: bool) -> Result<PathBuf,
         }
         None => to_path(typed),
     };
+    let shown = |path: &Path| clean(&path.to_string_lossy());
+    let picture = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if picture && path.is_symlink() && path.is_dir() {
+        return Err(format!("{} leads to a folder", shown(&path)));
+    }
     let path = if typed.is_empty() || typed.ends_with('/') || path.is_dir() {
         path.join(name(film, time))
     } else {
         named(path)?
     };
-    let shown = |path: &Path| clean(&path.to_string_lossy());
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(folder) = folder.filter(|f| !f.is_dir()) {
         return Err(format!("no folder {}", shown(folder)));
@@ -159,8 +163,11 @@ fn place(part: &Path, file: &Path, over: bool) -> std::io::Result<()> {
         }
         return fs::rename(part, file);
     }
-    // A second name, unlike a new one, never takes the place of a file that
-    // came in the meantime.
+    // Neither of these takes the place of a file that came in the meantime.
+    #[cfg(target_os = "linux")]
+    if renamed(part, file)? {
+        return Ok(());
+    }
     match fs::hard_link(part, file) {
         Ok(()) => fs::remove_file(part),
         Err(e) if e.kind() == ErrorKind::AlreadyExists || fs::symlink_metadata(file).is_ok() => {
@@ -168,6 +175,26 @@ fn place(part: &Path, file: &Path, over: bool) -> std::io::Result<()> {
         }
         // Not every file system has second names.
         Err(_) => fs::rename(part, file),
+    }
+}
+
+/// Rename unless there is a file of that name. False where the file system has
+/// no such thing.
+#[cfg(target_os = "linux")]
+fn renamed(part: &Path, file: &Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let name = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
+    let (part, file) = (name(part)?, name(file)?);
+    let here = libc::AT_FDCWD;
+    // SAFETY: both names are NUL-terminated and live through the call.
+    let done = unsafe { libc::renameat2(here, part.as_ptr(), here, file.as_ptr(), libc::RENAME_NOREPLACE) };
+    if done == 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    match e.kind() {
+        ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(false),
     }
 }
 
@@ -258,5 +285,15 @@ mod tests {
         assert_eq!(target(typed, "", 0.0, true), Ok(file.clone()));
         std::fs::remove_file(typed).unwrap();
         assert!(target("/dev/null.png/..", "", 0.0, true).is_err());
+        // Nor does one with the name of a picture lead into another folder.
+        std::os::unix::fs::symlink("/tmp", typed).unwrap();
+        for over in [false, true] {
+            assert!(
+                target(typed, "film", 0.0, over)
+                    .unwrap_err()
+                    .contains("leads to a folder")
+            );
+        }
+        std::fs::remove_file(typed).unwrap();
     }
 }

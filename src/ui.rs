@@ -1262,10 +1262,17 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, bottom: u16) 
 }
 
 pub fn thumb_size(app: &App) -> (u32, u32) {
-    let (_, _, vw, _) = app.ui.layout.video_px;
-    let w = (vw / 5).clamp(160, 360) / 4 * 4;
-    let aspect = app.media.aspect().unwrap_or(16.0 / 9.0);
-    (w, (f64::from(w) / aspect).round() as u32)
+    let (_, _, vw, vh) = app.ui.layout.video_px;
+    preview_size(vw, vh, app.media.aspect().unwrap_or(16.0 / 9.0))
+}
+
+/// A fifth of the picture's width, and at most half its height: a file can
+/// claim any shape.
+fn preview_size(width: u32, height: u32, aspect: f64) -> (u32, u32) {
+    let w = f64::from((width / 5).clamp(160, 360));
+    let h = (w / aspect).min(f64::from(height.max(180)) / 2.0);
+    let w = (h * aspect).min(w).round() as u32 / 4 * 4;
+    (w.max(4), h.round().max(2.0) as u32)
 }
 
 /// Where a preview goes: centred over the pointer, above the hover tip.
@@ -1413,6 +1420,16 @@ mod tests {
         assert_eq!(wrap("葬送のフリーレン", 6), ["葬送の", "フリー", "レン"]);
         assert_eq!(wrap("a verylongword", 5), ["a", "veryl", "ongwo", "rd"]);
         assert_eq!(wrap("", 5), [""]);
+    }
+
+    #[test]
+    fn a_preview_has_a_size_that_fits_whatever_the_film_claims() {
+        assert_eq!(preview_size(2560, 1440, 16.0 / 9.0), (360, 203));
+        assert_eq!(preview_size(810, 1440, 9.0 / 16.0), (160, 288));
+        for aspect in [1e-7, 1e-3, 0.2, 5.0, 1e3, 1e7] {
+            let (w, h) = preview_size(2560, 1440, aspect);
+            assert!((4..=360).contains(&w) && (2..=720).contains(&h), "{aspect}: {w}x{h}");
+        }
     }
 
     #[test]

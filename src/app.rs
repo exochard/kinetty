@@ -26,7 +26,7 @@ use crate::kitty::{self, Frame, FramePixels};
 use crate::link::Link;
 use crate::mpv::EndReason;
 use crate::navigation::Prefix;
-use crate::opening::{self, Captions, Rules};
+use crate::opening::{self, Extra, Rules};
 use crate::playlist::{self, Edit, Item};
 use crate::render::{self, Renderer, Target};
 use crate::save::Saving;
@@ -575,8 +575,8 @@ pub fn run(
         session: ctx.is_session(),
         typed_pages: pages && !settings.engine.options.contains_key("ytdl"),
         listed: std::mem::take(&mut ctx.listed),
+        extras: extras(&mut ctx, &settings),
         sound: ctx.audio_files.clone(),
-        captions: captions(&ctx, &settings),
     };
     if rules.typed_pages {
         let own = settings.engine.options.get("script-opts");
@@ -968,11 +968,28 @@ pub fn key_name(k: &KeyEvent) -> Option<String> {
     Some(name)
 }
 
-/// The caller's captions. The first are shown when nothing else was chosen.
-fn captions(ctx: &Context, settings: &Settings) -> Vec<Captions> {
-    let own = ctx.options.iter().find(|(k, _)| k == "sid").map(|(_, v)| v);
-    let sid = own.or_else(|| settings.engine.options.get("sid"));
-    let primary = sid.is_none_or(|s| s == "auto");
+/// The caller's captions, and sound that is on this machine when the source is
+/// not, or the other way round. The first of each plays when nothing else was
+/// chosen.
+fn extras(ctx: &mut Context, settings: &Settings) -> Vec<Extra> {
+    let far = ctx.sources.iter().any(|s| opening::network(s));
+    let apart: Vec<String> = ctx.audio_files.extract_if(.., |s| opening::network(s) != far).collect();
+    let free = |option: &str| {
+        let own = ctx.options.iter().find(|(k, _)| k == option).map(|(_, v)| v);
+        own.or_else(|| settings.engine.options.get(option))
+            .is_none_or(|v| v == "auto")
+    };
+    let first = free("aid") && ctx.audio_files.is_empty();
+    let sound = apart.into_iter().enumerate().map(|(i, path)| Extra {
+        name: crate::text::address_name(&path),
+        add: vec![
+            "audio-add".into(),
+            path.clone(),
+            if first && i == 0 { "select" } else { "auto" }.into(),
+        ],
+        path,
+    });
+    let primary = free("sid");
     let command = |(i, s): (usize, &crate::session::SubFile)| {
         let mode = if primary && i == 0 { "select" } else { "auto" };
         let mut add = vec!["sub-add".to_string(), s.path.clone(), mode.into()];
@@ -980,13 +997,13 @@ fn captions(ctx: &Context, settings: &Settings) -> Vec<Captions> {
         if !title.is_empty() {
             add.extend([title.clone(), s.lang.clone()]);
         }
-        Captions {
+        Extra {
             name: captions_name(s),
             path: s.path.clone(),
             add,
         }
     };
-    ctx.sub_files.iter().enumerate().map(command).collect()
+    sound.chain(ctx.sub_files.iter().enumerate().map(command)).collect()
 }
 
 fn captions_name(captions: &crate::session::SubFile) -> String {
@@ -1726,9 +1743,9 @@ impl App {
                     self.media.duration = Some(length).filter(|d| *d > 0.0);
                 }
                 self.skipped.iter_mut().for_each(|s| *s = false);
-                // The film does not wait for a server that keeps its captions.
-                let captions = self.rules.captions.clone();
-                for c in captions.into_iter().filter(|c| opening::network(&c.path)) {
+                // The film does not wait for a server that keeps them.
+                let extras = self.rules.extras.clone();
+                for c in extras.into_iter().filter(|c| opening::network(&c.path)) {
                     let args: Vec<&str> = c.add.iter().map(String::as_str).collect();
                     if let Some(id) = self.send_cmd(&args) {
                         self.captions_asked.push((id, c.name));
@@ -1845,7 +1862,7 @@ impl App {
     fn unused(&self) -> Option<String> {
         let list = |what: &str, names: &[String]| (!names.is_empty()).then(|| format!("{what}: {}", names.join(", ")));
         let lists = [
-            list("Captions not opened", &self.ctx.unopened),
+            list("Tracks not opened", &self.ctx.unopened),
             list("Left out from the caller", &self.ctx.ignored),
         ];
         let lists: Vec<String> = lists.into_iter().flatten().collect();
@@ -2214,8 +2231,8 @@ impl App {
 
     fn save_picture(&mut self, typed: &str, over: bool, renderer: &Renderer) -> Result<(), String> {
         let file = self.picture_file(typed, over)?;
-        let side = |v: Option<f64>| v.unwrap_or_default().round() as u32;
-        let (mut width, mut height) = (side(self.media.width), side(self.media.height));
+        let shown = |v: Option<f64>| v.unwrap_or_default();
+        let (mut width, mut height) = render::still_size(shown(self.media.width), shown(self.media.height));
         if self.media.turned {
             std::mem::swap(&mut width, &mut height);
         }

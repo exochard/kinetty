@@ -231,7 +231,7 @@ pub fn complain(message: &str) {
 }
 
 pub fn complaint(message: &str) -> String {
-    format!("kinetty: {}\n", redact(message))
+    format!("kinetty: {}\n", clean(&redact(message)))
 }
 
 const MEDIA: [&str; 21] = [
@@ -323,6 +323,10 @@ mod tests {
     #[test]
     fn clean_strips_escapes_and_bidi() {
         assert_eq!(clean("a\x1b[31mb\u{202e}c\td"), "a[31mbc d");
+        assert_eq!(
+            complaint("no \x1b]52;c;eA==\x07\u{202e}key"),
+            "kinetty: no ]52;c;eA==key\n"
+        );
     }
 
     #[test]

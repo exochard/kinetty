@@ -33,14 +33,16 @@ pub struct Rules {
     pub typed_pages: bool,
     /// Items of a saved queue that had come out of a list or a folder.
     pub listed: HashSet<String>,
-    /// Sound a caller names. It opens together with the source.
+    /// Sound a caller names. It opens together with the source, and as either
+    /// may then reach what the other may, both are on this machine or neither.
     pub sound: Vec<String>,
-    pub captions: Vec<Captions>,
+    /// What else a caller names for the source.
+    pub extras: Vec<Extra>,
 }
 
-/// Captions a caller names.
+/// Captions or sound that open after the source, with limits of their own.
 #[derive(Clone)]
-pub struct Captions {
+pub struct Extra {
     pub name: String,
     pub path: String,
     /// The command that adds them.
@@ -136,24 +138,24 @@ impl Gate {
     }
 
     /// The item is open and mpv has not chosen its tracks yet: time for what
-    /// had to wait beside it. Returns the names of a caller's captions that do
+    /// had to wait beside it. Returns the names of what a caller named and does
     /// not open.
     pub fn opened(&mut self, mpv: &Mpv) -> Vec<String> {
         let opening = self.current.take().unwrap_or_default();
         if let Err(e) = opening.beside(mpv) {
             trace(&format!("nothing is opened beside the item: {e}"));
         }
-        let captions = &self.rules.captions;
-        let failed = captions
+        let extras = &self.rules.extras;
+        let failed = extras
             .iter()
             .filter(|c| !network(&c.path) && add(mpv, c).is_err())
             .map(|c| c.name.clone())
             .collect();
         // Those on the network follow while the film plays.
-        if !captions.is_empty()
+        if !extras.is_empty()
             && let Err(e) = limit(mpv, Reach::Network, false)
         {
-            trace(&format!("cannot limit captions: {e}"));
+            trace(&format!("cannot limit what follows: {e}"));
         }
         failed
     }
@@ -299,10 +301,10 @@ fn limit(mpv: &Mpv, reach: Reach, pairs: bool) -> Result<(), Error> {
     put(mpv, "demuxer-lavf-o", &formats(mpv, reach, pairs))
 }
 
-/// Open captions a caller names on this machine.
-fn add(mpv: &Mpv, captions: &Captions) -> Result<(), Error> {
-    limit(mpv, Reach::Nothing, own_pair(&captions.path))?;
-    let args: Vec<&str> = captions.add.iter().map(String::as_str).collect();
+/// Open what a caller names on this machine.
+fn add(mpv: &Mpv, extra: &Extra) -> Result<(), Error> {
+    limit(mpv, Reach::Nothing, own_pair(&extra.path))?;
+    let args: Vec<&str> = extra.add.iter().map(String::as_str).collect();
     trace(&args.join(" "));
     mpv.command(&args)
 }
@@ -329,10 +331,10 @@ fn own_pair(address: &str) -> bool {
 }
 
 /// Endings of films that mpv's own lists leave out.
-const FILMS: [&str; 34] = [
+const FILMS: [&str; 37] = [
     "264", "265", "3gpp", "amv", "asf", "avc", "divx", "dv", "evo", "f4v", "h264", "h265", "hevc", "m1v", "m2t", "m2v",
-    "mjpeg", "mjpg", "mk3d", "mod", "mpe", "mpv", "mts", "nut", "obu", "qt", "rm", "tod", "tp", "trp", "vob", "vro",
-    "wtv", "xvid",
+    "m4b", "mjpeg", "mjpg", "mk3d", "mod", "mpe", "mpg4", "mpv", "mts", "nut", "obu", "qt", "rm", "tod", "tp", "trp",
+    "vob", "vro", "weba", "wtv", "xvid",
 ];
 
 /// What mpv looks for beside an item, by the option that says how.
@@ -361,9 +363,8 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
         mpv.command(&["set", "stream-open-filename", file])?;
     }
     let file = file.as_deref().map(to_path);
-    let far = network(path) || sound.iter().any(|s| network(s));
     let film = || file.as_deref().is_some_and(|f| f.is_file() && is_film(mpv, f));
-    let reach = if far {
+    let reach = if network(path) {
         Reach::Network
     } else if !typed || film() {
         Reach::Nothing
@@ -496,7 +497,11 @@ pub fn track(address: &str) -> Option<String> {
     let path = absolute(&path).ok()?;
     let file = to_path(&path);
     let plain = std::fs::metadata(&file).is_ok_and(|m| m.is_file()) && !leads_away(&file);
-    plain.then_some(path)
+    // By these names mpv opens the disc around them.
+    let disc = file
+        .file_name()
+        .is_some_and(|name| DISCS.iter().any(|(_, mark)| name.eq_ignore_ascii_case(mark)));
+    (plain && !disc).then_some(path)
 }
 
 fn absolute(path: &Path) -> Result<String, Error> {
@@ -604,23 +609,36 @@ fn holds_folders(mpv: &Mpv, folder: &Path) -> bool {
     })
 }
 
+/// Folders of a disc, and the file that tells mpv of one in it or beside it.
+const DISCS: [(&str, &str); 3] = [
+    ("VIDEO_TS", "VIDEO_TS.IFO"),
+    ("AUDIO_TS", "AUDIO_TS.IFO"),
+    ("BDMV", "MovieObject.bdmv"),
+];
+
 /// Whether a folder has the names of a disc and more in it than files. mpv
 /// looks for a disc in each folder it opens, and reads what it finds there.
+/// Behind mpv the names count in any case.
 fn is_trap(folder: &Path) -> bool {
-    let marks = [
-        ("VIDEO_TS", "VIDEO_TS.IFO"),
-        ("AUDIO_TS", "AUDIO_TS.IFO"),
-        ("BDMV", "MovieObject.bdmv"),
-    ];
-    let marked = |(part, mark): (&str, &str)| {
-        let there = |file: PathBuf| std::fs::symlink_metadata(file).is_ok();
-        there(folder.join(mark)) || there(folder.join(part).join(mark))
+    let named = |folder: &Path, name: &str| -> Vec<PathBuf> {
+        let listed = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        let same = listed
+            .filter(|e| e.file_name().eq_ignore_ascii_case(name))
+            .map(|e| e.path());
+        // A folder nobody may list still opens what is asked for by name.
+        let exact = Some(folder.join(name)).filter(|p| std::fs::symlink_metadata(p).is_ok());
+        same.chain(exact).collect()
     };
-    marks.into_iter().any(marked) && !only_files(folder)
+    let marked = |(part, mark): (&str, &str)| {
+        !named(folder, mark).is_empty() || named(folder, part).iter().any(|part| !named(part, mark).is_empty())
+    };
+    DISCS.into_iter().any(marked) && !only_files(folder)
 }
 
 /// Whether there are only files in a folder and in those inside it.
 fn only_files(folder: &Path) -> bool {
+    // More than any disc has. The player waits for this answer.
+    let mut left = 20_000;
     let mut folders = vec![folder.to_path_buf()];
     while let Some(folder) = folders.pop() {
         let Ok(entries) = std::fs::read_dir(&folder) else {
@@ -630,6 +648,10 @@ fn only_files(folder: &Path) -> bool {
             let Ok((path, kind)) = entry.and_then(|e| Ok((e.path(), e.file_type()?))) else {
                 return false;
             };
+            left -= 1;
+            if left == 0 {
+                return false;
+            }
             let linked = || std::fs::metadata(&path).is_ok_and(|m| m.is_file()) && !leads_away(&path);
             if kind.is_dir() {
                 folders.push(path);
@@ -681,6 +703,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_disc_is_no_track() {
+        let dir = folder("disc-track");
+        for (name, opens) in [
+            ("video_ts.ifo", false),
+            ("MovieObject.bdmv", false),
+            ("sound.mka", true),
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, "DVDVIDEO-VMG").unwrap();
+            assert_eq!(track(file.to_str().unwrap()).is_some(), opens, "{name}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kinetty-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -694,6 +731,7 @@ mod tests {
         for (part, mark) in [
             ("", "VIDEO_TS.IFO"),
             ("VIDEO_TS", "VIDEO_TS.IFO"),
+            ("video_ts", "Video_ts.ifo"),
             ("BDMV", "MovieObject.bdmv"),
         ] {
             let dir = folder("disc");
