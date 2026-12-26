@@ -9,7 +9,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::config::Rgb;
 use crate::mpv::{Event, Mpv, RenderContext};
 use crate::opening::{Door, Rules};
 
@@ -17,9 +16,7 @@ pub struct Thumb {
     /// The source the picture came from, so stale ones can be dropped.
     pub source: String,
     pub ask: Ask,
-    /// Empty when only the colour was asked for.
     pub pixels: Vec<u8>,
-    pub colour: Rgb,
 }
 
 /// What a picture is for.
@@ -27,8 +24,6 @@ pub struct Thumb {
 pub enum What {
     /// The moment under a cursor on the timeline.
     Preview,
-    /// Only its colour counts.
-    Colour,
     /// The first or the last picture of a clip.
     End(usize),
     /// One of the small ones around a clip, by its number.
@@ -45,7 +40,7 @@ impl What {
     /// large the film is.
     fn patience(self) -> Duration {
         match self {
-            What::Preview | What::Colour => Duration::from_secs(3),
+            What::Preview => Duration::from_secs(3),
             What::End(_) | What::Strip(_) => Duration::from_secs(30),
         }
     }
@@ -134,8 +129,7 @@ impl Thumbnailer {
     }
 
     /// Look at these when nothing else is wanted, in this order. They replace
-    /// what still waits of the same kind and go before the others, except that
-    /// colours come last.
+    /// what still waits of the same kind and go before the others.
     pub fn look(&self, asks: Vec<Ask>) {
         let Some(what) = asks.first().map(|ask| ask.what) else {
             return;
@@ -143,11 +137,7 @@ impl Thumbnailer {
         {
             let mut later = self.slot.later.lock().unwrap_or_else(|e| e.into_inner());
             later.retain(|ask| !ask.what.same(what));
-            if what == What::Colour {
-                later.extend(asks);
-            } else {
-                asks.into_iter().rev().for_each(|ask| later.push_front(ask));
-            }
+            asks.into_iter().rev().for_each(|ask| later.push_front(ask));
         }
         // The worker holds this one from its last look to its sleep.
         let _want = self.slot.want.lock().unwrap_or_else(|e| e.into_inner());
@@ -305,16 +295,13 @@ fn run<T: From<Thumb>>(
             }
             continue;
         }
-        if what != What::Colour {
-            crate::text::trace(&format!("thumbnail {time:.1} {w}x{h}"));
-        }
+        crate::text::trace(&format!("thumbnail {time:.1} {w}x{h}"));
         if tx
             .send(
                 Thumb {
                     source: source.to_string(),
                     ask,
-                    pixels: if what == What::Colour { Vec::new() } else { buf.clone() },
-                    colour: crate::wave::colour(&buf),
+                    pixels: buf.clone(),
                 }
                 .into(),
             )
@@ -395,28 +382,27 @@ fn a_picture_shows_the_moment_it_was_asked_for_while_others_wait() {
     let [dark, bright] = [20.0, 180.0].map(|time| {
         previews.request(ask(time, What::Preview));
         let thumb = rx.recv_timeout(Duration::from_secs(20)).unwrap();
-        f64::from(thumb.colour[1])
+        f64::from(thumb.pixels[1])
     });
     assert!(bright - dark > 100.0);
-    let colours = crate::wave::moments(40.0).into_iter().map(|t| t * 5.0);
-    let colours: Vec<f64> = colours.collect();
-    previews.look(colours.iter().map(|time| ask(*time, What::Colour)).collect());
+    let strip = (0..40i64).map(|i| ask((i * 7 % 40) as f64 * 5.0 + 2.5, What::Strip(i)));
+    previews.look(strip.collect());
     for i in 0..150u64 {
         previews.request(ask([14.0, 90.0, 170.0][i as usize % 3], What::Preview));
         std::thread::sleep(Duration::from_millis(i % 7 * 3));
     }
     // A pointer that never rests sees pictures on its way all the same.
-    let mut seen: Vec<(Ask, u8)> = rx.try_iter().map(|thumb| (thumb.ask, thumb.colour[1])).collect();
+    let mut seen: Vec<(Ask, u8)> = rx.try_iter().map(|thumb| (thumb.ask, thumb.pixels[1])).collect();
     let early = seen.iter().filter(|(ask, _)| ask.what == What::Preview).count();
     assert!(early > 25, "{early}");
     while let Ok(thumb) = rx.recv_timeout(Duration::from_secs(1)) {
-        seen.push((thumb.ask, thumb.colour[1]));
+        seen.push((thumb.ask, thumb.pixels[1]));
     }
     std::fs::remove_file(&file).unwrap();
     previews.stop().join().unwrap();
-    let of = |what| seen.iter().filter(|(ask, _)| ask.what == what).count();
-    assert!(of(What::Preview) > 3, "{}", of(What::Preview));
-    assert_eq!(of(What::Colour), colours.len());
+    let all = seen.iter().filter(|(ask, _)| ask.what != What::Preview).count();
+    assert!(seen.len() > all + 3, "{}", seen.len());
+    assert_eq!(all, 40);
     for (ask, level) in seen {
         let want = dark + (ask.time.floor() - 20.0) / 160.0 * (bright - dark);
         assert!(

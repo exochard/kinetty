@@ -495,6 +495,8 @@ pub enum FramePixels {
     Shared(SharedFrame),
     Bytes(Vec<u8>),
     Png(Vec<u8>),
+    /// With an alpha that counts.
+    Clear(Vec<u8>),
 }
 
 pub struct Frame {
@@ -539,7 +541,7 @@ impl Frame {
             FramePixels::Shared(shm) => shm.name.len(),
             // Three of four bytes go out, as four of three.
             FramePixels::Bytes(b) => b.len(),
-            FramePixels::Png(b) => b.len().div_ceil(3) * 4,
+            FramePixels::Png(b) | FramePixels::Clear(b) => b.len().div_ceil(3) * 4,
         }
     }
 
@@ -549,7 +551,7 @@ impl Frame {
         // Save cursor, move, transmit+place, restore cursor.
         write!(out, "\x1b7\x1b[{};{}H", row + 1, col + 1)?;
         let format = match self.pixels {
-            FramePixels::Shared(_) => 32,
+            FramePixels::Shared(_) | FramePixels::Clear(_) => 32,
             FramePixels::Bytes(_) => 24,
             FramePixels::Png(_) => 100,
         };
@@ -583,6 +585,16 @@ impl Frame {
                     }
                     B64.encode_slice(&rgb[..pixels.len() * 3], packet)
                 })?;
+            }
+            FramePixels::Clear(bytes) => {
+                let packed = miniz_oxide::deflate::compress_to_vec_zlib(bytes, 1);
+                // It replaces itself many times a second, and the terminal must
+                // not draw while the old one is gone.
+                out.write_all(b"\x1b[?2026h")?;
+                packets(out, &format!("{head},o=z"), packed.chunks(3072), |chunk, packet| {
+                    B64.encode_slice(chunk, packet)
+                })?;
+                out.write_all(b"\x1b[?2026l")?;
             }
             FramePixels::Png(bytes) => {
                 packets(out, &head, bytes.chunks(3072), |chunk, packet| {

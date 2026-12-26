@@ -1221,7 +1221,7 @@ fn paused_controls_show_only_contextual_actions() {
     assert!(screen[0].ends_with("fixture-30s.mkv"), "{screen:?}");
     assert!(screen[1..37].iter().all(String::is_empty), "{screen:?}");
     assert!(
-        screen[37].contains("│ PAUSE  0:0") && screen[37].ends_with("0:30") && screen[38].contains('╋'),
+        screen[37].contains("  PAUSE  0:0") && screen[37].ends_with("0:30") && screen[38].contains('╋'),
         "{screen:?}"
     );
     // The test terminal is 1200x800. A 16:9 clip fits in 1200x675.
@@ -4516,22 +4516,23 @@ fn the_play_head_carries_the_state_the_time_and_the_chapter() {
         let mut t = Term::spawn(&format!("head-{no_color}"), true, &args(&[&film]), Stdio::null(), env);
         assert!(t.playing(Duration::from_secs(5)));
         t.send(b" :15\r");
-        // One column for the cross and what hangs on it, and a gap where the
-        // second chapter begins.
+        // The words begin where the cross is, and a gap stands where the second
+        // chapter begins.
         t.see("the head in the middle", |s| {
             controls(s).is_some_and(|[over, line, under]| {
-                let at = |row: &str, c: char| row.chars().position(|x| x == c);
-                over.contains("│ PAUSE  0:15")
-                    && under.contains("│ Part A")
-                    && at(over, '│') == at(line, '╋')
-                    && at(under, '│') == at(line, '╋')
-                    && line.contains("━ ━")
+                let at = |row: &str, word: &str| row.find(word).map(|i| row[..i].chars().count());
+                let head = at(line, "╋");
+                at(over, "PAUSE  0:15") == head && at(under, "Part A") == head && line.contains("━ ━")
             })
         });
-        // Where the space after it ends, they stand before it.
+        // Where the space after it ends, they end there.
         t.send(b":29\r");
         t.see("the head at the end", |s| {
-            controls(s).is_some_and(|[over, _, under]| over.contains("PAUSE  0:29 │") && under.contains("Part A │"))
+            controls(s).is_some_and(|[over, line, under]| {
+                let end = |row: &str, word: &str| row.find(word).map(|i| row[..i + word.len()].chars().count());
+                let head = end(line, "╋");
+                end(over, "PAUSE  0:29") == head && end(under, "Part A") == head
+            })
         });
         // A mark keeps its letter.
         t.send(b":20\rMm:15\r");
@@ -4541,11 +4542,12 @@ fn the_play_head_carries_the_state_the_time_and_the_chapter() {
         // A precise seek says which part of the film it shows.
         t.send(b"pkkkk");
         t.see("the ends", |s| {
-            // The timeline is a strip once the colours of the film are there.
-            let under = s
-                .iter()
-                .position(|r| r.contains("zoom 16×") && r.contains("Enter seek"));
-            under.is_some_and(|row| s[row - 2].contains("0:14") && s[row - 2].contains("0:15"))
+            controls(s).is_some_and(|[over, _, under]| {
+                under.contains("zoom 16×")
+                    && under.contains("Enter seek")
+                    && over.contains("0:14")
+                    && over.contains("0:15")
+            })
         });
         t.send(b"\x1b");
         t.sees("PAUSE");
@@ -4554,41 +4556,56 @@ fn the_play_head_carries_the_state_the_time_and_the_chapter() {
     }
 }
 
+/// Where the middle of the swell on the timeline is: its row and its column,
+/// both from 1. None when it was taken away since.
+fn swell(t: &Term) -> Option<(u32, u32)> {
+    let out = t.output();
+    let at = out.rfind(",i=7,p=1,")?;
+    if out[at..].contains("a=d,d=I,i=7,") {
+        return None;
+    }
+    let from = out[..at].rfind("\x1b7\x1b[")?;
+    let (place, picture) = out[from + 4..at].split_once('H')?;
+    let (row, column) = place.split_once(';')?;
+    let width = picture.split_once(",s=")?.1.split(',').next()?;
+    let cells = width.parse::<u32>().ok()? / 10;
+    Some((row.parse().ok()?, column.parse::<u32>().ok()? + cells / 2))
+}
+
 #[test]
 fn a_wave_follows_the_pointer_and_sinks_when_it_leaves() {
-    let blocks = |row: &str| row.chars().filter(|c| ('▁'..='█').contains(c)).count();
     let film = clip(30);
     let mut t = paused("wave", &["--set", "ui.hide_after=60", &film], 120, 40);
-    let flat = |s: &[String]| s.iter().all(|r| blocks(r) == 0);
-    t.see("a line", flat);
+    assert_eq!(swell(&t), None);
+    let line = t.screen()[38].clone();
     for col in [60, 90] {
         t.send(format!("\x1b[<35;{col};39M").as_bytes());
-        t.see("a crest over the pointer", |s| {
-            let at = |i: usize| s[i].chars().nth(col - 1).unwrap_or(' ');
-            // The strip is whole, and its crest in the third row at the pointer only.
-            blocks(&s[38]) > 100 && at(36) == '▆' && at(37) == '█' && (1..40).contains(&blocks(&s[36]))
+        t.see("a swell at the pointer", |_| {
+            swell(&t).is_some_and(|(row, column)| row == 39 && column.abs_diff(col) <= 1)
         });
-        // The pointer reaches the timeline on the crest as well.
-        t.send(format!("\x1b[<35;{col};37M").as_bytes());
+        // The line under it stays what it is, and so does the time over it.
+        assert_eq!(t.screen()[38], line);
+        assert!(t.screen()[37].contains("PAUSE  0:0"), "{}", t.screen()[37]);
+        t.send(format!("\x1b[<35;{col};38M").as_bytes());
     }
     // On the picture it is not.
     t.send(b"\x1b[<35;60;20M");
-    t.see("a line again", flat);
+    t.see("a line again", |_| swell(&t).is_none());
     // A precise seek has one too.
     t.send(b"p");
-    t.see("the crest of a precise seek", |s| blocks(&s[36]) > 0);
+    t.see("the swell of a precise seek", |_| swell(&t).is_some());
     t.send(b"\x1b");
-    t.see("a line after it", flat);
+    t.see("a line after it", |_| swell(&t).is_none());
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
 
-    // Without colours it would say nothing.
+    // Without colours a mark on the line is enough.
     let mut t = Term::spawn("no-wave", true, &args(&[&film]), Stdio::null(), &[("NO_COLOR", "1")]);
     assert!(t.playing(PATIENCE));
     t.send(b" \x1b[<35;60;39M");
     t.sees(" 0:14 ");
     std::thread::sleep(Duration::from_millis(300));
-    assert!(flat(&t.screen()), "{}", t.screen().join("\n"));
+    assert_eq!(swell(&t), None);
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
 }
@@ -6726,10 +6743,10 @@ fn words_beside_the_timeline_are_not_part_of_it() {
     let options = ["--set", "ui.glyphs=\"ascii\"", "--set", "ui.hide_after=60", &film];
     let mut t = paused("tip", &options, 120, 40);
     t.send(b":14\r");
-    t.see("the state", |s| s[37].contains("| PAUSE  0:14"));
+    t.see("the state", |s| s[37].contains("PAUSE  0:14"));
     t.send(b"\x1b[<35;62;39M");
     t.see("the time alone", |s| {
-        s[37].contains(" 0:15 ") && !s[37].contains("| PAUSE  0:14")
+        s[37].contains(" 0:15 ") && !s[37].contains("PAUSE  0:14")
     });
     assert!(t.screen()[37].contains("Part A"), "{}", t.screen()[37]);
     // A mark shows the place on the line, which stays flat.
@@ -6745,15 +6762,14 @@ fn a_wave_leaves_the_state_and_the_time_in_sight() {
     let mut t = paused("aside", &options, 120, 40);
     t.send(b":14\r");
     t.see("the state over the line", |s| s[37].contains("PAUSE  0:14"));
-    // Right on the play head the wave takes the row over the line.
+    // Right at the play head the time under the pointer has a row of its own.
     t.send(b"\x1b[<35;58;39M");
-    t.see("the state under it, and the chapter once", |s| {
-        let named = s.iter().filter(|r| r.contains("Part A")).count();
-        !s[37].contains("PAUSE") && s[39].contains("│ PAUSE  0:14") && named == 1
+    t.see("both times, and the chapter under the line", |s| {
+        s[36].contains(" 0:14 ") && s[37].contains("PAUSE  0:14") && s[39].contains("Part A")
     });
     t.send(b"\x1b[<35;5;5M");
-    t.see("both back in their places", |s| {
-        s[37].contains("PAUSE  0:14") && s[39].contains("Part A") && !s[39].contains("PAUSE")
+    t.see("the state alone", |s| {
+        !s[36].contains("0:14") && s[37].contains("PAUSE  0:14")
     });
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
@@ -6777,46 +6793,6 @@ fn a_preview_goes_along_with_the_pointer() {
     t.see("the picture goes", |_| t.output()[sent..].contains("a=d,d=I,i=3"));
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
-}
-
-#[test]
-fn only_a_film_on_this_machine_is_read_for_its_colours() {
-    let dir = scratch("far-parts");
-    ffmpeg(
-        &[
-            "-i",
-            &clip(30),
-            "-c:v",
-            "libx264",
-            "-g",
-            "25",
-            "-hls_time",
-            "1",
-            "-hls_list_size",
-            "0",
-        ],
-        &dir.join("served.m3u8"),
-    );
-    let (base, hits) = serve(dir.clone());
-    let list = std::fs::read_to_string(dir.join("served.m3u8")).unwrap();
-    let list = list.replace("served", &format!("{base}/served"));
-    std::fs::write(dir.join("here.m3u8"), list).unwrap();
-    let here = dir.join("here.m3u8");
-    let options = ["--set", "ui.hide_after=60", here.to_str().unwrap()];
-    let mut t = Term::spawn("far", true, &args(&options), Stdio::null(), &[]);
-    assert!(t.playing(PATIENCE));
-    t.send(b" ");
-    t.sees("PAUSE");
-    t.send(b"\x1b[<35;60;39M");
-    t.see("a preview", |_| t.output().contains(",i=3,"));
-    std::thread::sleep(Duration::from_millis(300));
-    let before = hits.load(std::sync::atomic::Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(1500));
-    let after = hits.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(after - before < 5, "{} more parts were fetched", after - before);
-    t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

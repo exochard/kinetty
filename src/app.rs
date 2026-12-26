@@ -353,6 +353,8 @@ pub struct Ui {
     pub full_terminal: bool,
     pub layout: Layout,
     pub wave: crate::wave::Wave,
+    /// The picture of it on the screen, and the timeline it is on.
+    wave_shown: Option<(ratatui::layout::Rect, crate::wave::Swell)>,
     pub precision: Option<crate::timeline::Precision>,
     pub clip: Option<crate::clip::Clip>,
     pub thumb_shown: Option<(f64, kitty::Placement)>,
@@ -439,10 +441,6 @@ struct Previews {
     /// Told to stop, but not gone yet.
     leaving: Vec<JoinHandle<()>>,
     source: String,
-    /// What the decoder saw of the film's colours, and whether it was asked to
-    /// look at all of it.
-    colours: crate::wave::Colours,
-    surveyed: bool,
     options: Vec<(String, String)>,
     tx: Sender<AppEvent>,
 }
@@ -721,8 +719,6 @@ pub fn run(
         fine: None,
         leaving: Vec::new(),
         source: String::new(),
-        colours: Default::default(),
-        surveyed: false,
         options: options.clone(),
         tx,
     };
@@ -1202,6 +1198,7 @@ impl App {
                 full_terminal: full,
                 layout: Layout::default(),
                 wave: Default::default(),
+                wave_shown: None,
                 precision: None,
                 clip: None,
                 thumb_shown: None,
@@ -1233,8 +1230,6 @@ impl App {
                 fine: None,
                 leaving: Vec::new(),
                 source: String::new(),
-                colours: Default::default(),
-                surveyed: false,
                 options: Vec::new(),
                 tx: mpsc::channel().0,
             },
@@ -1257,11 +1252,6 @@ impl App {
             .map(|s| s.target)
             .or(self.ui.pending_seek.map(|s| s.target))
             .or(self.media.time)
-    }
-
-    /// The colour of the film around a time, as far as it is known.
-    pub fn film_colour(&self, time: f64) -> Option<config::Rgb> {
-        self.previews.colours.at(time, self.media.duration?)
     }
 
     pub fn controls_visible(&self, now: Instant) -> bool {
@@ -3892,6 +3882,7 @@ impl App {
         }
         io.writer.release();
         self.redraw_clip();
+        self.ui.wave_shown = None;
         io.renderer.redraw();
         if !was_paused {
             let _ = self.engine.command(&["set", "pause", "no"]);
@@ -4118,35 +4109,6 @@ impl App {
             what: What::Preview,
         });
         self.ui.thumb_asked = Some((time, size));
-        self.survey();
-    }
-
-    /// Learn the colours of the whole film, once. Over a network it would be
-    /// fetched for it, so there only the previews teach them.
-    fn survey(&mut self) {
-        if self.previews.surveyed {
-            return;
-        }
-        // A list on this machine may name a film that is not.
-        let read = |name: &str| self.engine.property(name).unwrap_or_default();
-        let listed = ["hls", "dash", "concat"]
-            .iter()
-            .any(|list| read("file-format").contains(list));
-        let far = listed || read("demuxer-via-network") == "yes" || read("current-demuxer") == "timeline";
-        let p = &mut self.previews;
-        if far || !crate::text::to_path(&p.source).is_file() {
-            return;
-        }
-        if let (Some(worker), Some(duration)) = (&p.worker, self.media.duration) {
-            let look = |time| Ask {
-                time,
-                size: (32, 18),
-                exact: false,
-                what: What::Colour,
-            };
-            worker.look(crate::wave::moments(duration).into_iter().map(look).collect());
-            p.surveyed = true;
-        }
     }
 
     /// The decoder for the item playing now, started on demand.
@@ -4160,8 +4122,6 @@ impl App {
             self.previews.close();
             self.previews.worker = Some(self.decoder(false)?);
             self.previews.source = path;
-            self.previews.colours = Default::default();
-            self.previews.surveyed = false;
         }
         self.previews.worker.as_ref()
     }
@@ -4184,7 +4144,6 @@ impl App {
             size: (width, height),
             ..
         } = t.ask;
-        self.previews.colours.learn(time, t.colour);
         let Some((asked, size)) = self.ui.thumb_asked else {
             return;
         };
@@ -4231,6 +4190,7 @@ impl App {
                 self.ui.hover = None;
                 self.update_thumb(None, 0, io);
                 self.redraw_clip();
+                self.ui.wave_shown = None;
             }
             self.ui.size = s;
         }
@@ -4284,6 +4244,48 @@ impl App {
         }
     }
 
+    /// Bring the swell of the timeline to the cursor. Returns whether it is
+    /// still on its way.
+    fn draw_wave(&mut self, now: Instant, io: &mut Io<'_>) -> bool {
+        let waves = self.settings.ui.glyphs == config::Glyphs::Unicode && !self.ui.no_color;
+        let cell = (self.ui.size.cell_w(), self.ui.size.cell_h());
+        let mut moves = false;
+        let mut swell = None;
+        match self.ui.layout.bar.filter(|_| waves) {
+            Some(bar) => {
+                moves = self.ui.wave.step(self.ui.layout.cursor, now);
+                let line = ui::line_colours(self);
+                swell = self.ui.wave.picture(&line, cell).map(|swell| (bar, swell));
+            }
+            None => self.ui.wave = Default::default(),
+        }
+        if swell == self.ui.wave_shown {
+            return moves;
+        }
+        let Some((bar, picture)) = &swell else {
+            self.ui.wave_shown = None;
+            io.writer.remove(&[render::WAVE_ID]);
+            return moves;
+        };
+        io.writer.frames().put(Frame {
+            width: picture.size.0,
+            height: picture.size.1,
+            pixels: FramePixels::Clear(picture.rgba.clone()),
+            place: kitty::Placement {
+                col: bar.x + picture.cell as u16,
+                row: bar.y,
+                ..Default::default()
+            },
+            stretch: None,
+            // Under the letters and the play head.
+            z: -1,
+            image_id: render::WAVE_ID,
+            transient: false,
+        });
+        self.ui.wave_shown = swell;
+        moves
+    }
+
     /// Returns whether the wave on the timeline is still moving.
     fn draw(&mut self, io: &mut Io<'_>) -> anyhow::Result<bool> {
         let now = Instant::now();
@@ -4311,15 +4313,7 @@ impl App {
                 self.relayout(now);
             }
         }
-        let moves = self.settings.ui.glyphs == config::Glyphs::Unicode && !self.ui.no_color && {
-            let (bar, cursor) = (self.ui.layout.bar, self.ui.layout.cursor);
-            let before = self.ui.wave.at_rest();
-            let moves = self.ui.wave.step(bar.map_or(0, |bar| bar.width.into()), cursor, now);
-            if moves || !before {
-                self.relayout(now);
-            }
-            moves
-        };
+        let moves = self.draw_wave(now, io);
         self.fit_captions();
         // Respect explicit placement and authored ASS styling. Move only
         // default text captions, without changing the video viewport.

@@ -19,7 +19,9 @@ pub const VIDEO_IDS: [u32; 2] = [1, 2];
 pub const THUMB_ID: u32 = 3;
 /// The two ends of a clip, and the pictures around it.
 pub const CLIP_IDS: [u32; 3] = [4, 5, 6];
-pub const IMAGE_IDS: [u32; 6] = [1, 2, THUMB_ID, 4, 5, 6];
+/// The swell of the timeline.
+pub const WAVE_ID: u32 = 7;
+pub const IMAGE_IDS: [u32; 7] = [1, 2, THUMB_ID, 4, 5, 6, WAVE_ID];
 /// Below cell backgrounds, so panels drawn over the video hide it.
 pub const VIDEO_Z: i32 = -1_073_741_825;
 

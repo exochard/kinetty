@@ -1,165 +1,130 @@
-//! The timeline under a cursor: a strip in the colours of the film that opens
-//! from the cursor outwards and swells where it is. Cells rise fast and sink
-//! slowly, so a moving cursor leaves a wake.
+//! The swell of the timeline under a cursor. The line rises a little where the
+//! cursor is, cell by cell and in steps like block characters, in its own
+//! colour. It glides after the cursor and sinks when it leaves. It is a small
+//! picture, since block characters stand on the edge of a cell and the line
+//! lies in the middle.
 
 use std::time::Instant;
 
 use crate::config::Rgb;
 
-/// How many rows the crest reaches, the timeline's own included.
-pub const CREST: u16 = 3;
-/// Its height there, which leaves a gap below what stands over it.
-const HIGH: f32 = 2.75;
+/// How many steps it climbs. The last one ends with the cell, below the words
+/// over the timeline.
+const STEPS: u32 = 4;
+/// How far it spreads to each side, in cells: the distance at which it has
+/// three fifths of its height.
+const SPREAD: f32 = 3.4;
+/// How much further it spreads behind a cursor on the move.
+const WAKE: f32 = 0.9;
+
+/// A value on its way to another, without a jerk and without going past it.
+#[derive(Clone, Copy, Default)]
+struct Glide {
+    now: f32,
+    speed: f32,
+}
+
+impl Glide {
+    /// `haste` is how many times a second it would get there at full speed.
+    fn step(&mut self, goal: f32, haste: f32, time: f32) {
+        let away = self.now - goal;
+        let pull = self.speed + haste * away;
+        let rest = (-haste * time).exp();
+        self.now = goal + (away + pull * time) * rest;
+        self.speed = (self.speed - haste * pull * time) * rest;
+    }
+
+    fn rests(&mut self, goal: f32, near: f32) -> bool {
+        let rests = (self.now - goal).abs() < near && self.speed.abs() < near * 10.0;
+        if rests {
+            *self = Glide { now: goal, speed: 0.0 };
+        }
+        rests
+    }
+}
 
 #[derive(Default)]
 pub struct Wave {
-    /// In rows, for each cell of the timeline.
-    heights: Vec<f32>,
-    /// How far from the cursor the strip has opened, in cells.
-    reach: f32,
+    /// The middle of it, in cells of the timeline.
+    at: Glide,
+    /// From nothing to 1.
+    height: Glide,
     last: Option<Instant>,
+}
+
+/// A picture of the swell, clear around it, in the row of the timeline.
+#[derive(Clone, PartialEq)]
+pub struct Swell {
+    /// The first cell it is in.
+    pub cell: usize,
+    pub size: (u32, u32),
+    pub rgba: Vec<u8>,
 }
 
 impl Wave {
     /// Move on to `now`. Returns whether there is more to come.
-    pub fn step(&mut self, width: usize, cursor: Option<usize>, now: Instant) -> bool {
-        if self.heights.len() != width {
-            self.heights = vec![0.0; width];
-            self.reach = 0.0;
-        }
-        if cursor.is_none() && self.last.is_none() {
-            return false;
-        }
+    pub fn step(&mut self, cursor: Option<usize>, now: Instant) -> bool {
         let since = self.last.map_or(0.016, |last| (now - last).as_secs_f32());
         let time = since.clamp(0.001, 0.05);
-        self.reach = match cursor {
-            Some(_) => (self.reach + width as f32 * time / 0.3).min(width as f32),
-            None => 0.0,
-        };
-        let spread = (width as f32 / 12.0).clamp(3.0, 11.0);
-        let opening = self.reach < width as f32 * 0.4;
-        let mut moves = cursor.is_some() && self.reach < width as f32;
-        for (i, height) in self.heights.iter_mut().enumerate() {
-            let away = cursor
-                .map(|at| i.abs_diff(at) as f32)
-                .filter(|away| *away <= self.reach);
-            let goal = away.map_or(0.0, |away| 1.0 + (HIGH - 1.0) * (-(away / spread).powi(2)).exp());
-            // Once it is open the crest keeps up with the cursor.
-            let slow = match goal > *height {
-                true if opening => 0.05,
-                true => 0.01,
-                false => 0.12,
-            };
-            *height += (goal - *height) * (1.0 - (-time / slow).exp());
-            // Less than a third of the smallest block.
-            if (goal - *height).abs() < 0.04 {
-                *height = goal;
-            } else {
-                moves = true;
+        let mut rests = true;
+        if let Some(cursor) = cursor {
+            let goal = cursor as f32 + 0.5;
+            if self.at_rest() {
+                self.at = Glide { now: goal, speed: 0.0 };
             }
+            self.at.step(goal, 24.0, time);
+            rests = self.at.rests(goal, 0.02);
         }
-        self.last = (moves || cursor.is_some()).then_some(now);
-        moves
+        let goal = f32::from(u8::from(cursor.is_some()));
+        self.height.step(goal, if cursor.is_some() { 18.0 } else { 13.0 }, time);
+        rests &= self.height.rests(goal, 0.01);
+        self.last = (!rests).then_some(now);
+        !rests
     }
 
     /// Flat, with no cursor over it.
     pub fn at_rest(&self) -> bool {
-        self.last.is_none()
+        self.height.now <= 0.0
     }
 
-    /// The height of a cell of the timeline, in rows.
-    pub fn height(&self, cell: usize) -> f32 {
-        self.heights.get(cell).copied().unwrap_or(0.0)
+    /// Its height at a place in cells, from nothing to 1.
+    fn height(&self, at: f32) -> f32 {
+        let away = at - self.at.now;
+        let behind = away * self.at.speed < 0.0;
+        let wake = if behind {
+            WAKE * (self.at.speed.abs() / 40.0).min(1.0)
+        } else {
+            0.0
+        };
+        let far = away / (SPREAD * (1.0 + wake));
+        self.height.now * (-far * far / 2.0).exp()
     }
 
-    /// How much of the cell `row` rows above the timeline is filled, in eighths.
-    pub fn eighths(&self, cell: usize, row: u16) -> usize {
-        ((self.height(cell) - f32::from(row)).clamp(0.0, 1.0) * 8.0).round() as usize
-    }
-}
-
-/// What is known of a film's colours, in the order of time.
-#[derive(Default)]
-pub struct Colours(Vec<(f64, Rgb)>);
-
-impl Colours {
-    pub fn learn(&mut self, time: f64, colour: Rgb) {
-        match self.0.binary_search_by(|(at, _)| at.total_cmp(&time)) {
-            Ok(i) => self.0[i].1 = colour,
-            Err(i) => self.0.insert(i, (time, colour)),
+    /// Draw it on a line whose cells have these colours.
+    pub fn picture(&self, line: &[Rgb], (cw, ch): (u32, u32)) -> Option<Swell> {
+        let step = |cell: usize| (self.height(cell as f32 + 0.5) * STEPS as f32).round() as u32;
+        let first = (0..line.len()).find(|cell| step(*cell) > 0)?;
+        let end = (first..line.len()).find(|cell| step(*cell) == 0).unwrap_or(line.len());
+        // The line lies in the middle of its cell, and the steps stand on it.
+        let floor = (ch / 2).max(1);
+        let (width, height) = ((end - first) as u32 * cw, floor);
+        // A thin gap after each keeps the cells apart.
+        let filled = (cw - (cw / 8).max(1).min(cw - 1)) as usize * 4;
+        let mut rgba = vec![0; (width * height * 4) as usize];
+        for (i, cell) in (first..end).enumerate() {
+            let top = floor - (step(cell) * floor + STEPS / 2) / STEPS;
+            let [r, g, b] = line[cell];
+            for y in top..height {
+                let from = ((y * width + i as u32 * cw) * 4) as usize;
+                rgba[from..from + filled].as_chunks_mut::<4>().0.fill([r, g, b, 255]);
+            }
         }
+        Some(Swell {
+            cell: first,
+            size: (width, height),
+            rgba,
+        })
     }
-
-    /// The colour known nearest to a time in a film this long. One seen far
-    /// from it says nothing about it, but the first ones stand for their
-    /// surroundings until more are known.
-    pub fn at(&self, time: f64, duration: f64) -> Option<Rgb> {
-        let reach = (duration / 32.0).max(duration / count(duration) as f64);
-        let next = self.0.partition_point(|(at, _)| *at < time);
-        let near = [next.checked_sub(1), Some(next)];
-        let near = near.into_iter().flatten().filter_map(|i| self.0.get(i));
-        let near = near.filter(|(at, _)| (at - time).abs() <= reach);
-        near.min_by(|a, b| (a.0 - time).abs().total_cmp(&(b.0 - time).abs()))
-            .map(|(_, colour)| *colour)
-    }
-}
-
-/// How many moments of a film are looked at, at most one a second.
-fn count(duration: f64) -> usize {
-    (duration as usize).clamp(1, 192)
-}
-
-/// Moments to look at, spread over a film: first far apart, then between.
-pub fn moments(duration: f64) -> Vec<f64> {
-    let count = count(duration);
-    let mut order: Vec<usize> = (0..count).collect();
-    // A number read backwards in binary comes far from the one before it.
-    order.sort_by_key(|i| i.reverse_bits());
-    let middle = |i: usize| (i as f64 + 0.5) * duration / count as f64;
-    order.into_iter().map(middle).collect()
-}
-
-/// The colour a picture is remembered by. What shines or has a colour counts
-/// for more than the dark around it.
-pub fn colour(pixels: &[u8]) -> Rgb {
-    let (mut sum, mut all) = ([0u64; 3], 0u64);
-    for pixel in pixels.as_chunks::<4>().0 {
-        let (low, high) = pixel[..3]
-            .iter()
-            .fold((255u8, 0u8), |(low, high), v| (low.min(*v), high.max(*v)));
-        let weight = (u64::from(high - low) + 8) * (u64::from(high) + 8);
-        for (sum, value) in sum.iter_mut().zip(pixel) {
-            *sum += u64::from(*value) * weight;
-        }
-        all += weight;
-    }
-    sum.map(|v| (v / all.max(1)) as u8)
-}
-
-/// A colour of the film as light in a terminal, `part` percent of it on the
-/// background. Dark scenes are lifted, and on a light background bright ones
-/// are held back, so that no scene is lost against it.
-pub fn shown(colour: Rgb, paper: Rgb, part: u16) -> Rgb {
-    let light = crate::config::is_light(paper);
-    let mut c = colour.map(|v| f32::from(v) / 255.0);
-    if !light {
-        c = c.map(|v| v.powf(0.76));
-    }
-    let luma = |c: [f32; 3]| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-    let grey = luma(c);
-    c = c.map(|v| (grey + (v - grey) * 1.42).clamp(0.0, 1.0));
-    let part = f32::from(part) / 100.0;
-    for (c, paper) in c.iter_mut().zip(paper) {
-        *c = *c * part + f32::from(paper) / 255.0 * (1.0 - part);
-    }
-    let now = luma(c).max(0.001);
-    let (least, most) = if light { (0.25, 0.74) } else { (0.2, 1.0) };
-    if now < least {
-        c = c.map(|v| (v + (least - now)).min(1.0));
-    } else if now > most {
-        c = c.map(|v| v * most / now);
-    }
-    c.map(|v| (v * 255.0).round() as u8)
 }
 
 #[cfg(test)]
@@ -171,7 +136,7 @@ mod tests {
     /// Lets time pass and returns how long the wave took to come to rest.
     fn rest(wave: &mut Wave, cursor: Option<usize>, now: &mut Instant) -> Duration {
         let start = *now;
-        while wave.step(100, cursor, *now) {
+        while wave.step(cursor, *now) {
             *now += Duration::from_millis(16);
             assert!(*now - start < Duration::from_secs(3), "it never rests");
         }
@@ -179,61 +144,65 @@ mod tests {
     }
 
     #[test]
-    fn a_wave_rises_at_the_cursor_leaves_a_wake_and_sinks() {
+    fn a_wave_rises_at_the_cursor_glides_after_it_and_sinks() {
         let (mut wave, mut now) = (Wave::default(), Instant::now());
-        assert!(!wave.step(100, None, now), "nothing moves without a cursor");
+        assert!(
+            !wave.step(None, now) && wave.at_rest(),
+            "nothing moves without a cursor"
+        );
         rest(&mut wave, Some(30), &mut now);
-        assert_eq!((wave.height(30), wave.height(99)), (HIGH, 1.0));
-        now += Duration::from_millis(16);
-        assert!(wave.step(100, Some(60), now));
-        let (new, old) = (wave.height(60), wave.height(30));
-        assert!(new > 2.3 && old > 2.3, "{new} {old}");
-        now += Duration::from_millis(80);
-        wave.step(100, Some(60), now);
-        assert!(wave.height(60) > wave.height(30) + 0.5, "the wake sinks");
-        rest(&mut wave, Some(60), &mut now);
-        assert!((wave.height(30) - 1.0).abs() < 0.01 && wave.eighths(60, 2) == 6);
-        assert!(rest(&mut wave, None, &mut now) < Duration::from_secs(1));
-        assert!((0..100).all(|i| wave.height(i) == 0.0));
-    }
-
-    #[test]
-    fn a_strip_opens_from_the_cursor_outwards() {
-        let (mut wave, mut now) = (Wave::default(), Instant::now());
-        for _ in 0..5 {
-            wave.step(100, Some(10), now);
+        assert_eq!((wave.at.now, wave.height.now), (30.5, 1.0));
+        let mut before = wave.at.now;
+        let mut wake = false;
+        while wave.step(Some(60), now) {
+            assert!(wave.at.now >= before && wave.at.now < 60.51, "{}", wave.at.now);
+            before = wave.at.now;
+            wake |= wave.height(before - 5.0) > 2.0 * wave.height(before + 5.0);
             now += Duration::from_millis(16);
         }
-        assert!(wave.height(12) > 1.0 && wave.height(90) == 0.0);
+        assert!(wake, "it trails behind a cursor on the move");
+        assert_eq!(wave.height(55.5), wave.height(65.5));
+        assert!(rest(&mut wave, None, &mut now) < Duration::from_secs(1));
+        assert!(wave.at_rest());
     }
 
     #[test]
-    fn colours_come_from_the_nearest_moment_known() {
-        let mut known = Colours::default();
-        assert_eq!(known.at(5.0, 1000.0), None);
-        known.learn(10.0, [1; 3]);
-        known.learn(20.0, [2; 3]);
-        assert_eq!(
-            [8.0, 14.0, 16.0, 44.0].map(|t| known.at(t, 1000.0).unwrap()[0]),
-            [1, 1, 2, 2]
+    fn its_picture_climbs_cell_by_cell_in_the_colours_of_the_line() {
+        let (mut wave, mut now) = (Wave::default(), Instant::now());
+        let (played, to_come) = ([185, 167, 245], [90, 88, 100]);
+        let line: Vec<Rgb> = (0..100).map(|i| if i < 30 { played } else { to_come }).collect();
+        assert!(wave.picture(&line, (10, 20)).is_none());
+        rest(&mut wave, Some(30), &mut now);
+        let Swell { cell, size, rgba } = wave.picture(&line, (10, 20)).unwrap();
+        // It stays in the upper half of its cell.
+        assert_eq!((size.1, rgba.len()), (10, (size.0 * size.1 * 4) as usize));
+        let pixel = |x: u32, y: u32| &rgba[((y * size.0 + x) * 4) as usize..][..4];
+        let filled = |x: u32| (0..size.1).filter(|y| pixel(x, *y)[3] == 255).count();
+        let cells: Vec<usize> = (0..size.0 / 10).map(|i| filled(i * 10)).collect();
+        let mirrored: Vec<usize> = cells.iter().rev().copied().collect();
+        assert_eq!(cells, mirrored);
+        assert_eq!((cells[0], cells[30 - cell], cells.len()), (3, 10, 13));
+        let half = &cells[..=30 - cell];
+        assert!(
+            half.windows(2).all(|two| two[0] <= two[1] && two[1] - two[0] <= 3),
+            "{half:?}"
         );
-        assert_eq!(known.at(60.0, 1000.0), None);
-        let all = moments(1000.0);
-        assert_eq!(all.len(), 192);
-        assert!((all[0] - all[1]).abs() > 300.0);
-        assert_eq!(moments(0.4).len(), 1);
-    }
-
-    #[test]
-    fn a_dark_scene_is_known_by_its_light() {
-        let mut picture = [10u8, 10, 12, 0].repeat(90);
-        picture.extend([250u8, 120, 20, 0].repeat(10));
-        let [r, g, b] = colour(&picture);
-        assert!(r > 200 && r > g && g > b, "{r} {g} {b}");
-        for part in [50, 100] {
-            assert!(shown([4, 4, 6], [16, 16, 20], part).iter().all(|v| *v > 45));
-            assert!(shown([250, 250, 250], [250, 248, 244], part).iter().all(|v| *v < 200));
+        for x in 0..size.0 {
+            let expected = if x % 10 == 9 { 0 } else { cells[x as usize / 10] };
+            assert_eq!(filled(x), expected, "column {x}");
         }
-        assert_eq!(colour(&[]), [0; 3]);
+        let middle = (30 - cell as u32) * 10;
+        assert_eq!(
+            (&pixel(middle - 10, 9)[..3], &pixel(middle, 9)[..3]),
+            (&played[..], &to_come[..])
+        );
+        // At the ends of the timeline it is cut off, and cells may be tiny.
+        for at in [0, 99] {
+            rest(&mut wave, Some(at), &mut now);
+            for size in [(10, 20), (1, 1), (1, 2)] {
+                let swell = wave.picture(&line, size).unwrap();
+                assert!(swell.cell + (swell.size.0 / size.0) as usize <= 100);
+            }
+        }
     }
 }
