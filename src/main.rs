@@ -19,6 +19,7 @@ mod opening;
 mod playlist;
 mod png;
 mod render;
+mod save;
 mod schedule;
 mod session;
 mod term;

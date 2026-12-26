@@ -83,13 +83,48 @@ pub enum TrackKind {
     Sub,
 }
 
+/// A choice of track the viewer makes. Two tracks of subtitles show at once,
+/// the second at the top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Audio,
+    Subtitles,
+    Second,
+}
+
+impl Slot {
+    pub fn kind(self) -> TrackKind {
+        match self {
+            Slot::Audio => TrackKind::Audio,
+            Slot::Subtitles | Slot::Second => TrackKind::Sub,
+        }
+    }
+
+    pub fn property(self) -> &'static str {
+        match self {
+            Slot::Audio => "aid",
+            Slot::Subtitles => "sid",
+            Slot::Second => "secondary-sid",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Slot::Audio => "Audio",
+            Slot::Subtitles => "Subtitles",
+            Slot::Second => "Second subtitles",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub id: i64,
     pub kind: TrackKind,
     pub title: String,
     pub lang: String,
-    pub selected: bool,
+    /// What it plays or shows as now.
+    pub slot: Option<Slot>,
     pub external: bool,
     pub codec: String,
 }
@@ -122,6 +157,9 @@ struct RawTrack {
     lang: Option<String>,
     #[serde(default)]
     selected: bool,
+    /// Which of two selections at once it is.
+    #[serde(default, rename = "main-selection")]
+    order: i64,
     #[serde(default)]
     external: bool,
     #[serde(default, rename = "external-filename")]
@@ -153,12 +191,18 @@ pub fn parse_tracks(json: &str) -> Vec<Track> {
                 "sub" => TrackKind::Sub,
                 _ => return None,
             };
+            let slot = match kind {
+                TrackKind::Audio => Some(Slot::Audio),
+                TrackKind::Sub if t.order == 1 => Some(Slot::Second),
+                TrackKind::Sub => Some(Slot::Subtitles),
+                TrackKind::Video => None,
+            };
             Some(Track {
                 id: t.id,
                 kind,
                 title: t.title.map(|title| track_title(&title, &t.file)).unwrap_or_default(),
                 lang: t.lang.unwrap_or_default(),
-                selected: t.selected,
+                slot: slot.filter(|_| t.selected),
                 external: t.external,
                 codec: t.codec.unwrap_or_default(),
             })

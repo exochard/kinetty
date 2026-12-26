@@ -1,6 +1,7 @@
 //! The `:` command line: parsing typed commands, completion and the text the
 //! editor itself keeps. Nothing here is evaluated by a shell.
 
+use crate::engine::Slot;
 use crate::text::parse_clock;
 use std::collections::BTreeMap;
 
@@ -112,8 +113,7 @@ pub enum Command {
     Volume(Adjust),
     SubDelay(Adjust),
     Chapter(ChapterPick),
-    Audio(TrackPick),
-    Sub(TrackPick),
+    Track(Slot, TrackPick),
     Mute,
     Pause,
     Skip,
@@ -124,6 +124,8 @@ pub enum Command {
     FullTerminal,
     Reload,
     Profile(String),
+    /// Save the picture on the screen: where, and whether over a file.
+    Write(String, bool),
     Quit,
 }
 
@@ -182,6 +184,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         short: "sub",
         usage: "sub next | off | 2 | eng",
         help: "Pick subtitles",
+    },
+    CommandSpec {
+        name: "sub2",
+        short: "sub2",
+        usage: "sub2 next | off | 3 | jpn",
+        help: "Pick second subtitles",
     },
     CommandSpec {
         name: "mute",
@@ -274,6 +282,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         help: "Switch settings profile",
     },
     CommandSpec {
+        name: "write",
+        short: "w",
+        usage: "w | w name | w! name",
+        help: "Save the picture as PNG",
+    },
+    CommandSpec {
         name: "quit",
         short: "q",
         usage: "q",
@@ -323,7 +337,11 @@ pub fn parse(line: &str) -> Result<Command, String> {
         .split_once(char::is_whitespace)
         .map(|(a, b)| (a, b.trim()))
         .unwrap_or((line, ""));
-    let name = canonical(name);
+    // As in vi, `!` goes ahead where the command would stop and say why.
+    let (name, over) = match name.strip_suffix('!').map(canonical) {
+        Some("write") => ("write", true),
+        _ => (canonical(name), false),
+    };
     let (name, arg) = if arg.is_empty() && name.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-')) {
         match name.strip_suffix('x') {
             Some(rate) => ("speed", rate),
@@ -332,7 +350,9 @@ pub fn parse(line: &str) -> Result<Command, String> {
     } else if name == "settings" && !arg.is_empty() {
         let (key, value) = arg.split_once('=').ok_or("expected set option=value")?;
         match canonical(key) {
-            opt @ ("volume" | "speed" | "sub-delay" | "delay" | "sub" | "audio") if !value.is_empty() => (opt, value),
+            opt @ ("volume" | "speed" | "sub-delay" | "delay" | "sub" | "sub2" | "audio") if !value.is_empty() => {
+                (opt, value)
+            }
             _ => return Err("expected set option=value".into()),
         }
     } else {
@@ -397,8 +417,9 @@ pub fn parse(line: &str) -> Result<Command, String> {
                 .map(|n| Command::Chapter(ChapterPick::Number(n)))
                 .ok_or_else(|| format!("{n:?} is not a chapter number")),
         },
-        "audio" => Ok(Command::Audio(track(arg)?)),
-        "sub" | "subs" => Ok(Command::Sub(track(arg)?)),
+        "audio" => Ok(Command::Track(Slot::Audio, track(arg)?)),
+        "sub" | "subs" => Ok(Command::Track(Slot::Subtitles, track(arg)?)),
+        "sub2" => Ok(Command::Track(Slot::Second, track(arg)?)),
         "mute" => want_none(Command::Mute),
         "pause" | "play" => want_none(Command::Pause),
         "skip" => want_none(Command::Skip),
@@ -414,6 +435,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "full-terminal" | "full" => want_none(Command::FullTerminal),
         "reload" => want_none(Command::Reload),
         "profile" => Ok(Command::Profile(need()?.to_string())),
+        "write" => Ok(Command::Write(arg.to_string(), over)),
         "quit" | "q" => want_none(Command::Quit),
         other => Err(format!("command not found: {other}")),
     }
@@ -587,9 +609,13 @@ mod tests {
         assert_eq!(parse("speed 1.25"), Ok(Command::Speed(Adjust::To(1.25))));
         assert_eq!(parse("volume -5"), Ok(Command::Volume(Adjust::By(-5.0))));
         assert_eq!(parse("chapter 3"), Ok(Command::Chapter(ChapterPick::Number(3))));
-        assert_eq!(parse("sub off"), Ok(Command::Sub(TrackPick::Off)));
-        assert_eq!(parse("audio JPN"), Ok(Command::Audio(TrackPick::Lang("jpn".into()))));
-        assert_eq!(parse("audio"), Ok(Command::Audio(TrackPick::Next)));
+        assert_eq!(parse("sub off"), Ok(Command::Track(Slot::Subtitles, TrackPick::Off)));
+        assert_eq!(parse("sub2 3"), Ok(Command::Track(Slot::Second, TrackPick::Id(3))));
+        assert_eq!(
+            parse("audio JPN"),
+            Ok(Command::Track(Slot::Audio, TrackPick::Lang("jpn".into())))
+        );
+        assert_eq!(parse("audio"), Ok(Command::Track(Slot::Audio, TrackPick::Next)));
         assert!(parse("speed 99").is_err());
         assert!(parse("quit now").is_err());
         assert!(parse("rm -rf").is_err());

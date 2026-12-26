@@ -16,6 +16,7 @@ Every key, command and setting. The [README](../README.md) covers building from 
 | m | mute |
 | { }, Backspace | slower, faster, normal speed |
 | D | browse dialogue in the selected track |
+| r | play the spoken line again, or the one before when it has just begun |
 | / | search dialogue |
 | p | preview a position without seeking |
 | y, Y | request a clipboard copy of the time or loop endpoints |
@@ -25,7 +26,7 @@ Every key, command and setting. The [README](../README.md) covers building from 
 | v | set loop start, set end, clear loop |
 | , . | step one frame backward or forward |
 | e | playlist or episode list |
-| a s | next audio track, next subtitles |
+| a s S | next audio track, next subtitles, next second subtitles |
 | z x | subtitle delay |
 | u | undo a subtitle delay change |
 | [ ] | previous or next chapter |
@@ -41,7 +42,7 @@ Every key, command and setting. The [README](../README.md) covers building from 
 | ctrl-c | quit, after five seconds even when the player no longer answers |
 
 Prefix a step with a count. With the default bindings, `3l` seeks forward
-15 seconds and `2k` raises the volume by two steps. Counts also work with
+15 seconds and `2k` raises the volume by two steps. `3r` plays the last three lines again. Counts also work with
 long seeks, speed and subtitle delay. Esc cancels a prefix. A digit bound
 in `[keys.playback]` keeps its assigned action.
 
@@ -82,7 +83,12 @@ A sign moves relative to the playhead. A clock time or percentage picks a positi
 :+30       :-1:30       :12:34      :50%
 :1x        :1.25x       :+0.1x
 :vol 80    :sd +0.2     :au jpn     :sub off
+:sub2 jpn  :w           :w! shot.png
 ```
+
+`:sub2` shows a second track of subtitles at the top of the picture. It takes the same words as `:sub`: a language, a track number, `next` or `off`. The track panel has a row for it. A track shows in one place at a time, so picking it with `:sub` frees the top.
+
+`:w` saves the frame as a PNG at the size of the film, with the subtitles that are on it. Without a name, the file goes to the folder you started in and is called after the film and the time, as in `film-00.12.34.567.png`. A folder with a `/` at the end gets the same name. A file that exists stays as it is unless you write `:w!`.
 
 Use `:ls` to browse files in playback order, including directories and playlists
 opened by mpv. Press `j` or `k` to select an item and Enter to play it. Move
@@ -160,7 +166,7 @@ The default look asks the terminal for its text and background colours and build
 | --- | --- |
 | Local Linux with kitty | Run `kinetty --check` for graphics support and pixel dimensions. |
 | SSH | Pictures use the shell connection, see below. The terminal has to read PNG, as kitty does; without it they go whole and uncompressed, about 90 MB/s for 1280×720 at 24 frames a second. |
-| A multiplexer or another terminal | Run the check inside the pane. Graphics replies and pixel dimensions must reach the player, which refuses to start without them. Clipboard requests depend on OSC 52 support. |
+| A multiplexer or another terminal | Run the check inside the pane. Graphics replies and pixel dimensions must reach the player, which refuses to start without them. tmux, Zellij and GNU Screen keep the pictures to themselves, so play outside them. Clipboard requests depend on OSC 52 support. |
 | A script without a controlling terminal | Use `--capabilities` or `--list-marks FILE`. Playback requires a terminal. |
 
 `kinetty --list-marks FILE` reads local history without opening the player. Its JSON has the shape `{"contract":1,"marks":{"a":3.0}}`. Times are seconds. A file without saved marks returns an empty marks object. A caller can check for `list-marks` in the features array from `--capabilities`.

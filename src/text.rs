@@ -105,6 +105,14 @@ pub fn clock(secs: f64) -> String {
     if neg { format!("-{body}") } else { body }
 }
 
+/// 754.5 -> "00.12.34.500", for file names: no colon, which some file systems
+/// refuse, and in the order of the film.
+pub fn clock_name(secs: f64) -> String {
+    let ms = (secs.max(0.0) * 1000.0).round() as u64;
+    let (h, m, s) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+    format!("{h:02}.{m:02}.{s:02}.{:03}", ms % 1000)
+}
+
 /// Parse "90", "1:30", "1:02:03", "90.5". Signs are handled by callers.
 pub fn parse_clock(s: &str) -> Option<f64> {
     let parts: Vec<&str> = s.split(':').collect();

@@ -71,6 +71,14 @@ pub fn remote() -> bool {
     std::env::var_os("SSH_CONNECTION").is_some()
 }
 
+/// The multiplexer the player runs in, if any. None of them hands pictures to
+/// the terminal behind it in the way they are sent here.
+pub fn multiplexer() -> Option<&'static str> {
+    let known = [("TMUX", "tmux"), ("ZELLIJ", "Zellij"), ("STY", "GNU Screen")];
+    let inside = |(name, _): &(&str, &str)| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    known.into_iter().find(inside).map(|(_, name)| name)
+}
+
 pub fn allow_shm() -> bool {
     !remote() && std::env::var_os("KINETTY_NO_SHM").is_none()
 }

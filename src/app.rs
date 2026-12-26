@@ -2,6 +2,7 @@
 //! events and timers, sends commands to mpv and redraws.
 
 use std::collections::BTreeMap;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -18,7 +19,7 @@ use ratatui::backend::CrosstermBackend;
 use crate::actions::ActionId;
 use crate::command::{self, ChapterPick, Command, Editor, Panel, SeekTarget, TrackPick};
 use crate::config::{self, Controls, Settings};
-use crate::engine::{Chapter, Engine, EngineEvent, Prop, Track, TrackKind};
+use crate::engine::{Chapter, Engine, EngineEvent, Prop, Slot, Track, TrackKind};
 use crate::input::{Heard, Input, Listener};
 use crate::kitty::{self, Frame, FramePixels};
 use crate::link::Link;
@@ -99,8 +100,8 @@ impl Media {
         }
     }
 
-    pub fn track(&self, kind: TrackKind) -> Option<&Track> {
-        self.tracks.iter().find(|t| t.kind == kind && t.selected)
+    pub fn track(&self, slot: Slot) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.slot == Some(slot))
     }
 
     /// The item on screen is open. Between items the old values linger.
@@ -320,6 +321,8 @@ pub struct App {
     unconfirmed: Vec<Unconfirmed>,
     /// Requests for a caller's captions, and what to call them.
     captions_asked: Vec<(u64, String)>,
+    /// Pictures mpv is writing, by request.
+    saving: Vec<(u64, PathBuf)>,
     /// A caller's session keeps no settings and has none.
     saver: Option<config::Saver>,
     pub settings: Settings,
@@ -444,6 +447,9 @@ pub fn run(
         Err(kitty::ProbeError::Cancelled) => return Ok(Outcome::unplayed(EndKind::Cancelled, None)),
         Err(e) => {
             drop(session);
+            if let Some(name) = kitty::multiplexer() {
+                anyhow::bail!("{name} does not pass pictures on to the terminal. Run kinetty outside {name}.");
+            }
             anyhow::bail!(
                 "{e}.\nThis player draws video with the Kitty graphics protocol (kitty, Ghostty, WezTerm, Konsole).\nRun it in such a terminal, or play the file in a windowed player such as mpv."
             );
@@ -961,6 +967,7 @@ impl App {
             started: Instant::now(),
             unconfirmed: Vec::new(),
             captions_asked: Vec::new(),
+            saving: Vec::new(),
             saver: None,
             settings,
             config_file: None,
@@ -1568,6 +1575,11 @@ impl App {
                 true
             }
             EngineEvent::Reply { id, error } => {
+                if let Some(i) = self.saving.iter().position(|(want, _)| *want == id) {
+                    let (_, file) = self.saving.swap_remove(i);
+                    self.picture_saved(&file, error);
+                    return true;
+                }
                 self.confirm(id, error.is_none());
                 PendingSeek::reply(&mut self.ui.pending_seek, id, error.is_none());
                 let skip = self
@@ -1849,81 +1861,142 @@ impl App {
         self.async_cmd(&["set", name, &value]);
     }
 
-    fn cycle_track(&mut self, kind: TrackKind) {
-        let tracks: Vec<&Track> = self.media.tracks.iter().filter(|t| t.kind == kind).collect();
-        if tracks.is_empty() {
-            self.say(
-                Tone::Info,
-                if kind == TrackKind::Audio {
-                    "No audio tracks"
-                } else {
-                    "No subtitles"
-                },
-            );
-            return;
-        }
-        let asked = self.asked(if kind == TrackKind::Audio { "aid" } else { "sid" });
-        let cur = match asked {
-            Some(id) => tracks.iter().position(|t| t.id == id as i64),
-            None => tracks.iter().position(|t| t.selected),
-        };
-        // Subtitles cycle through "off" after the last track.
-        let next = match (cur, kind) {
-            (Some(i), TrackKind::Sub) if i + 1 == tracks.len() => None,
-            (Some(i), _) => Some(tracks[(i + 1) % tracks.len()]),
-            (None, _) => Some(tracks[0]),
-        };
-        match next {
-            Some(t) => {
-                let label = t.label();
-                let id = t.id;
-                self.set_track(kind, Some(id));
-                self.say(
-                    Tone::Info,
-                    format!(
-                        "{} {label}",
-                        if kind == TrackKind::Audio { "Audio" } else { "Subtitles" }
-                    ),
-                );
-            }
-            None => {
-                self.set_track(kind, None);
-                self.say(Tone::Info, "Subtitles off");
-            }
+    /// The track in a slot, or the one asked for that mpv has yet to confirm.
+    fn chosen(&self, slot: Slot) -> Option<i64> {
+        match self.asked(slot.property()) {
+            Some(id) => Some(id as i64).filter(|id| *id != 0),
+            None => self.media.track(slot).map(|t| t.id),
         }
     }
 
-    fn pick_track(&mut self, kind: TrackKind, pick: &TrackPick) -> Result<(), String> {
-        match pick {
-            TrackPick::Next => {
-                self.cycle_track(kind);
-                Ok(())
-            }
-            TrackPick::Off => {
-                self.set_track(kind, None);
-                Ok(())
-            }
+    /// Tracks a slot can take. mpv shows none in two slots.
+    fn offered(&self, slot: Slot) -> impl Iterator<Item = &Track> {
+        let first = (slot == Slot::Second).then(|| self.chosen(Slot::Subtitles)).flatten();
+        let tracks = self.media.tracks.iter();
+        tracks.filter(move |t| t.kind == slot.kind() && Some(t.id) != first)
+    }
+
+    fn cycle_track(&mut self, slot: Slot, forward: bool) {
+        let second = self.chosen(Slot::Second);
+        let taken = |t: &&Track| slot != Slot::Subtitles || Some(t.id) != second;
+        let mut choices: Vec<_> = self.offered(slot).filter(taken).map(|t| Some(t.id)).collect();
+        if choices.is_empty() {
+            let nothing = match slot {
+                Slot::Audio => "No audio tracks",
+                Slot::Subtitles => "No subtitles",
+                Slot::Second => "No other subtitles",
+            };
+            self.say(Tone::Info, nothing);
+            return;
+        }
+        // Subtitles pass through "off" after the last track.
+        if slot != Slot::Audio {
+            choices.push(None);
+        }
+        let now = self.chosen(slot);
+        let next = match choices.iter().position(|c| *c == now) {
+            Some(i) if forward => choices[(i + 1) % choices.len()],
+            Some(i) => choices[(i + choices.len() - 1) % choices.len()],
+            None => choices[0],
+        };
+        let label = self
+            .media
+            .tracks
+            .iter()
+            .find(|t| t.kind == slot.kind() && Some(t.id) == next);
+        let label = label.map_or("off".into(), Track::label);
+        self.set_track(slot, next);
+        self.say(Tone::Info, format!("{} {label}", slot.name()));
+    }
+
+    /// The track a typed number or language means for a slot.
+    fn find_track(&self, slot: Slot, pick: &TrackPick) -> Result<Option<&Track>, String> {
+        let found = match pick {
+            TrackPick::Next | TrackPick::Off => return Ok(None),
             TrackPick::Id(id) => {
-                let found = self.media.tracks.iter().any(|t| t.kind == kind && t.id == *id);
-                if !found {
-                    return Err(format!("no track {id}"));
+                let shown = slot == Slot::Second && self.chosen(Slot::Subtitles) == Some(*id);
+                if shown {
+                    return Err(format!("track {id} is already shown"));
                 }
-                self.set_track(kind, Some(*id));
-                Ok(())
+                self.offered(slot).find(|t| t.id == *id)
             }
-            TrackPick::Lang(lang) => {
-                let id = self
-                    .media
-                    .tracks
-                    .iter()
-                    .find(|t| {
-                        t.kind == kind && (t.lang.eq_ignore_ascii_case(lang) || t.title.to_lowercase().contains(lang))
-                    })
-                    .map(|t| t.id)
-                    .ok_or_else(|| format!("no {lang} track"))?;
-                self.set_track(kind, Some(id));
-                Ok(())
+            TrackPick::Lang(lang) => self
+                .offered(slot)
+                .find(|t| t.lang.eq_ignore_ascii_case(lang) || t.title.to_lowercase().contains(lang)),
+        };
+        found.map(Some).ok_or_else(|| match pick {
+            TrackPick::Lang(lang) => format!("no {lang} track"),
+            TrackPick::Id(id) => format!("no track {id}"),
+            TrackPick::Next | TrackPick::Off => String::new(),
+        })
+    }
+
+    fn pick_track(&mut self, slot: Slot, pick: &TrackPick) -> Result<(), String> {
+        if *pick == TrackPick::Next {
+            self.cycle_track(slot, true);
+            return Ok(());
+        }
+        let id = self.find_track(slot, pick)?.map(|t| t.id);
+        self.set_track(slot, id);
+        Ok(())
+    }
+
+    /// Hear the line on the screen again, or the one before when that has only
+    /// begun. `lines` counts back from there.
+    fn replay(&mut self, lines: i32) {
+        const BEGUN: f64 = 0.5;
+        if !self.media.can_seek() {
+            self.say(Tone::Info, self.cannot_seek());
+            return;
+        }
+        let (slot, start) = match (self.chosen(Slot::Subtitles), self.chosen(Slot::Second)) {
+            (Some(_), _) => ("primary", "sub-start"),
+            (None, Some(_)) => ("secondary", "secondary-sub-start"),
+            (None, None) => {
+                self.say(Tone::Info, "No subtitles selected");
+                return;
             }
+        };
+        let start = self.engine.property(start).and_then(|t| t.parse::<f64>().ok());
+        let begun = start
+            .zip(self.media.time)
+            .is_some_and(|(start, now)| now - start < BEGUN);
+        let back = 1 - lines - i32::from(begun);
+        self.async_cmd(&["sub-seek", &back.to_string(), slot]);
+        if self.media.paused {
+            self.set_prop("pause", "no".into());
+        }
+    }
+
+    /// Where `:w` would save the picture.
+    fn picture_file(&self, typed: &str, over: bool) -> Result<PathBuf, String> {
+        if self.media.width.is_none() || !self.media.ready() {
+            return Err("no picture to save".into());
+        }
+        let file = Some(&self.media.path).filter(|p| **p != "-" && !p.contains("://"));
+        let stem = file.and_then(|p| Some(crate::text::to_path(p).file_stem()?.to_string_lossy().into_owned()));
+        let film = self.ctx.title.clone().or(stem).unwrap_or_else(|| self.display_title());
+        crate::save::target(typed, &film, self.media.time.unwrap_or(0.0), over)
+    }
+
+    fn save_picture(&mut self, typed: &str, over: bool) -> Result<(), String> {
+        let file = self.picture_file(typed, over)?;
+        let to = std::path::absolute(&file).map_err(|e| e.to_string())?;
+        let to = crate::text::from_bytes(to.as_os_str().as_bytes());
+        if let Some(id) = self.send_cmd(&["screenshot-to-file", &to, "subtitles"]) {
+            self.saving.push((id, file));
+        }
+        Ok(())
+    }
+
+    /// mpv has written the picture, or could not.
+    fn picture_saved(&mut self, file: &Path, error: Option<String>) {
+        let name = crate::text::clean(&file.to_string_lossy());
+        let size = std::fs::metadata(file).map(|m| m.len() as f64 / 1e6);
+        match (error, size) {
+            (None, Ok(size)) => self.say(Tone::Info, format!("Saved {name}  {size:.1} MB")),
+            (Some(e), _) => self.say(Tone::Error, format!("Could not save {name}: {e}")),
+            (None, Err(e)) => self.say(Tone::Error, format!("Could not save {name}: {e}")),
         }
     }
 
@@ -2137,6 +2210,8 @@ impl App {
                 | ActionId::Precision
                 | ActionId::CycleAudio
                 | ActionId::CycleSub
+                | ActionId::CycleSecond
+                | ActionId::Replay
                 | ActionId::Frame
                 | ActionId::BackFrame
                 | ActionId::ChapterPrev
@@ -2181,8 +2256,10 @@ impl App {
             ActionId::VolumeUp => self.set_volume(self.volume() + p.volume_step * steps),
             ActionId::VolumeDown => self.set_volume(self.volume() - p.volume_step * steps),
             ActionId::Mute => self.async_cmd(&["cycle", "mute"]),
-            ActionId::CycleAudio => self.cycle_track(TrackKind::Audio),
-            ActionId::CycleSub => self.cycle_track(TrackKind::Sub),
+            ActionId::CycleAudio => self.cycle_track(Slot::Audio, true),
+            ActionId::CycleSub => self.cycle_track(Slot::Subtitles, true),
+            ActionId::CycleSecond => self.cycle_track(Slot::Second, true),
+            ActionId::Replay => self.replay(steps as i32),
             ActionId::SubDelayDown => self.set_sub_delay(self.subtitle_delay() - p.sub_delay_step * steps),
             ActionId::SubDelayUp => self.set_sub_delay(self.subtitle_delay() + p.sub_delay_step * steps),
             ActionId::UndoDelay => match self.ui.earlier_delays.pop() {
@@ -2316,15 +2393,20 @@ impl App {
         if !done {
             return;
         }
-        let kind = match property {
+        let slot = match property {
             "sub-delay" => return self.media.sub_delay = v,
             "volume" => return self.media.volume = v,
             "speed" => return self.media.speed = v,
-            "aid" => TrackKind::Audio,
-            _ => TrackKind::Sub,
+            "aid" => Slot::Audio,
+            "sid" => Slot::Subtitles,
+            _ => Slot::Second,
         };
-        for track in self.media.tracks.iter_mut().filter(|t| t.kind == kind) {
-            track.selected = track.id == v as i64;
+        for track in self.media.tracks.iter_mut().filter(|t| t.kind == slot.kind()) {
+            if track.id == v as i64 {
+                track.slot = Some(slot);
+            } else if track.slot == Some(slot) {
+                track.slot = None;
+            }
         }
     }
 
@@ -2346,10 +2428,13 @@ impl App {
     }
 
     /// Select a track, or none.
-    fn set_track(&mut self, kind: TrackKind, id: Option<i64>) {
-        let property = if kind == TrackKind::Audio { "aid" } else { "sid" };
+    fn set_track(&mut self, slot: Slot, id: Option<i64>) {
+        // mpv refuses a track that shows in the other place already.
+        if slot == Slot::Subtitles && id.is_some() && id == self.chosen(Slot::Second) {
+            self.set_track(Slot::Second, None);
+        }
         let text = id.map_or("no".into(), |id| id.to_string());
-        self.ask(property, id.unwrap_or(0) as f64, &text);
+        self.ask(slot.property(), id.unwrap_or(0) as f64, &text);
     }
 
     fn set_sub_delay(&mut self, v: f64) {
@@ -2374,7 +2459,6 @@ impl App {
     }
 
     fn preview_command(&self, cmd: Command) -> Result<(String, Option<f64>), String> {
-        let is_audio = matches!(cmd, Command::Audio(_));
         let now = self.shown_time().unwrap_or(0.0);
         Ok(match cmd {
             Command::Seek(t) => {
@@ -2405,33 +2489,14 @@ impl App {
                     Some(ch.time),
                 )
             }
-            Command::Audio(p) | Command::Sub(p) => {
-                let kind = if is_audio { TrackKind::Audio } else { TrackKind::Sub };
-                match p {
-                    TrackPick::Off => ("off".into(), None),
-                    TrackPick::Next => ("next track".into(), None),
-                    TrackPick::Id(id) => {
-                        let t = self
-                            .media
-                            .tracks
-                            .iter()
-                            .find(|t| t.kind == kind && t.id == id)
-                            .ok_or("no such track")?;
-                        (t.label(), None)
-                    }
-                    TrackPick::Lang(l) => {
-                        let t = self
-                            .media
-                            .tracks
-                            .iter()
-                            .find(|t| {
-                                t.kind == kind
-                                    && (t.lang.eq_ignore_ascii_case(&l) || t.title.to_lowercase().contains(&l))
-                            })
-                            .ok_or_else(|| format!("no {l} track"))?;
-                        (t.label(), None)
-                    }
-                }
+            Command::Track(slot, pick) => {
+                let track = self.find_track(slot, &pick)?;
+                let next = if pick == TrackPick::Next { "next track" } else { "off" };
+                (track.map_or(next.into(), Track::label), None)
+            }
+            Command::Write(name, over) => {
+                let file = self.picture_file(&name, over)?;
+                (format!("save {}", crate::text::clean(&file.to_string_lossy())), None)
             }
             Command::Profile(name) => (format!("profile {name}"), None),
             Command::Episode(ep) if !self.ctx.is_session() => {
@@ -2537,8 +2602,8 @@ impl App {
                 }
                 Ok(())
             }
-            Command::Audio(p) => self.pick_track(TrackKind::Audio, &p),
-            Command::Sub(p) => self.pick_track(TrackKind::Sub, &p),
+            Command::Track(slot, pick) => self.pick_track(slot, &pick),
+            Command::Write(name, over) => self.save_picture(&name, over),
             Command::Mute => {
                 self.run_action(ActionId::Mute, io);
                 Ok(())
@@ -2623,20 +2688,20 @@ impl App {
                 self.ui.subtitle_position = u32::MAX;
             }
         }
-        for (kind, was, now) in [
+        for (slot, was, now) in [
             (
-                TrackKind::Audio,
+                Slot::Audio,
                 &before.playback.audio_lang,
                 self.settings.playback.audio_lang.clone(),
             ),
             (
-                TrackKind::Sub,
+                Slot::Subtitles,
                 &before.playback.sub_lang,
                 self.settings.playback.sub_lang.clone(),
             ),
         ] {
             if *was != now && !now.is_empty() {
-                let _ = self.pick_track(kind, &TrackPick::Lang(now));
+                let _ = self.pick_track(slot, &TrackPick::Lang(now));
             }
         }
         let full = self.settings.ui.full_terminal;
@@ -3074,9 +3139,8 @@ impl App {
         let up = dir >= 0;
         match r.action.clone() {
             ui::RowAction::None => {}
-            ui::RowAction::Track(kind, id) => {
-                self.set_track(kind, id);
-            }
+            ui::RowAction::Track(slot, id) => self.set_track(slot, id),
+            ui::RowAction::Second => self.cycle_track(Slot::Second, up),
             ui::RowAction::SubScale => {
                 let v = self.settings.subtitles.scale + if up { 0.1 } else { -0.1 };
                 self.settings.subtitles.scale = (v.clamp(0.3, 3.0) * 10.0).round() / 10.0;
@@ -3110,13 +3174,13 @@ impl App {
                 let s = self.settings.playback.speed_step;
                 self.set_speed(self.speed() + if up { s } else { -s });
             }
-            ui::RowAction::Language(kind) => {
+            ui::RowAction::Language(slot) => {
                 // Cycle the preferred language through those on offer.
                 let mut langs: Vec<String> = self
                     .media
                     .tracks
                     .iter()
-                    .filter(|t| t.kind == kind && !t.lang.is_empty())
+                    .filter(|t| t.kind == slot.kind() && !t.lang.is_empty())
                     .map(|t| t.lang.clone())
                     .collect();
                 langs.dedup();
@@ -3125,7 +3189,7 @@ impl App {
                 if langs.len() == 1 {
                     self.say(Tone::Info, "No tagged languages");
                 } else {
-                    let field = if kind == TrackKind::Audio {
+                    let field = if slot == Slot::Audio {
                         &mut self.settings.playback.audio_lang
                     } else {
                         &mut self.settings.playback.sub_lang
@@ -3134,9 +3198,9 @@ impl App {
                     *field = langs[pos].clone();
                     let value = field.clone();
                     if !value.is_empty() {
-                        let _ = self.pick_track(kind, &TrackPick::Lang(value.clone()));
+                        let _ = self.pick_track(slot, &TrackPick::Lang(value.clone()));
                     }
-                    if kind == TrackKind::Audio {
+                    if slot == Slot::Audio {
                         self.set_prop("alang", value);
                         self.remember("playback.audio_lang", |s| &mut s.playback.audio_lang);
                     } else {

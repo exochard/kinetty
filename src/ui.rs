@@ -13,7 +13,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use crate::actions::{ACTIONS, ActionId};
 use crate::app::{App, MenuKind, Tone};
 use crate::config::{Color, Controls, Glyphs, Palette, Rgb, TimeFormat, mix};
-use crate::engine::TrackKind;
+use crate::engine::{Slot, TrackKind};
 use crate::kitty::Placement;
 use crate::term::Size;
 use crate::text::{clock, fit, width};
@@ -442,17 +442,22 @@ fn layout_status(
         right.push((text, Role::Text, Some(Hit::Button(ActionId::SpeedReset))));
     }
     let tracks = Some(Hit::Button(ActionId::Tracks));
-    let name = |kind| {
-        let track = app.media.track(kind)?;
+    let name = |slot| {
+        let track = app.media.track(slot)?;
         Some(short_lang(track.id, &track.lang, &track.title))
     };
     let audio = app.media.tracks.iter().filter(|t| t.kind == TrackKind::Audio);
     if audio.clone().count() > 1 || audio.clone().any(|t| !t.lang.is_empty()) {
-        let text = name(TrackKind::Audio).unwrap_or_else(|| "off".into());
+        let text = name(Slot::Audio).unwrap_or_else(|| "off".into());
         right.push((format!("audio {text}"), Role::Muted, tracks.clone()));
     }
     if app.media.tracks.iter().any(|t| t.kind == TrackKind::Sub) {
-        let text = name(TrackKind::Sub).unwrap_or_else(|| "off".into());
+        let shown: Vec<String> = [Slot::Subtitles, Slot::Second].into_iter().filter_map(name).collect();
+        let text = if shown.is_empty() {
+            "off".into()
+        } else {
+            shown.join("+")
+        };
         right.push((format!("subs {text}"), Role::Muted, tracks));
     }
     // The time comes first; what does not fit beside it goes, languages before the rest.
@@ -671,13 +676,14 @@ pub struct Row {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RowAction {
     None,
-    Track(TrackKind, Option<i64>),
+    Track(Slot, Option<i64>),
+    Second,
     SubScale,
     SubPos,
     SubDelay,
     SubStyle,
     Speed,
-    Language(TrackKind),
+    Language(Slot),
     Quality,
     PickQuality(String),
     AutoSkip(String),
@@ -724,25 +730,29 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                 let mut r = row(
                     t.label(),
                     if t.external { "file" } else { "" },
-                    RowAction::Track(TrackKind::Audio, Some(t.id)),
+                    RowAction::Track(Slot::Audio, Some(t.id)),
                     false,
                 );
-                r.active = t.selected;
+                r.active = t.slot.is_some();
                 rows.push(r);
             }
             rows.push(heading("Subtitles"));
-            let mut off = row("Off", "", RowAction::Track(TrackKind::Sub, None), false);
-            off.active = app.media.track(TrackKind::Sub).is_none();
+            let mut off = row("Off", "", RowAction::Track(Slot::Subtitles, None), false);
+            off.active = app.media.track(Slot::Subtitles).is_none();
             rows.push(off);
             for t in app.media.tracks.iter().filter(|t| t.kind == TrackKind::Sub) {
                 let mut r = row(
                     t.label(),
                     t.codec.clone(),
-                    RowAction::Track(TrackKind::Sub, Some(t.id)),
+                    RowAction::Track(Slot::Subtitles, Some(t.id)),
                     false,
                 );
-                r.active = t.selected;
+                r.active = t.slot == Some(Slot::Subtitles);
                 rows.push(r);
+            }
+            if app.media.tracks.iter().filter(|t| t.kind == TrackKind::Sub).count() > 1 {
+                let second = app.media.track(Slot::Second).map_or("off".into(), |t| t.label());
+                rows.push(row("At the top", second, RowAction::Second, true));
             }
             rows
         }
@@ -821,7 +831,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                     } else {
                         s.playback.sub_lang.clone()
                     },
-                    RowAction::Language(TrackKind::Sub),
+                    RowAction::Language(Slot::Subtitles),
                     false,
                 ),
                 heading("Playback"),
@@ -833,7 +843,7 @@ pub fn menu_rows(app: &App, kind: &MenuKind) -> Vec<Row> {
                     } else {
                         s.playback.audio_lang.clone()
                     },
-                    RowAction::Language(TrackKind::Audio),
+                    RowAction::Language(Slot::Audio),
                     false,
                 ),
             ];

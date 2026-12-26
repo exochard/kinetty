@@ -2889,6 +2889,125 @@ fn a_player_mpv_holds_still_ends_when_asked_to() {
 }
 
 #[test]
+fn a_multiplexer_is_named_when_it_keeps_the_pictures() {
+    let film = clip(30);
+    let mut t = Term::spawn(
+        "inside-tmux",
+        false,
+        &args(&[&film]),
+        Stdio::null(),
+        &[("TMUX", "/tmp/x,1,0")],
+    );
+    assert_eq!(t.wait_exit(PATIENCE), Some(1));
+    let said = t.stderr();
+    assert!(said.contains("Run kinetty outside tmux"), "{said}");
+}
+
+#[test]
+fn the_picture_on_the_screen_is_saved_and_replaced_only_when_asked() {
+    let dir = scratch("save");
+    let film = dir.join("film.mkv");
+    std::fs::copy(clip(30), &film).unwrap();
+    let mut t = paused("save-tty", &["--start", "10", film.to_str().unwrap()], 160, 45);
+    let save = |t: &mut Term, command: &str, says: &str| {
+        t.send(format!("{command}\r").as_bytes());
+        let start = Instant::now();
+        let trace = || std::fs::read_to_string(&t.trace).unwrap();
+        while !trace().lines().any(|l| l.starts_with("say ") && l.contains(says)) {
+            assert!(start.elapsed() < PATIENCE, "{command}: {}", trace());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let shot = dir.join("shot.png");
+    save(&mut t, &format!(":w {}/shot", dir.display()), "Saved");
+    let first = std::fs::read(&shot).unwrap();
+    // The film's own size, whatever the terminal's.
+    let size = |at: usize| u32::from_be_bytes(first[at..at + 4].try_into().unwrap());
+    assert_eq!((&first[1..4], size(16), size(20)), (&b"PNG"[..], 320, 180));
+    // A folder gets a file named after the film and the time.
+    save(&mut t, &format!(":w {}/", dir.display()), "film-00.00.1");
+    std::fs::write(&shot, "mine").unwrap();
+    save(&mut t, &format!(":w {}", shot.display()), "exists; w! replaces it");
+    assert_eq!(std::fs::read(&shot).unwrap(), b"mine");
+    t.send(format!(":w! {}\r", shot.display()).as_bytes());
+    wait_for_trace(&t.trace, &format!("say Saved {}", shot.display()), 2);
+    assert_eq!(std::fs::read(&shot).unwrap(), first);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn two_tracks_of_subtitles_show_at_once() {
+    let dir = scratch("two-subs");
+    let film = dir.join("film.mkv");
+    std::fs::copy(clip(30), &film).unwrap();
+    for lang in ["de", "en"] {
+        let cue = format!("1\n00:00:00,000 --> 00:00:29,000\n{lang}\n");
+        std::fs::write(dir.join(format!("film.{lang}.srt")), cue).unwrap();
+    }
+    let mut t = paused("two-subs-tty", &[film.to_str().unwrap()], 160, 45);
+    let status = |t: &Term, want: &str| {
+        let shown = |r: &String| Some(r.split_once("subs ")?.1.split(' ').next()? == want);
+        t.see(want, |rows| rows.iter().any(|r| shown(r) == Some(true)));
+    };
+    t.send(b":sub en\r");
+    status(&t, "en");
+    t.send(b":sub2 de\r");
+    status(&t, "en+de");
+    // The track that shows at the top moves down, and the top is free.
+    t.send(b":sub de\r");
+    status(&t, "de");
+    // The key offers only what is not on the screen, and then nothing.
+    t.send(b"S");
+    status(&t, "de+en");
+    t.send(b"S");
+    status(&t, "de");
+    t.send(b":sub2 1\r");
+    assert!(t.wait_for("already shown", PATIENCE));
+    // The same choice in the panel, on the row after the tracks.
+    t.send(b"tjjjjl");
+    status(&t, "de+en");
+    t.send(b"\x1b");
+    std::thread::sleep(Duration::from_millis(300));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_spoken_line_is_heard_again() {
+    let (dir, film) = captioned("replay", STATION.as_bytes());
+    let mut t = paused("replay-tty", &["--start", "7", &film], 160, 45);
+    t.sees("0:07");
+    let sent = |t: &Term, back: &str| wait_for_trace(&t.trace, &format!("sub-seek {back} primary"), 1);
+    t.send(b"r");
+    sent(&t, "0");
+    // It plays again from there.
+    t.see("the beginning of the line", |rows| {
+        rows.iter().any(|r| r.contains("0:03") || r.contains("0:04"))
+    });
+    wait_for_trace(&t.trace, "set pause no", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    // The third line has only begun: the one before is meant.
+    let early = ["--start", "8.4", "--set", "engine.options.pause=yes", &film];
+    let mut t = Term::spawn("replay-early", true, &args(&early), Stdio::null(), &[]);
+    assert!(t.playing(PATIENCE));
+    t.sees("0:08");
+    t.send(b"r");
+    sent(&t, "-1");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    let mut t = paused("replay-none", &["--set", "engine.options.sid=no", &film], 160, 45);
+    t.send(b"r");
+    wait_for_trace(&t.trace, "say No subtitles selected", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_caller_that_names_standard_input_does_not_get_the_keyboard() {
     let dir = scratch("keyboard");
     let (session, result) = manifest(&dir, "-", "", None);

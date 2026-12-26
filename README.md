@@ -47,6 +47,8 @@ In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip wi
 | `p` | preview another moment, then Enter to go there |
 | `/` `n` `N` | search the dialogue |
 | `D` | list the dialogue |
+| `r` | hear the line again |
+| `S` | second subtitles, at the top |
 | `y` | copy the playback time |
 | `Ma` `'a` | set mark `a` (capital M), return to it |
 | `v` | loop a section |
@@ -59,7 +61,10 @@ In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip wi
 ```
 :12:34     :+30      :50%      :1.25x
 :au jpn    :sub off  :vol 80   :theme
+:sub2 jpn  :w        :w ~/Pictures/
 ```
+
+`:w` saves the frame as a PNG at the film's own size, with the subtitles that are on it.
 
 The mouse works on the timeline: hover to preview a frame, click to seek. Scrolling changes the volume.
 

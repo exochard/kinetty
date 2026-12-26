@@ -22,6 +22,8 @@ pub enum ActionId {
     Mute,
     CycleAudio,
     CycleSub,
+    CycleSecond,
+    Replay,
     SubDelayDown,
     SubDelayUp,
     UndoDelay,
@@ -161,6 +163,18 @@ pub const ACTIONS: &[Spec] = &[
         name: "cycle-sub",
         help: "Next subtitles",
         keys: &["s"],
+    },
+    Spec {
+        id: ActionId::CycleSecond,
+        name: "cycle-second",
+        help: "Next second subtitles",
+        keys: &["S"],
+    },
+    Spec {
+        id: ActionId::Replay,
+        name: "replay",
+        help: "Replay the spoken line",
+        keys: &["r"],
     },
     Spec {
         id: ActionId::SubDelayDown,
