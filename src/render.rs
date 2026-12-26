@@ -179,6 +179,7 @@ fn render_loop(
     let mut signal = ctx.signal();
     let mut seen_gen = 0u64;
     let mut failures = 0u32;
+    let mut started = false;
     while !stop.load(Ordering::SeqCst) {
         signal.wait(Duration::from_millis(250));
         if stop.load(Ordering::SeqCst) {
@@ -187,7 +188,9 @@ fn render_loop(
         let new_frame = ctx.frame_ready();
         let (t, generation) = *target.lock().unwrap_or_else(|e| e.into_inner());
         let resized = generation != seen_gen;
-        if !(new_frame || resized) || !t.visible || t.width == 0 || t.height == 0 {
+        // Before mpv's first frame there would be only black to show.
+        started |= new_frame;
+        if !started || !(new_frame || resized) || !t.visible || t.width == 0 || t.height == 0 {
             if resized {
                 seen_gen = generation;
             }

@@ -42,6 +42,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 
 - One writer. No other code writes to the terminal while a session runs, so graphics escapes never interleave with text.
 - Text stands on solid cells and never blends into the picture, so it reads the same on a white frame as on a black one. Frames leave mpv unshaded.
+- The shell keeps its screen until the first picture, which the writer sends in the same write that takes the screen. Text drawn before that waits in the writer. Without a picture the main loop asks for the screen after half a second.
 - The previous frame stays until its replacement is placed: frames alternate between image ids 1 and 2, and the old id is deleted after the new placement.
 - Shared memory is used again only after the terminal has reached a later picture: it reads in order and removes each name as it goes. A lock on every buffer lets the next start sweep what a killed player left.
 - A finished picture waits for the time mpv gave it. A new target or a new frame ends the wait.

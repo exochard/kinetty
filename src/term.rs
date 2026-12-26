@@ -166,12 +166,17 @@ impl Drop for QuietStderr {
     }
 }
 
-/// Raw mode, alternate screen, hidden cursor, mouse and paste reporting.
-/// Dropping it restores the saved termios and every mode it set.
+/// Raw mode, and once the writer has something to show the alternate screen
+/// with a hidden cursor, mouse and paste reporting. Dropping it restores the
+/// saved termios and every mode that was set.
 pub struct Session {
     tty: File,
     saved: libc::termios,
     active: bool,
+    /// Whether the player has the screen or the shell still does.
+    taken: Arc<AtomicBool>,
+    /// Suspended while it had the screen.
+    left: bool,
 }
 
 impl Session {
@@ -186,13 +191,18 @@ impl Session {
             tty,
             saved,
             active: false,
+            taken: Arc::default(),
+            left: false,
         };
         session.resume()?;
         Ok(session)
     }
 
-    /// Set raw mode only; used for the capability probe before the screen
-    /// is taken over.
+    /// Whether the player's screen has replaced the shell's.
+    pub fn taken(&self) -> bool {
+        self.taken.load(Ordering::SeqCst)
+    }
+
     fn raw(&self) -> io::Result<()> {
         let mut raw = self.saved;
         // SAFETY: cfmakeraw edits the struct in place.
@@ -207,6 +217,10 @@ impl Session {
     pub fn resume(&mut self) -> io::Result<()> {
         self.raw()?;
         self.active = true;
+        if !std::mem::take(&mut self.left) {
+            return Ok(());
+        }
+        self.taken.store(true, Ordering::SeqCst);
         // Another job may be filling the terminal at this moment.
         write_within(&self.tty, ENTER, Duration::from_secs(2))
     }
@@ -217,10 +231,14 @@ impl Session {
         if !self.active {
             return Ok(());
         }
-        let mut out = Vec::new();
-        kitty::delete_all(&mut out, &crate::render::IMAGE_IDS);
-        out.extend_from_slice(LEAVE);
-        write_within(&self.tty, &out, Duration::from_millis(500))?;
+        if self.taken() {
+            let mut out = Vec::new();
+            kitty::delete_all(&mut out, &crate::render::IMAGE_IDS);
+            out.extend_from_slice(LEAVE);
+            write_within(&self.tty, &out, Duration::from_millis(500))?;
+            self.taken.store(false, Ordering::SeqCst);
+            self.left = true;
+        }
         self.active = false;
         self.restore()
     }
@@ -231,6 +249,8 @@ impl Session {
             tty: self.tty.try_clone()?,
             saved: self.saved,
             active: self.active,
+            taken: self.taken.clone(),
+            left: false,
         })
     }
 
@@ -322,6 +342,8 @@ pub enum Out {
     Text(Vec<u8>),
     /// A frame slot was filled.
     Wake,
+    /// Take the screen, picture or not.
+    Show,
     /// Wait until everything before it is on the terminal.
     Sync(Sender<()>),
     /// Nothing more follows, whoever still holds a sender.
@@ -446,7 +468,8 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn spawn() -> io::Result<Self> {
+    /// The writer takes the screen for `session` along with the first picture.
+    pub fn spawn(session: &Session) -> io::Result<Self> {
         let (cancel, wake) = UnixStream::pair()?;
         let tty = Output {
             tty: output_tty()?,
@@ -454,10 +477,10 @@ impl Writer {
         };
         let (tx, rx) = mpsc::channel();
         let slots = Arc::new(Slots::default());
-        let theirs = slots.clone();
+        let (theirs, taken) = (slots.clone(), session.taken.clone());
         let handle = std::thread::Builder::new()
             .name("tty-writer".into())
-            .spawn(move || write_loop(tty, rx, &theirs))?;
+            .spawn(move || write_loop(tty, rx, &theirs, &taken))?;
         Ok(Writer {
             cancel,
             tx,
@@ -526,17 +549,19 @@ struct Shown {
     video: Option<u32>,
 }
 
-fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots) {
+fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool) {
     let mut shown = Shown { video: None };
     let mut tty = io::BufWriter::with_capacity(1 << 16, tty);
     let mut buf = Vec::new();
     while let Ok(first) = rx.recv() {
         let mut syncs = Vec::new();
         let mut last = false;
+        let mut show = false;
         let mut handle = |m: Out, buf: &mut Vec<u8>| match m {
             Out::End => last = true,
             Out::Text(t) => buf.extend_from_slice(&t),
             Out::Wake => {}
+            Out::Show => show = true,
             Out::Sync(s) => syncs.push(s),
         };
         handle(first, &mut buf);
@@ -547,9 +572,26 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots) {
         if slots.held.load(Ordering::SeqCst) {
             frames.clear();
             buf.clear();
+            show = false;
+        }
+        // Until there is something to see, the shell keeps its screen and what
+        // was drawn waits here.
+        let enter = !taken.load(Ordering::SeqCst);
+        if enter && !show && frames.iter().all(|f| f.z >= 0) {
+            for s in syncs {
+                let _ = s.send(());
+            }
+            if last {
+                return;
+            }
+            continue;
         }
         let start = std::time::Instant::now();
         let written = (|| -> io::Result<()> {
+            if enter {
+                taken.store(true, Ordering::SeqCst);
+                tty.write_all(ENTER)?;
+            }
             for f in &mut frames {
                 // Pick the spare ID here, after the slot has coalesced frames.
                 // Alternating on the render thread could reuse the visible ID.

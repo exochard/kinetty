@@ -85,6 +85,9 @@ fn take_shared(bytes: &mut Vec<u8>) {
     }
 }
 
+/// The first thing sent when the player's screen replaces the shell's.
+const TAKEN: &str = "\x1b[?1049h";
+
 struct Term {
     master: std::fs::File,
     slave: OwnedFd,
@@ -463,7 +466,7 @@ fn refuses_a_terminal_without_graphics_and_restores_it() {
     assert!(err.contains("Kitty graphics"), "{err}");
     assert!(err.contains("windowed player"), "recovery hint missing: {err}");
     assert_eq!(termios(&t.slave), before);
-    assert!(t.output().ends_with("\x1b[?1049l"), "screen not restored");
+    assert!(!t.output().contains(TAKEN), "the shell's screen was touched");
     assert_eq!(t.stdout(), "");
 }
 
@@ -1236,7 +1239,7 @@ fn a_signal_or_ctrl_c_before_the_terminal_answers_restores_it() {
                 "{tag} waited for the answer"
             );
             assert_eq!(termios(&t.slave), before, "{tag}");
-            assert!(t.output().ends_with("\x1b[?1049l"), "{tag}: screen not restored");
+            assert!(!t.output().contains(TAKEN), "{tag}: the shell's screen was touched");
         }
     }
 }
@@ -1277,14 +1280,13 @@ fn library_messages_stay_off_the_picture() {
     assert_eq!(stderr, std::path::Path::new("/dev/null"));
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
-    // The player's own words still arrive once the screen is back.
+    // The player's own words still arrive, on the shell's own screen.
     let broken = scratch("quiet-broken").join("film.mkv");
     std::fs::write(&broken, "not a film").unwrap();
     let mut t = spawn("quiet-error", broken.to_str().unwrap());
     assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
     let out = t.output();
-    let after = out.rsplit_once("\x1b[?1049l").unwrap().1;
-    assert!(after.contains("kinetty: "), "{after:?}");
+    assert!(out.contains("kinetty: ") && !out.contains(TAKEN), "{out:?}");
 }
 
 #[test]
@@ -2639,11 +2641,69 @@ fn captions_a_caller_supplies_are_listed_once() {
 }
 
 #[test]
+fn the_shell_keeps_its_screen_until_there_is_a_picture() {
+    let wait = Duration::from_secs(5);
+    let start = Instant::now();
+    let mut t = Term::spawn("first-picture", true, &args(&["-"]), Stdio::piped(), &[]);
+    // The film comes late, though before the player loses patience.
+    std::thread::sleep(Duration::from_millis(350));
+    let early = t.output();
+    if start.elapsed() < Duration::from_millis(450) {
+        assert!(!early.contains(TAKEN) && !early.contains("a=T"), "{early:?}");
+    }
+    let mut stdin = t.child.stdin.take().unwrap();
+    let film = std::fs::read(clip(30)).unwrap();
+    let feed = std::thread::spawn(move || stdin.write_all(&film));
+    assert!(t.wait_for(TAKEN, wait));
+    // The same write carries the picture, so there is no empty screen between.
+    std::thread::sleep(Duration::from_millis(30));
+    let out = t.output();
+    if start.elapsed() < Duration::from_millis(500) {
+        let (before, after) = out.split_once(TAKEN).unwrap();
+        assert!(!before.contains("\x1b[2J"), "{before:?}");
+        assert!(after.contains("a=T"), "{after:?}");
+    }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.output().matches("\x1b[?1049l").count(), 1);
+    let _ = feed.join();
+
+    // Leaving before there was anything to see leaves no trace of the player.
+    let mut t = Term::spawn("no-picture", true, &args(&["-"]), Stdio::piped(), &[]);
+    let start = Instant::now();
+    assert!(t.wait_for("\x1b[c", wait));
+    std::thread::sleep(Duration::from_millis(100));
+    t.send(b"q");
+    let left = t.wait_exit(wait);
+    if start.elapsed() < Duration::from_millis(450) {
+        assert_eq!(left, Some(0));
+        assert!(!t.output().contains("\x1b[2J"), "{:?}", t.output());
+    }
+}
+
+#[test]
+fn a_film_without_a_picture_shows_its_controls_at_once() {
+    let dir = scratch("sound");
+    let sound = dir.join("sound.flac");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=20"])
+        .arg(&sound)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let mut t = Term::spawn("sound-tty", true, &args(&[sound.to_str().unwrap()]), Stdio::null(), &[]);
+    t.sees("0:20");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_key_before_the_media_opens_says_so() {
     // The pipe stays empty, so the player waits like on a slow connection.
     let mut t = Term::spawn("early", true, &args(&["-"]), Stdio::piped(), &[]);
     let wait = Duration::from_secs(5);
-    assert!(t.wait_for("\x1b_Ga=T", wait));
+    assert!(t.wait_for(TAKEN, wait));
     t.send(b"l");
     wait_for_trace(&t.trace, "say Waiting for media", 1);
     t.send(b":15\r");

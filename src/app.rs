@@ -307,6 +307,7 @@ pub struct Ui {
 pub struct App {
     /// As last read, before anything the viewer changed in the player.
     file_settings: Settings,
+    started: Instant,
     /// A caller's session keeps no settings and has none.
     saver: Option<config::Saver>,
     pub settings: Settings,
@@ -356,6 +357,9 @@ struct Previews {
     tx: Sender<AppEvent>,
 }
 
+/// How long the shell's screen may stay without a picture to replace it.
+const PATIENCE: Duration = Duration::from_millis(500);
+
 /// Stands in for what the panic hook caught until `main` adds it.
 pub const PANICKED: &str = "internal error";
 
@@ -395,7 +399,7 @@ pub fn run(
         );
     }
     let (tx, rx) = mpsc::channel::<AppEvent>();
-    let writer = term::Writer::spawn()?;
+    let writer = term::Writer::spawn(&session)?;
     let input = InputThread::spawn(tx.clone(), tty.try_clone()?)?;
 
     let mut options = crate::engine::base_options();
@@ -441,6 +445,25 @@ pub fn run(
         mpv.command(&["change-list", "http-header-fields", "append", h])
             .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     }
+    // Paths travel as separate list items; no option string is built.
+    for a in &ctx.audio_files {
+        mpv.command(&["change-list", "audio-files", "append", a])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    for (i, source) in ctx.sources.iter().enumerate() {
+        let mode = if i == 0 && ctx.queue_start.is_none() {
+            "replace"
+        } else {
+            "append"
+        };
+        mpv.command(&["loadfile", source, mode])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    if let Some(index) = ctx.queue_start {
+        mpv.command(&["playlist-play-index", &index.to_string()])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    // The file opens while the GPU starts. It waits in `Opening` for its picture's place.
     let mut renderer = Renderer::spawn(mpv.clone(), screen, writer.frames())
         .map_err(|e| anyhow::anyhow!("video output could not start: {e}"))?;
     // Drawn by the GPU, a picture decoded there need not visit main memory.
@@ -476,25 +499,6 @@ pub fn run(
         if let Err(e) = mpv.command(&["vf", "append", &format!("cas={s:.2}")]) {
             crate::text::trace(&format!("sharpening unavailable: {e}"));
         }
-    }
-
-    // Paths travel as separate list items; no option string is built.
-    for a in &ctx.audio_files {
-        mpv.command(&["change-list", "audio-files", "append", a])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-    }
-    for (i, source) in ctx.sources.iter().enumerate() {
-        let mode = if i == 0 && ctx.queue_start.is_none() {
-            "replace"
-        } else {
-            "append"
-        };
-        mpv.command(&["loadfile", source, mode])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-    }
-    if let Some(index) = ctx.queue_start {
-        mpv.command(&["playlist-play-index", &index.to_string()])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
 
     let backend = CrosstermBackend::new(TextSink::new(writer.sender()));
@@ -849,6 +853,7 @@ impl App {
         let skipped = vec![false; ctx.skips.len()];
         App {
             file_settings: settings.clone(),
+            started: Instant::now(),
             saver: None,
             settings,
             config_file: None,
@@ -1044,6 +1049,13 @@ impl App {
         self.refresh_layout(io);
         let mut schedule = crate::schedule::Schedule::new(Instant::now());
         loop {
+            // The first picture takes the screen from the shell. When that is
+            // slow or there is none to come, the controls do.
+            let tracks = &self.media.tracks;
+            let sound_only = !tracks.is_empty() && tracks.iter().all(|t| t.kind != TrackKind::Video);
+            if !io.session.taken() && (sound_only || self.started.elapsed() >= PATIENCE) {
+                let _ = io.writer.sender().send(Out::Show);
+            }
             let wait = schedule.wait(
                 Instant::now(),
                 self.media.paused,
