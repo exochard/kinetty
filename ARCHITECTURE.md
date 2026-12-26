@@ -45,9 +45,11 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - The previous frame stays until its replacement is placed: frames alternate between image ids 1 and 2, and the old id is deleted after the new placement.
 - Shared memory is used again only after the terminal has reached a later picture: it reads in order and removes each name as it goes. A lock on every buffer lets the next start sweep what a killed player left.
 - A finished picture waits for the time mpv gave it. A new target or a new frame ends the wait.
-- When the GPU renderer fails, the software one takes over. The main loop first deselects the video track, or stops a film without sound, because mpv ends an item that loses its only output. Afterwards it brings the track or the item back.
+- When the GPU renderer fails, the software one takes over. mpv plays to its `null` output in between, because it drops the picture of an item that loses its renderer. Nothing is reopened, so a stream or standard input goes on as well.
 - The software renderer cannot turn a picture. `engine::turn_for_software` adds a filter that does, for the player and for previews.
-- An item counts as typed when mpv knows no list or folder it came out of. Any other item has to be a file or a network address, and yt-dlp sees only typed pages and what it found on them.
+- An item counts as typed when mpv knows no list or folder it came out of, and a saved queue remembers which of its files were. Any other item has to be a file or a network address, and yt-dlp sees only typed pages and what it found on them.
+- `engine::limit` keeps an item to itself, for the player and for previews. It sets mpv's `access-references`, `demuxer`, `sub-demuxer` and `audio-demuxer`, and FFmpeg's format and protocol whitelists, which nested files inherit. The player never reads a list to judge what mpv would make of it.
+- Nothing on the main thread waits for a preview decoder. It ends on its own and is joined when the player closes.
 - A caller's options are accepted by exact name. mpv has options under the same prefixes that run commands, load libraries and write files.
 - The check of a local track or list entry and the open that follows use the same absolute path.
 - Teardown order: thumbnails, input, render context, event thread, mpv core, then the screen. The render context holds an `Arc<Mpv>`, so it can never outlive the core.

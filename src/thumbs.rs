@@ -28,7 +28,7 @@ struct Slot {
 pub struct Thumbnailer {
     slot: Arc<Slot>,
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    handle: JoinHandle<()>,
 }
 
 impl Thumbnailer {
@@ -36,6 +36,7 @@ impl Thumbnailer {
         source: String,
         mut options: Vec<(String, String)>,
         headers: Vec<String>,
+        typed: bool,
         tx: Sender<T>,
     ) -> std::io::Result<Self> {
         options.retain(|(k, _)| !matches!(k.as_str(), "hwdec" | "start" | "vf" | "panscan"));
@@ -62,16 +63,12 @@ impl Thumbnailer {
             std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
                 // Reopening libmpv on every hover retains decoder allocations.
                 // Keep one paused core per source with no cache or read-ahead.
-                if let Err(e) = run(&source, &options, &headers, &slot, &stop, &tx) {
+                if let Err(e) = run(&source, &options, &headers, typed, &slot, &stop, &tx) {
                     crate::text::trace(&format!("thumbnails stopped: {e}"));
                 }
             })?
         };
-        Ok(Thumbnailer {
-            slot,
-            stop,
-            handle: Some(handle),
-        })
+        Ok(Thumbnailer { slot, stop, handle })
     }
 
     /// Ask for a picture at `time`, replacing any earlier request.
@@ -85,14 +82,14 @@ impl Thumbnailer {
     }
 }
 
-impl Drop for Thumbnailer {
-    fn drop(&mut self) {
+impl Thumbnailer {
+    /// Ends on its own time: a file that never answers would hold whoever
+    /// waited for it.
+    pub fn stop(self) -> JoinHandle<()> {
         self.stop.store(true, Ordering::SeqCst);
         self.cancel();
         self.slot.cond.notify_one();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        self.handle
     }
 }
 
@@ -100,6 +97,7 @@ fn run<T: From<Thumb>>(
     source: &str,
     options: &[(String, String)],
     headers: &[String],
+    typed: bool,
     slot: &Slot,
     stop: &AtomicBool,
     tx: &Sender<T>,
@@ -123,7 +121,11 @@ fn run<T: From<Thumb>>(
                 crate::text::trace("thumbnails ready");
                 break;
             }
-            Event::Loading(id) => mpv.continue_hook(id),
+            Event::Loading(id) => {
+                crate::engine::limit(&mpv, source, typed);
+                mpv.continue_hook(id);
+            }
+            Event::NotOpened(id) => mpv.continue_hook(id),
             Event::Preloaded(id) => {
                 crate::engine::turn_for_software(&mpv);
                 mpv.continue_hook(id);
@@ -218,4 +220,38 @@ fn run<T: From<Thumb>>(
     }
     drop(ctx);
     Ok(())
+}
+
+#[test]
+fn a_file_that_never_answers_holds_nobody_who_stops_its_previews() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::env::temp_dir().join(format!("kinetty-previews-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (pipe, list) = (dir.join("part.ts"), dir.join("a.m3u8"));
+    let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let stream = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\npart.ts\n#EXT-X-ENDLIST\n";
+    std::fs::write(&list, stream).unwrap();
+    let (tx, _rx) = std::sync::mpsc::channel::<Thumb>();
+    let source = list.to_str().unwrap().to_owned();
+    let previews = Thumbnailer::spawn(source, crate::engine::base_options(), vec![], true, tx).unwrap();
+    // Opens for writing once mpv has it open for reading.
+    let mut held = None;
+    let start = Instant::now();
+    while held.is_none() && start.elapsed() < Duration::from_secs(10) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut open = std::fs::File::options();
+        held = open.write(true).custom_flags(libc::O_NONBLOCK).open(&pipe).ok();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(held.is_some(), "the list was never opened");
+    let start = Instant::now();
+    let thread = previews.stop();
+    assert!(start.elapsed() < Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!thread.is_finished(), "nothing held it, so this shows nothing");
+    drop(held);
+    thread.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

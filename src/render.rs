@@ -233,8 +233,7 @@ fn render_loop(
             // software renderer takes over for the rest of the session.
             Err(e) if ctx.is_gpu() => {
                 crate::text::trace(&format!("GPU rendering failed ({e}); rendering in software"));
-                // Without a renderer mpv drops the video track, and with it a
-                // film that has no sound. The player puts it aside first.
+                // The player tells mpv first, see `App::tick`.
                 stats.gpu_failed.store(true, Ordering::SeqCst);
                 while !stats.released.load(Ordering::SeqCst) {
                     if stop.load(Ordering::SeqCst) {

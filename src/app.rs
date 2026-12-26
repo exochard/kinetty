@@ -118,6 +118,8 @@ pub struct Context {
     pub sources: Vec<String>,
     pub store: Option<crate::watch::Store>,
     pub queue_start: Option<usize>,
+    /// Items of a saved queue that nobody typed.
+    pub listed: std::collections::HashSet<String>,
     pub title: Option<String>,
     pub headers: Vec<String>,
     pub skips: Vec<Skip>,
@@ -145,6 +147,7 @@ impl Context {
             sources,
             store: None,
             queue_start: None,
+            listed: Default::default(),
             episodes: vec![],
             episode: None,
             marks: Default::default(),
@@ -183,6 +186,7 @@ impl Context {
             sources: vec![m.source],
             store: None,
             queue_start: None,
+            listed: Default::default(),
             episodes: m
                 .episodes
                 .into_iter()
@@ -307,6 +311,9 @@ pub struct Ui {
 pub struct App {
     /// As last read, before anything the viewer changed in the player.
     file_settings: Settings,
+    unconfirmed: Vec<Unconfirmed>,
+    /// Requests for a caller's captions, and what to call them.
+    captions_asked: Vec<(u64, String)>,
     /// A caller's session keeps no settings and has none.
     saver: Option<config::Saver>,
     pub settings: Settings,
@@ -334,16 +341,14 @@ pub struct App {
     episode_pick: Option<String>,
     pub nav: crate::navigation::Navigation,
     previews: Previews,
+    rules: Rules,
     reported_failure: Option<String>,
     /// The picture is drawn by the GPU, as last seen, and the video track.
     on_gpu: bool,
     /// The player chose to decode on the GPU, and may take that back.
     decodes_on_gpu: bool,
-    video_track: Option<i64>,
-    /// A track or an item is set aside until the software renderer is there.
-    aside: bool,
-    /// The item to open again after that, and where it was.
-    reopen: Option<(usize, Option<f64>)>,
+    /// The GPU renderer is gone and the software one not there yet.
+    between_renderers: bool,
     dialogue: Option<crate::dialogue::Load>,
 }
 
@@ -351,9 +356,25 @@ pub struct App {
 /// replaced when the playing item changes.
 struct Previews {
     worker: Option<Thumbnailer>,
+    /// Told to stop, but not gone yet.
+    leaving: Vec<JoinHandle<()>>,
     source: String,
     options: Vec<(String, String)>,
     tx: Sender<AppEvent>,
+}
+
+impl Previews {
+    fn close(&mut self) {
+        self.leaving.retain(|thread| !thread.is_finished());
+        self.leaving.extend(self.worker.take().map(Thumbnailer::stop));
+    }
+}
+
+/// A setting on its way to the file.
+struct Unconfirmed {
+    key: &'static str,
+    id: u64,
+    apply: Box<dyn FnOnce(&mut Settings)>,
 }
 
 /// Stands in for what the panic hook caught until `main` adds it.
@@ -433,9 +454,10 @@ pub fn run(
     let rules = Rules {
         session: ctx.is_session(),
         typed_pages: pages && !settings.engine.options.contains_key("ytdl"),
+        listed: std::mem::take(&mut ctx.listed),
     };
     let mut engine =
-        Engine::start(&options, rules, tx.clone()).map_err(|e| anyhow::anyhow!("mpv could not start: {e}"))?;
+        Engine::start(&options, rules.clone(), tx.clone()).map_err(|e| anyhow::anyhow!("mpv could not start: {e}"))?;
     let mpv = engine.mpv.clone();
     for h in &ctx.headers {
         mpv.command(&["change-list", "http-header-fields", "append", h])
@@ -512,10 +534,12 @@ pub fn run(
     );
     app.previews = Previews {
         worker: None,
+        leaving: Vec::new(),
         source: String::new(),
         options: options.clone(),
         tx,
     };
+    app.rules = rules;
     app.decodes_on_gpu = decodes_on_gpu;
     app.config_file = config_file;
     app.profile_arg = profile_arg;
@@ -532,14 +556,14 @@ pub fn run(
         )?);
     }
 
-    if let Some(missing) = app.no_theme() {
-        app.say(Tone::Info, missing);
-    }
-    if !app.ctx.ignored.is_empty() {
-        app.say(
-            Tone::Info,
-            format!("Left out from the caller: {}", app.ctx.ignored.join(", ")),
-        );
+    let left_out = Some(app.ctx.ignored.join(", ")).filter(|names| !names.is_empty());
+    let notes = [
+        app.no_theme(),
+        left_out.map(|names| format!("Left out from the caller: {names}")),
+    ];
+    let notes: Vec<String> = notes.into_iter().flatten().collect();
+    if !notes.is_empty() {
+        app.say(Tone::Info, notes.join(". "));
     }
 
     let mut io = Io {
@@ -566,36 +590,44 @@ pub fn run(
         Err(_) => app.end = Some((EndKind::Error, Some(PANICKED.into()))),
     }
     let outcome = app.outcome();
+    // Silent at once, while what was watched is written down.
+    app.set_prop("pause", "yes".into());
+    let mut saved = app.ctx.store.as_mut().map(|store| {
+        // Leaving before the first picture keeps the place.
+        store.finish(app.media.time.or(store.left), &app.nav.marks, &app.nav.changed)
+    });
+    // From here on mpv has to answer. The place needs only the disk, however
+    // slow that is.
     let rescue = {
         let (result, outcome) = (app.ctx.result.clone(), outcome.clone());
         term::Rescue::start(&session, &writer, move || {
-            if let Some(path) = result {
-                let _ = crate::session::write_result(&path, &outcome);
+            if let Some(path) = &result {
+                let _ = crate::session::write_result(path, &outcome);
+            } else if let Some(e) = outcome.error.as_ref().filter(|_| outcome.reason == EndKind::Error) {
+                crate::text::complain(e);
             }
             outcome.exit_code().into()
         })
     };
-    // Silent at once, while what was watched is written down.
-    app.set_prop("pause", "yes".into());
     // mpv discards the active index on stop, so the queue is copied first.
-    if app.media.loaded
-        && let Some(store) = &mut app.ctx.store
-    {
-        store.snapshot(&app.engine);
+    if let Some(store) = &mut app.ctx.store {
+        if app.media.loaded {
+            store.snapshot(&app.engine, &app.rules);
+        }
+        let queue = store.save_queue();
+        saved = saved.map(|place| place.and(queue));
     }
-    let saved = app.ctx.store.as_mut().map(|store| {
-        // Leaving before the first picture keeps the place.
-        store.finish(app.media.time.or(store.left), &app.nav.marks, &app.nav.changed)?;
-        store.save_queue()
-    });
     let _ = app.engine.command(&["stop"]);
 
     // Teardown order: output producers, the render context, the event
     // thread, then the core, then the screen.
-    app.previews.worker = None;
+    app.previews.close();
+    for thread in app.previews.leaving.drain(..) {
+        let _ = thread.join();
+    }
     let unsaved = app.saver.take().map(|saver| {
         saver.flush();
-        saver.failures()
+        saver.written()
     });
     input.stop();
     renderer.shutdown();
@@ -617,7 +649,7 @@ pub fn run(
     if let Some(Err(e)) = saved {
         crate::text::complain(&format!("could not save local history: {e}"));
     }
-    for (_, e) in unsaved.unwrap_or_default() {
+    for e in unsaved.unwrap_or_default().into_iter().filter_map(|w| w.error) {
         crate::text::complain(&format!("setting not saved: {e}"));
     }
     Ok(outcome)
@@ -849,6 +881,8 @@ impl App {
         let skipped = vec![false; ctx.skips.len()];
         App {
             file_settings: settings.clone(),
+            unconfirmed: Vec::new(),
+            captions_asked: Vec::new(),
             saver: None,
             settings,
             config_file: None,
@@ -903,16 +937,16 @@ impl App {
             nav: Default::default(),
             previews: Previews {
                 worker: None,
+                leaving: Vec::new(),
                 source: String::new(),
                 options: Vec::new(),
                 tx: mpsc::channel().0,
             },
             reported_failure: None,
+            rules: Rules::default(),
             on_gpu,
             decodes_on_gpu: false,
-            video_track: None,
-            aside: false,
-            reopen: None,
+            between_renderers: false,
             dialogue: None,
         }
     }
@@ -1125,12 +1159,15 @@ impl App {
         }
         if self.on_gpu && self.renderer_stats.gpu_failed.load(Ordering::SeqCst) {
             self.on_gpu = false;
-            self.put_video_aside();
+            // mpv drops the picture of an item that loses its renderer, and
+            // with it a film without sound. This output needs none.
+            self.set_now("vo", "null");
+            self.between_renderers = true;
             self.renderer_stats.released.store(true, Ordering::SeqCst);
         }
-        if self.aside && !self.renderer_stats.gpu.load(Ordering::SeqCst) {
-            self.aside = false;
-            self.bring_video_back();
+        if self.between_renderers && !self.renderer_stats.gpu.load(Ordering::SeqCst) {
+            self.between_renderers = false;
+            self.show_in_software();
         }
         let failure = self
             .renderer_stats
@@ -1181,30 +1218,21 @@ impl App {
         dirty
     }
 
-    /// Let go of the renderer that is about to change. With sound the item
-    /// plays on; without, no track would be left and mpv would end it.
-    fn put_video_aside(&mut self) {
-        let sound = self.media.track(TrackKind::Audio).is_some();
-        let _ = match self.media.playlist_pos.filter(|_| !sound) {
-            Some(index) => {
-                self.reopen = Some((index, self.media.time));
-                self.engine.command(&["stop", "keep-playlist"])
-            }
-            None => self.engine.command(&["set", "vid", "no"]),
-        };
-        self.aside = true;
+    /// Bring the picture to the renderer that took over.
+    fn show_in_software(&mut self) {
+        // It cannot read the GPU's memory.
+        if self.decodes_on_gpu {
+            self.set_now("hwdec", "auto-copy");
+        }
+        crate::engine::turn_for_software(&self.engine);
+        self.set_now("vo", "libmpv");
     }
 
-    fn bring_video_back(&mut self) {
-        // The software renderer cannot read the GPU's memory.
-        if self.decodes_on_gpu {
-            self.set_prop("hwdec", "auto-copy".into());
-        }
-        if let Some((index, _)) = self.reopen {
-            self.async_cmd(&["playlist-play-index", &index.to_string()]);
-        } else if let Some(id) = self.video_track {
-            crate::engine::turn_for_software(&self.engine);
-            self.set_prop("vid", id.to_string());
+    /// Set a property and wait until mpv has it.
+    fn set_now(&self, name: &str, value: &str) {
+        match self.engine.command(&["set", name, value]) {
+            Ok(()) => crate::text::trace(&format!("set {name} {value}")),
+            Err(e) => crate::text::trace(&format!("cannot set {name}: {e}")),
         }
     }
 
@@ -1312,10 +1340,7 @@ impl App {
                     Prop::AudioDelay(_) => {}
                     Prop::Chapter(v) => m.chapter = v,
                     Prop::Chapters(v) => m.chapters = v,
-                    Prop::Tracks(v) => {
-                        m.tracks = v;
-                        self.video_track = m.track(TrackKind::Video).map(|t| t.id).or(self.video_track);
-                    }
+                    Prop::Tracks(v) => m.tracks = v,
                     Prop::Title(v) => m.title = v,
                     Prop::Cached(v) => m.cached = v,
                     Prop::Width(v) => m.width = v,
@@ -1324,7 +1349,7 @@ impl App {
                     Prop::Idle(v) => {
                         m.idle = v;
                         // Idle after something played: the playlist is done.
-                        if v && m.loaded && self.reopen.is_none() {
+                        if v && m.loaded {
                             self.end.get_or_insert((EndKind::Eof, None));
                         }
                     }
@@ -1332,7 +1357,7 @@ impl App {
                     Prop::PlaylistCount(v) => m.playlist_count = v,
                     Prop::Path(v) => {
                         if m.path != v {
-                            self.previews.worker = None;
+                            self.previews.close();
                         }
                         m.path = v;
                         self.ui.thumb_asked = None;
@@ -1351,7 +1376,7 @@ impl App {
                     let store = self.ctx.store.as_ref().filter(|_| !fixed)?;
                     store.position(&self.engine.property("path")?)
                 };
-                if let Some(at) = self.reopen.map_or_else(saved, |(_, at)| at) {
+                if let Some(at) = saved() {
                     crate::text::trace(&format!("resume at {at:.3}"));
                     let _ = self
                         .engine
@@ -1377,13 +1402,8 @@ impl App {
                 self.dialogue = None;
                 self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
                 self.close_precision(io);
-                // The same item again keeps the marks set in it.
-                let again = self.reopen.take().map(|_| std::mem::take(&mut self.nav));
                 self.nav = crate::navigation::Navigation {
-                    marks: again
-                        .as_ref()
-                        .map_or_else(|| self.ctx.marks.clone(), |nav| nav.marks.clone()),
-                    changed: again.map(|nav| nav.changed).unwrap_or_default(),
+                    marks: self.ctx.marks.clone(),
                     ..Default::default()
                 };
                 self.ui.pending_seek = None;
@@ -1433,7 +1453,11 @@ impl App {
                         args.push(s.lang.clone());
                     }
                     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    self.async_cmd(&refs);
+                    if let Some(id) = self.send_cmd(&refs) {
+                        let name = args.get(3).filter(|n| !n.is_empty());
+                        let name = name.cloned().unwrap_or_else(|| crate::text::address_name(&args[1]));
+                        self.captions_asked.push((id, crate::text::clean(&name)));
+                    }
                 }
                 true
             }
@@ -1455,7 +1479,6 @@ impl App {
                 }
                 match reason {
                     EndReason::Error(e) => {
-                        self.reopen = None;
                         let msg = self.refused.take().unwrap_or_else(|| format!("Playback failed: {e}"));
                         self.last_error = Some(msg.clone());
                         self.say(Tone::Error, msg.clone());
@@ -1477,7 +1500,13 @@ impl App {
                     .auto_skip_seek
                     .take_if(|(want, _)| *want == id)
                     .map(|(_, kind)| kind);
+                let asked = self.captions_asked.iter().position(|(want, _)| *want == id);
+                let captions = asked.map(|i| self.captions_asked.swap_remove(i).1);
                 match (error, skip) {
+                    (Some(_), _) if captions.is_some() => {
+                        let name = captions.unwrap_or_default();
+                        self.say(Tone::Error, format!("Captions not opened: {name}"));
+                    }
                     (Some(e), Some(kind)) => {
                         self.say(Tone::Error, format!("Could not skip {kind}: {e}"));
                     }
@@ -1862,45 +1891,49 @@ impl App {
     /// Write the current value of a setting to the settings file. False means
     /// it lasts for this run: a caller session, or a value a profile or the
     /// command line decides. A write that fails is reported by `check_saved`.
-    fn save(&mut self, key: &'static str) -> bool {
+    fn save(&mut self, key: &'static str) -> Option<u64> {
         if self.ctx.is_session() {
-            return false;
+            return None;
         }
         if let Some(by) = self.controller(key) {
             self.say(Tone::Info, format!("For this run only: {by} sets {key}"));
-            return false;
+            return None;
         }
-        let Some(saver) = &self.saver else { return false };
-        saver.set(key, config::saved(&self.settings, key));
-        true
+        Some(self.saver.as_ref()?.set(key, config::saved(&self.settings, key)))
     }
 
-    /// Settings that did not reach the file last for this run. True when
-    /// there was one.
+    /// Hear what became of saved settings. `file_settings` follows the file and
+    /// not the wish, so a value that did not get there lasts for this run. True
+    /// when there was one.
     fn check_saved(&mut self) -> bool {
-        let failed = self.saver.as_ref().map(config::Saver::failures).unwrap_or_default();
-        for (key, e) in &failed {
-            if *key == "theme.name" {
+        let written = self.saver.as_ref().map(config::Saver::written).unwrap_or_default();
+        let mut failed = false;
+        for config::Written { key, id, error } in written {
+            let (heard, rest) = std::mem::take(&mut self.unconfirmed)
+                .into_iter()
+                .partition(|w: &Unconfirmed| w.key == key && w.id <= id);
+            self.unconfirmed = rest;
+            let Some(e) = error else {
+                if let Some(newest) = Vec::into_iter(heard).last() {
+                    (newest.apply)(&mut self.file_settings);
+                }
+                continue;
+            };
+            failed = true;
+            if key == "theme.name" {
                 let name = self.settings.theme.name.as_deref().unwrap_or("default");
                 self.overrides.push(theme_override(name));
-            } else if let Ok(s) = config::load(
-                self.profile_arg.as_deref(),
-                &self.overrides,
-                self.config_file.as_deref(),
-            ) {
-                self.file_settings = s;
             }
             self.say(Tone::Error, format!("Not saved: {e}"));
         }
-        !failed.is_empty()
+        failed
     }
 
-    /// Save a setting and count it as the file's own, so reloading an
-    /// unchanged file keeps it.
-    fn remember<T: Clone>(&mut self, key: &'static str, field: fn(&mut Settings) -> &mut T) {
-        if self.save(key) {
+    fn remember<T: Clone + 'static>(&mut self, key: &'static str, field: fn(&mut Settings) -> &mut T) {
+        if let Some(id) = self.save(key) {
             let now = field(&mut self.settings).clone();
-            *field(&mut self.file_settings) = now;
+            let apply = Box::new(move |s: &mut Settings| *field(s) = now);
+            self.unconfirmed.push(Unconfirmed { key, id, apply });
         }
     }
 
@@ -2494,7 +2527,7 @@ impl App {
             self.toggle_full(io);
         }
         if !self.settings.ui.thumbnails {
-            self.previews.worker = None;
+            self.previews.close();
         }
     }
 
@@ -2508,7 +2541,7 @@ impl App {
         if let Some(saver) = &self.saver {
             saver.flush();
         }
-        self.check_saved();
+        let unsaved = self.check_saved();
         match config::load(profile.as_deref(), &self.overrides, self.config_file.as_deref()) {
             Ok(mut s) => {
                 let engine_changed = s.engine != self.settings.engine;
@@ -2523,9 +2556,10 @@ impl App {
                 } else {
                     ""
                 };
-                match self.no_theme() {
-                    Some(missing) => self.say(Tone::Info, missing),
-                    None => self.say(Tone::Info, format!("Settings reloaded{note}")),
+                // What went wrong a moment ago stays on the screen.
+                if !unsaved {
+                    let done = self.no_theme().unwrap_or_else(|| "Settings reloaded".into());
+                    self.say(Tone::Info, format!("{done}{note}"));
                 }
             }
             Err(e) => self.say(Tone::Error, format!("Kept the previous settings: {e}")),
@@ -3027,7 +3061,7 @@ impl App {
                     self.ui.menus.pop();
                     // A saved pick lives in the file; any other stays an
                     // override so that reloading keeps it for the run.
-                    if self.save("theme.name") {
+                    if self.save("theme.name").is_some() {
                         self.overrides.retain(|o| !o.starts_with("theme.name="));
                     } else {
                         self.overrides = overrides;
@@ -3053,7 +3087,7 @@ impl App {
             ui::RowAction::Thumbnails => {
                 self.settings.ui.thumbnails = !self.settings.ui.thumbnails;
                 if !self.settings.ui.thumbnails {
-                    self.previews.worker = None;
+                    self.previews.close();
                 }
                 self.remember("ui.thumbnails", |s| &mut s.ui.thumbnails);
             }
@@ -3293,9 +3327,12 @@ impl App {
             return None;
         }
         if self.previews.worker.is_none() || self.previews.source != path {
-            self.previews.worker = None;
+            self.previews.close();
+            let at = self.engine.property("playlist-playing-pos").unwrap_or_default();
+            let typed = self.rules.typed(&self.engine, &at, &path);
             let p = &self.previews;
-            let w = Thumbnailer::spawn(path.clone(), p.options.clone(), self.ctx.headers.clone(), p.tx.clone()).ok()?;
+            let (options, headers) = (p.options.clone(), self.ctx.headers.clone());
+            let w = Thumbnailer::spawn(path.clone(), options, headers, typed, p.tx.clone()).ok()?;
             self.previews.worker = Some(w);
             self.previews.source = path;
         }

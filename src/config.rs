@@ -797,45 +797,56 @@ pub fn save(file: Option<&Path>, key: &str, value: Option<toml_edit::Value>) -> 
     crate::session::write_file(&path, doc.to_string().as_bytes(), mode).map_err(fail)
 }
 
-type Unsaved = Vec<(&'static str, String)>;
+/// What became of one [`Saver::set`]. Values it replaced on the way are not
+/// heard of again.
+#[derive(Debug, PartialEq)]
+pub struct Written {
+    pub key: &'static str,
+    pub id: u64,
+    pub error: Option<String>,
+}
 
 /// Writes settings away from the interface, which must not wait for a disk.
 /// Of several values for one key only the newest is written.
 pub struct Saver {
     tx: Option<Sender<Job>>,
-    failed: Arc<Mutex<Unsaved>>,
+    written: Arc<Mutex<Vec<Written>>>,
+    sent: std::cell::Cell<u64>,
     thread: Option<JoinHandle<()>>,
 }
 
 enum Job {
-    Set(&'static str, Option<toml_edit::Value>),
+    Set(&'static str, u64, Option<toml_edit::Value>),
     Done(Sender<()>),
 }
 
 impl Saver {
-    /// `wake` runs after a failure, which [`Saver::failures`] then returns.
+    /// `wake` runs after a failure, which [`Saver::written`] then tells of.
     pub fn spawn(
         mut write: impl FnMut(&str, Option<toml_edit::Value>) -> Result<(), String> + Send + 'static,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<Self> {
         let (tx, rx) = channel();
-        let failed = Arc::new(Mutex::new(Unsaved::new()));
-        let theirs = failed.clone();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let theirs = written.clone();
         let thread = std::thread::Builder::new().name("settings".into()).spawn(move || {
             while let Ok(first) = rx.recv() {
                 let mut newest = BTreeMap::new();
                 let mut waiting = Vec::new();
                 for job in std::iter::once(first).chain(rx.try_iter()) {
                     match job {
-                        Job::Set(key, value) => {
-                            newest.insert(key, value);
+                        Job::Set(key, id, value) => {
+                            newest.insert(key, (id, value));
                         }
                         Job::Done(tx) => waiting.push(tx),
                     }
                 }
-                for (key, value) in newest {
-                    if let Err(e) = write(key, value) {
-                        theirs.lock().unwrap_or_else(|e| e.into_inner()).push((key, e));
+                for (key, (id, value)) in newest {
+                    let error = write(key, value).err();
+                    let failed = error.is_some();
+                    let done = Written { key, id, error };
+                    theirs.lock().unwrap_or_else(|e| e.into_inner()).push(done);
+                    if failed {
                         wake();
                     }
                 }
@@ -845,15 +856,19 @@ impl Saver {
         })?;
         Ok(Saver {
             tx: Some(tx),
-            failed,
+            written,
+            sent: Default::default(),
             thread: Some(thread),
         })
     }
 
-    pub fn set(&self, key: &'static str, value: Option<toml_edit::Value>) {
+    pub fn set(&self, key: &'static str, value: Option<toml_edit::Value>) -> u64 {
+        let id = self.sent.get() + 1;
+        self.sent.set(id);
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Job::Set(key, value));
+            let _ = tx.send(Job::Set(key, id, value));
         }
+        id
     }
 
     /// Wait until everything handed over is in the file or has failed.
@@ -866,9 +881,9 @@ impl Saver {
         }
     }
 
-    /// What could not be written since the last call.
-    pub fn failures(&self) -> Unsaved {
-        std::mem::take(&mut self.failed.lock().unwrap_or_else(|e| e.into_inner()))
+    /// What was written, or could not be, since the last call.
+    pub fn written(&self) -> Vec<Written> {
+        std::mem::take(&mut self.written.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -1001,7 +1016,7 @@ mod tests {
             move |key, value| {
                 started.send(()).unwrap();
                 // Not for ever: more writes than expected fail below.
-                let _ = gate.recv_timeout(std::time::Duration::from_secs(1));
+                let _ = gate.recv_timeout(std::time::Duration::from_secs(20));
                 log.lock().unwrap().push((key.to_owned(), value.map(|v| v.to_string())));
                 if key == "ui.glyphs" { Err("full".into()) } else { Ok(()) }
             },
@@ -1015,7 +1030,7 @@ mod tests {
             saver.set("subtitles.scale", Some(v.into()));
         }
         saver.set("ui.glyphs", None);
-        assert!(written.lock().unwrap().is_empty() && saver.failures().is_empty());
+        assert!(written.lock().unwrap().is_empty() && saver.written().is_empty());
         for _ in 0..3 {
             go.send(()).unwrap();
         }
@@ -1030,8 +1045,20 @@ mod tests {
             ]
         );
         wakes.recv().unwrap();
-        assert_eq!(saver.failures(), [("ui.glyphs", "full".to_owned())]);
-        assert!(saver.failures().is_empty());
+        let told = |key, id, error: Option<&str>| Written {
+            key,
+            id,
+            error: error.map(str::to_owned),
+        };
+        assert_eq!(
+            saver.written(),
+            [
+                told("subtitles.scale", 1, None),
+                told("subtitles.scale", 4, None),
+                told("ui.glyphs", 5, Some("full"))
+            ]
+        );
+        assert!(saver.written().is_empty());
     }
 
     #[test]
