@@ -539,29 +539,34 @@ pub fn network(address: &str) -> bool {
     scheme(address).is_some_and(|(name, _)| NETWORK.contains(&name.to_ascii_lowercase().as_str()))
 }
 
-/// Whether an address opens a port of this machine and plays what somebody
-/// sends there. A multicast group is a sender with a name of its own.
+/// Whether an address may open a port of this machine and play what somebody
+/// sends there. Every library reads an address in its own way, so one of these
+/// passes only in its plainest form.
 fn waits(address: &str) -> bool {
     let Some((name, rest)) = scheme(address) else {
         return false;
     };
-    let (host, options) = rest.split_once(['?', '#']).unwrap_or((rest, ""));
-    let host = host.split('/').next().unwrap_or_default();
-    let asked = |option: &str| match option.split_once('=').unwrap_or((option, "")) {
-        ("mode", mode) => mode != "caller",
-        // `m%6fde` is `mode` too, and nobody has a reason to write it so.
-        (name, _) => name == "listen" || name.contains('%'),
+    let plain = |option: &str| {
+        let (name, value) = option.split_once('=').unwrap_or((option, ""));
+        let known = name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+        known && !name.eq_ignore_ascii_case("listen") && (!name.eq_ignore_ascii_case("mode") || value == "caller")
     };
+    // A multicast group is a sender with a name of its own. Where the system
+    // refuses the port, or the group needs an interface, FFmpeg listens to
+    // everybody instead.
     let group = || {
-        let host = host.rsplit('@').next().unwrap_or_default();
-        let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_multicast())
+        let place = rest.strip_prefix('@').unwrap_or(rest);
+        let place = place
+            .strip_suffix('/')
+            .unwrap_or(place)
+            .parse::<std::net::SocketAddrV4>();
+        place.is_ok_and(|place| place.ip().is_multicast() && place.port() >= 1024)
     };
     match name.to_ascii_lowercase().as_str() {
         "udp" | "udplite" | "rtp" | "srtp" => !group(),
-        "rist" if host.starts_with('@') => true,
-        "srt" | "rist" | "tcp" | "rtmp" => options.split(['&', '?', '#']).any(asked),
+        // One address can name several ends, each of which may wait.
+        "rist" => true,
+        "srt" | "tcp" | "rtmp" => !rest.split(['?', '#', '&', ';']).skip(1).all(plain),
         _ => false,
     }
 }
@@ -888,11 +893,19 @@ mod tests {
             "srt://x.org:1?mode=caller&mode=listener",
             "srt://127.0.0.1:47411?m%6fde=listener",
             "srt://127.0.0.1:47411?mode=caller&%6Dode=listener",
+            "srt://x.org:1?a=b;mode=listener",
+            "srt://x.org:1#?mode=listener",
             "rist://@127.0.0.1:47412",
+            "rist:///@:47412",
+            "rist://127.0.0.1:47411,rist://@:47412",
             "tcp://0.0.0.0:80?listen=1",
             "rtmp://0.0.0.0/live?listen=1",
             "udp://127.0.0.1:1234",
             "udp://@:1234",
+            "udp://239.1.1.1:80",
+            "udp://239.1.1.1:1234?localport=5000",
+            "udp://x@239.1.1.1:1234",
+            "rtp://[ff02::1]:5004",
             "rtp://[::1]:5004",
             "rtp://x.org:5004",
         ] {
@@ -902,9 +915,10 @@ mod tests {
             "srt://x.org:1?mode=caller",
             "srt://x.org:1",
             "srt://x.org:1?streamid=%23!::r%3Dlive",
-            "rist://x.org:1",
+            "srt://x.org:1?mode=caller&latency=200#live",
+            "tcp://x.org:1",
             "udp://@239.1.1.1:1234",
-            "rtp://[ff02::1]:5004?ttl=2",
+            "rtp://239.1.1.1:5004/",
             "https://x.org/a?mode=listener&listen=1",
         ] {
             assert!(openable(good) && track(good).is_some(), "{good}");

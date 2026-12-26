@@ -3,9 +3,17 @@
 # Titles come out of film files, so nothing here may evaluate one.
 _kinetty_recent() {
     local kinetty=$1 typed=$2 cur=$3 quote= before name left word same=1 words=()
+    # Inside a word there is no telling which letters the name would replace.
+    [[ ${COMP_LINE:COMP_POINT} == [![:space:]]* || $typed != *"$cur" ]] && return
     if [[ $typed == [\"\']* ]]; then
         quote=${typed:0:1} typed=${typed:1} cur=
     fi
+    # A quote further on would hold the rest of the name.
+    word=$typed
+    [[ $quote == \' ]] || word=${word//\\?/}
+    case $quote$word in
+        \'*\'* | \"*\"* | [!\"\']*[\"\']*) return ;;
+    esac
     # What was typed up to where bash puts the rest, and all of it, as a name.
     before=${typed%"$cur"}
     [[ $quote ]] && before=

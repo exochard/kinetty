@@ -207,7 +207,7 @@ An entry of a playlist or a folder may be a file, a folder, another playlist or 
 
 Two things reach further. A Matroska film with linked chapters finds the parts in its own folder, unless that folder holds a pipe, a device, or a folder with the name of captions or sound, such as `film.srt`. A stream or a list from the network may name more addresses there, but no file on your machine.
 
-An address that waits for somebody to send, rather than asking for the film, plays only when you type it: `srt://` and `rist://` as listeners, and `udp://` and `rtp://` unless they name a multicast group.
+An address that waits for somebody to send, rather than asking for the film, plays only when you type it: `srt://` as a listener, every `rist://`, and every `udp://` and `rtp://` except a plain multicast group such as `udp://@239.1.1.1:1234`, without options.
 
 After `--resume` or `-r`, whatever came out of a list or a folder keeps these limits.
 

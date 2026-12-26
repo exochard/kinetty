@@ -5285,14 +5285,17 @@ fn every_option_can_be_completed() {
     ];
     let fake = format!("cat <<'END'\n{}\tseen\nEND", names.join("\tseen\n"));
     std::fs::write(dir.join("kinetty"), format!("#!/bin/sh\n{fake}\n")).unwrap();
-    let script = "compopt() { :; }; . \"$1\"; text=$2; shift 2; COMP_WORDS=(\"$@\"); COMP_CWORD=$(($# - 1))
+    let script = "compopt() { :; }; . \"$1\"; text=$2; COMP_LINE=$3; COMP_POINT=$4; shift 4; COMP_WORDS=(\"$@\"); COMP_CWORD=$(($# - 1))
         _kinetty \"$1\" \"$text\"; printf '%s\\n' \"${COMPREPLY[@]}\"";
     // The words as bash splits them, and the end of them that it replaces.
-    let complete = |words: &[&str], text: &str| {
+    let press = |words: &[&str], text: &str, after: usize| {
+        let line = format!("./complete {}", words.concat());
+        let cursor = (line.chars().count() - after).to_string();
         let mut bash = Command::new("bash");
         bash.args(["--norc", "-c", script, "bash"]);
         bash.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("completions/kinetty.bash"));
-        bash.args([text, "./complete"]).args(words).current_dir(&dir);
+        bash.args([text, &line, &cursor, "./complete"]).args(words);
+        bash.current_dir(&dir);
         let out = bash.output().unwrap();
         assert!(out.stderr.is_empty(), "{out:?}");
         String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
@@ -5300,6 +5303,7 @@ fn every_option_can_be_completed() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::rename(dir.join("kinetty"), dir.join("complete")).unwrap();
     std::fs::set_permissions(dir.join("complete"), PermissionsExt::from_mode(0o755)).unwrap();
+    let complete = |words: &[&str], text: &str| press(words, text, 0);
     let rest = r"\ \$\(touch\ owned\)\ \`touch\ owned\`\;x";
     let two = r#"Two\ \"x\""#;
     for (words, text, want) in [
@@ -5323,9 +5327,17 @@ fn every_option_can_be_completed() {
         (&["'Wh"], "Wh", "What!\nWhAT ELSE".into()),
         (&["\"Wh"], "Wh", "WhAT ELSE".into()),
         (&[r"what\ "], r"what\ ", r"WHAT\ ELSE".into()),
+        // An open quote inside a word would take the rest of the name in.
+        (&["Ocean's"], "s", String::new()),
+        (&["Ocean'"], "", String::new()),
+        (&["\"Me@Home::Two \"x"], "x", String::new()),
+        (&[r"Ocean\'"], r"Ocean\'", r"Ocean\'s\ 11".into()),
     ] {
         assert_eq!(complete(&[&["-r"], words].concat(), text), want, "{words:?}");
     }
+    // With the cursor inside a word every letter of it stays.
+    assert_eq!(press(&["-r", "Other"], "Ot", 3), "");
+    assert_eq!(press(&["-r", "Me", "@", "Home"], "@Ho", 2), "");
     assert_eq!(complete(&[":"], ""), "");
     assert_eq!(complete(&["--rec"], "--rec"), "--recent");
     assert!(!dir.join("owned").exists());

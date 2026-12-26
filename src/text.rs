@@ -282,12 +282,6 @@ fn redact_address(address: &str, out: &mut String) {
     loop {
         let slash = slash(from);
         let head = &address[from..slash];
-        // `edl://https://…`: what looks like the host is another scheme.
-        if head.ends_with(':') && address[slash..].starts_with("//") {
-            out.push_str(&address[from..slash + 2]);
-            from = slash + 2;
-            continue;
-        }
         let cut = query(from).min(slash) - from;
         let port = |text: &str| text.chars().all(|c| c.is_ascii_digit());
         let past = head[cut..].matches('@').count();
@@ -303,7 +297,12 @@ fn redact_address(address: &str, out: &mut String) {
         }
         let host = if past > 0 && head[..cut].contains(':') || head[..cut].contains('@') {
             head.rfind('@').map(|at| from + at)
-        } else if !head.starts_with('[') && head.rsplit_once(':').is_some_and(|(_, p)| !port(p)) {
+        } else if !head.starts_with('[')
+            && head[..cut]
+                .trim_end_matches(':')
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| !port(p))
+        {
             // What follows the colon is no port, so it is a password with a `/`.
             Some(user(from)).filter(|at| *at < address.len())
         } else {
@@ -441,6 +440,46 @@ mod tests {
             }
             assert_eq!(fit(&many, 9 * wide, false), many);
         }
+    }
+
+    #[test]
+    fn no_part_of_an_address_that_is_secret_shows() {
+        let mut shown = 0;
+        for scheme in ["http://", "tcp://", "edl://https://", "x://a:b://"] {
+            for user in [
+                "",
+                "ZZ@",
+                "ZZ:ZZ@",
+                "ZZ:@",
+                ":ZZ@",
+                "ZZ:ZZ/ZZ@",
+                "ZZ:ZZ?ZZ@",
+                "ZZ:80:ZZ@",
+                "ZZ:ZZ://ZZ@",
+            ] {
+                for host in ["h.example", "h.example:80", "[::1]:80"] {
+                    for path in ["", "/", "/a:b/c", "/https://ZZ:ZZ@x/y", "/a://"] {
+                        for query in [
+                            "",
+                            "?ZZ",
+                            "?n=http://x",
+                            "?ZZ://x",
+                            "?a=ZZ&n=http://ZZ:ZZ@h/a",
+                            "?ZZ/ZZ:ZZ",
+                        ] {
+                            for hash in ["", "#ZZ", "#q=ZZ&n=http://x", "#ZZ://?ZZ"] {
+                                let address = format!("{scheme}{user}{host}{path}{query}{hash}");
+                                let text = redact(&format!("no {address} here"));
+                                assert!(!text.contains("ZZ"), "{address} shows as {text}");
+                                assert!(text.starts_with("no ") && text.ends_with(" here"), "{text}");
+                                shown += usize::from(text.contains("h.example"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(shown > 5000, "the host goes too in all but {shown}");
     }
 
     #[test]

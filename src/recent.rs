@@ -127,18 +127,19 @@ fn names(film: &Film) -> [String; 4] {
 }
 
 /// What to call each: the first of its names that `fits` and that no other
-/// film goes by. A title may say anything, the name of another file too.
+/// film goes by, in capitals or not. A title may say anything, the name of
+/// another file too.
 fn labels(films: &[Recent], fits: impl Fn(&str) -> bool) -> Vec<Option<String>> {
     let names: Vec<[String; 4]> = films.iter().map(|f| names(&f.film)).collect();
-    let mut held: HashMap<&str, usize> = HashMap::new();
+    let mut held: HashMap<String, usize> = HashMap::new();
     for own in &names {
-        for name in HashSet::<&String>::from_iter(own) {
+        for name in HashSet::<String>::from_iter(own.iter().map(|name| name.to_lowercase())) {
             *held.entry(name).or_default() += 1;
         }
     }
     let label = |[title, folder, file, path]: &[String; 4]| {
         let mut own = [title, file, folder, path].into_iter();
-        own.find(|name| held[name.as_str()] == 1 && fits(name)).cloned()
+        own.find(|name| held[&name.to_lowercase()] == 1 && fits(name)).cloned()
     };
     names.iter().map(label).collect()
 }
@@ -487,6 +488,8 @@ mod tests {
             film("same", "two/a.mkv", None, None, 5),
             film("  ", "loads/ holiday.mp4", None, None, 6),
         ];
+        films.push(film("Dune", "d1.mkv", None, None, 7));
+        films.push(film("dune", "d2.mkv", None, None, 7));
         // A title that is the whole path of another film.
         let path = names(&films[4].film)[3].clone();
         films.push(film(&path, "liar.mkv", None, None, 7));
@@ -498,6 +501,7 @@ mod tests {
         }
         assert_eq!(offered[1].as_deref(), Some("home/holiday.mp4"));
         assert_eq!(offered[2].as_deref(), Some("two.mkv"));
+        assert_eq!(offered[7].as_deref(), Some("d1.mkv"), "shells ignore capitals");
         assert_eq!(labels(&films, |_| true)[2].as_deref(), Some("2"));
         assert_eq!((pick(&films, "2"), pick(&films, "+2")), (Pick::One(1), Pick::None));
     }
