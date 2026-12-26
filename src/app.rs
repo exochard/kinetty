@@ -1016,11 +1016,13 @@ pub fn key_name(k: &KeyEvent) -> Option<String> {
 }
 
 /// The caller's captions, and sound that is on this machine when the source is
-/// not, or the other way round. The first of each plays when nothing else was
+/// not, or the other way round, or waits for a sender. The first of each plays when nothing else was
 /// chosen.
 fn extras(ctx: &mut Context, settings: &Settings) -> Vec<Extra> {
     let far = ctx.sources.iter().any(|s| opening::network(s));
-    let apart: Vec<String> = ctx.audio_files.extract_if(.., |s| opening::network(s) != far).collect();
+    // Sound that waits for its sender would take a film's own parts from it.
+    let own = |s: &mut String| opening::network(s) == far && !opening::waits_by_nature(s);
+    let apart: Vec<String> = ctx.audio_files.extract_if(.., |s| !own(s)).collect();
     let free = |option: &str| {
         let own = ctx.options.iter().find(|(k, _)| k == option).map(|(_, v)| v);
         own.or_else(|| settings.engine.options.get(option))

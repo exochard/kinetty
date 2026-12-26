@@ -151,9 +151,17 @@ impl Gate {
             .filter(|c| !network(&c.path) && add(mpv, c).is_err())
             .map(|c| c.name.clone())
             .collect();
-        // Those on the network follow while the film plays.
+        // Those on the network follow while the film plays. They name nothing
+        // further, but parts of an edit list may open as late as they do.
+        let waiting = extras.iter().any(|c| waits_by_nature(&c.path));
+        let parts = mpv.property("file-format").is_some_and(|f| f.contains("edl"));
+        let reach = if waiting && !parts {
+            Reach::Waiting
+        } else {
+            Reach::Network
+        };
         if !extras.is_empty()
-            && let Err(e) = limit(mpv, Reach::Network, false)
+            && let Err(e) = limit(mpv, reach, false).and_then(|()| streams(mpv, reach))
         {
             trace(&format!("cannot limit what follows: {e}"));
         }
@@ -282,16 +290,20 @@ enum Reach {
     Described,
 }
 
-fn protocols(waiting: bool) -> String {
-    match waiting {
+/// What holds FFmpeg to a reach, by the name of its option.
+type Limits = Vec<(&'static str, String)>;
+
+fn protocols(waiting: bool) -> (&'static str, String) {
+    let list = match waiting {
         true => format!("{ASKING},{}", WAITING.join(",")),
         false => ASKING.into(),
-    }
+    };
+    ("protocol_whitelist", list)
 }
 
-/// The value of `demuxer-lavf-o` that holds FFmpeg to a reach. `pairs`: the
-/// second file of captions may open too.
-fn formats(mpv: &Mpv, reach: Reach, pairs: bool) -> String {
+/// The limits of FFmpeg's formats. `pairs`: the second file of captions may
+/// open too.
+fn formats(mpv: &Mpv, reach: Reach, pairs: bool) -> Limits {
     let all = mpv.property("demuxer-lavf-list").unwrap_or_default();
     let kept = |name: &&str| match reach {
         _ if *name == TWO_FILES => pairs,
@@ -300,22 +312,44 @@ fn formats(mpv: &Mpv, reach: Reach, pairs: bool) -> String {
         Reach::Described if *name == "sdp" => true,
         Reach::Network | Reach::Waiting | Reach::Described => !REACHING.contains(name) || STREAMS.contains(name),
     };
-    let kept = all.split(',').filter(kept).collect::<Vec<_>>().join(",");
-    let protocols = protocols(matches!(reach, Reach::Waiting | Reach::Described));
-    let limits = [("format_whitelist", kept.as_str()), ("protocol_whitelist", &protocols)];
-    let count = match reach {
-        Reach::Anything if pairs => 0,
-        Reach::Network | Reach::Waiting | Reach::Described => 2,
-        _ => 1,
-    };
+    let kept = (
+        "format_whitelist",
+        all.split(',').filter(kept).collect::<Vec<_>>().join(","),
+    );
+    match reach {
+        Reach::Anything if pairs => Vec::new(),
+        Reach::Anything | Reach::Nothing => vec![kept],
+        Reach::Network => vec![kept, protocols(false)],
+        Reach::Waiting | Reach::Described => vec![kept, protocols(true)],
+    }
+}
+
+/// Add limits to an option of FFmpeg's. The last of a name counts, but after a
+/// comma too many mpv takes that comma for a part of the next name. Limits then
+/// stand in front as well.
+fn hold(mpv: &Mpv, name: &str, limits: &Limits) -> Result<(), Error> {
     // As it was given: mpv drops the quoting from what it hands back.
-    extended(mpv.given("demuxer-lavf-o"), &limits[..count])
+    put(mpv, name, &limited(mpv.given(name), limits))
+}
+
+fn limited(given: &str, limits: &Limits) -> String {
+    let more: Vec<(&str, &str)> = limits.iter().map(|(name, value)| (*name, value.as_str())).collect();
+    match given.ends_with(',') && !more.is_empty() {
+        true => extended(&format!("{},{given}", extended("", &more)), &more),
+        false => extended(given, &more),
+    }
+}
+
+/// Hold mpv's own streams to a reach. It opens the parts of an edit list with
+/// them, wherever the list came from.
+fn streams(mpv: &Mpv, reach: Reach) -> Result<(), Error> {
+    hold(mpv, "stream-lavf-o", &vec![protocols(reach == Reach::Waiting)])
 }
 
 /// Hold what opens from here on to itself, or to the network.
 fn limit(mpv: &Mpv, reach: Reach, pairs: bool) -> Result<(), Error> {
     put(mpv, "access-references", "no")?;
-    put(mpv, "demuxer-lavf-o", &formats(mpv, reach, pairs))
+    hold(mpv, "demuxer-lavf-o", &formats(mpv, reach, pairs))
 }
 
 /// Open what a caller names on this machine.
@@ -362,7 +396,7 @@ const BESIDE: [&str; 3] = ["sub-auto", "audio-file-auto", "cover-art-auto"];
 /// one set of limits holds for all that opens at the same time.
 #[derive(Clone, Debug, Default)]
 pub struct Opening {
-    formats: String,
+    formats: Limits,
     references: String,
     /// Those of [`BESIDE`] that wait, and the values they had.
     later: Vec<(&'static str, String)>,
@@ -381,8 +415,10 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
     }
     let file = file.as_deref().map(to_path);
     let film = || file.as_deref().is_some_and(|f| f.is_file() && is_film(mpv, f));
-    let waiting = sound.iter().map(String::as_str).chain([path]).any(|a| is(a, &WAITING));
-    let reach = if waiting && network(path) || typed && is(path, &["rtsp", "rtsps"]) {
+    // RTSP comes over TCP, unless the viewer's settings say otherwise.
+    let rtsp = is(path, &["rtsp", "rtsps"]);
+    let waiting = waits_by_nature(path);
+    let reach = if waiting || rtsp && (typed || option(mpv, "rtsp-transport") != "tcp") {
         Reach::Waiting
     } else if typed && is_sdp(path) {
         Reach::Described
@@ -405,11 +441,9 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
     // mpv follows what it finds behind an address by itself, with the protocols
     // given here. An address that waits needs those that wait, one on top of
     // another, so nothing that arrives there may name a further one.
-    let alone = network(path) && waiting || reach == Reach::Described;
-    let protocols = protocols(waiting);
+    let alone = waiting || reach == Reach::Described;
     if network(path) {
-        let own = extended(mpv.given("stream-lavf-o"), &[("protocol_whitelist", &protocols)]);
-        put(mpv, "stream-lavf-o", &own)?;
+        streams(mpv, if waiting { Reach::Waiting } else { Reach::Network })?;
     }
 
     let mut references = option(mpv, "access-references");
@@ -432,7 +466,7 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
         }
     }
     let formats = formats(mpv, reach, pairs);
-    put(mpv, "demuxer-lavf-o", &formats)?;
+    hold(mpv, "demuxer-lavf-o", &formats)?;
 
     let mut later = Vec::new();
     for name in BESIDE {
@@ -466,7 +500,7 @@ impl Opening {
         }
         mpv.command(&["rescan-external-files", "keep-selection"])?;
         // Parts of the item itself may open later on.
-        put(mpv, "demuxer-lavf-o", &self.formats)?;
+        hold(mpv, "demuxer-lavf-o", &self.formats)?;
         put(mpv, "access-references", &self.references)
     }
 }
@@ -582,6 +616,12 @@ pub fn network(address: &str) -> bool {
     is(address, &NETWORK)
 }
 
+/// Whether an address waits for what it plays, or may be told to. It opens with
+/// limits of its own.
+pub fn waits_by_nature(address: &str) -> bool {
+    is(address, &WAITING)
+}
+
 /// Whether an address may open a port of this machine and play what somebody
 /// sends there. Every library splits an address in its own way, so what any of
 /// them could take for the word to wait counts.
@@ -610,6 +650,11 @@ fn waits(address: &str) -> bool {
         "udp" | "udplite" | "rtp" | "srtp" => !group(),
         // One address can name several ends, each of which may wait.
         "rist" => true,
+        // The server would choose where to wait.
+        "rtsp" | "rtsps" => rest
+            .split(['?', '&'])
+            .skip(1)
+            .any(|option| option.eq_ignore_ascii_case("multicast")),
         "srt" | "tcp" | "rtmp" => rest.split(['?', '#', '&', ';']).skip(1).any(told),
         _ => false,
     }
@@ -953,6 +998,7 @@ mod tests {
             "rtp://[ff02::1]:5004",
             "rtp://[::1]:5004",
             "rtp://x.org:5004",
+            "rtsp://x.org/a?tcp&multicast",
         ] {
             assert!(!openable(bad) && track(bad).is_none(), "{bad}");
         }
@@ -1000,5 +1046,8 @@ mod tests {
         assert_eq!(extended("", &[("a", "1,2")]), "a=%3%1,2");
         let own = r#"user_agent=%5%a, "b"#;
         assert_eq!(extended(own, &[("a", "")]), format!("{own},a=%0%"));
+        let limits = vec![("x", "1,2".to_owned())];
+        assert_eq!(limited("a=b", &limits), "a=b,x=%3%1,2");
+        assert_eq!(limited("a=b,", &limits), "x=%3%1,2,a=b,,x=%3%1,2");
     }
 }

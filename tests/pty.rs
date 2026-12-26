@@ -5477,8 +5477,11 @@ fn what_a_server_sends_opens_no_port_here() {
     ];
     std::fs::write(dir.join("list.m3u"), format!("#EXTM3U\n{}\n", parts.join("\n"))).unwrap();
     let list = format!("{base}/list.m3u");
+    // mpv drops what follows a comma too many in an option.
+    let comma = "engine.options.stream-lavf-o='probesize=1000000,'";
     let opens = |source: &str| {
-        let mut t = Term::spawn("inner-ports-tty", true, &args(&[source]), Stdio::null(), &[]);
+        let own = args(&["--set", comma, source]);
+        let mut t = Term::spawn("inner-ports-tty", true, &own, Stdio::null(), &[]);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(10) {
             let ports = udp_ports(t.child.id());
