@@ -895,31 +895,48 @@ fn unread(t: &Term) -> String {
 
 #[test]
 fn no_answer_of_the_terminal_reaches_the_shell() {
-    let far = Duration::from_millis(400);
-    let env = [
-        (LINK, "20 300"),
-        ("SSH_CONNECTION", "1"),
-        (
-            SHELL_JOB,
-            "\"$0\" \"$@\"; echo STOPPED >/dev/tty; sleep 1; fg >/dev/null",
-        ),
-    ];
-    // Job control needs the shell's stderr on the terminal.
-    let media = args(&[NOISE]);
-    let mut t = Term::spawn_with_output("answers", true, &media, Stdio::null(), Stdio::piped(), true, &env);
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
-    more_pictures(&t, 10);
-    t.send(b"\x1a");
-    assert!(t.wait_for("STOPPED", wait));
-    std::thread::sleep(far);
-    assert_eq!(unread(&t), "");
-    // Back in front, it goes on.
-    more_pictures(&t, 10);
-    t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::thread::sleep(far);
-    assert_eq!(unread(&t), "");
+    // A distant link, and one so slow that a picture takes a while.
+    for (link, trip) in [("20 300", 300), ("0.5 400", 400)] {
+        let late = Duration::from_millis(trip + 300);
+        let env = [
+            (LINK, link),
+            ("SSH_CONNECTION", "1"),
+            (
+                SHELL_JOB,
+                "\"$0\" \"$@\"; echo STOPPED >/dev/tty; sleep 2; fg >/dev/null",
+            ),
+        ];
+        // Job control needs the shell's stderr on the terminal.
+        let media = args(&[NOISE]);
+        let mut t = Term::spawn_with_output("answers", true, &media, Stdio::null(), Stdio::piped(), true, &env);
+        let wait = Duration::from_secs(5);
+        assert!(t.playing(wait));
+        more_pictures(&t, 6);
+        t.send(b"\x1a");
+        assert!(t.wait_for("STOPPED", wait));
+        std::thread::sleep(late);
+        assert_eq!(unread(&t), "", "{link}: stopped");
+        // Back in front, it goes on.
+        more_pictures(&t, 6);
+        t.send(b"q");
+        assert_eq!(t.wait_exit(wait), Some(0));
+        std::thread::sleep(late);
+        assert_eq!(unread(&t), "", "{link}: closed");
+    }
+}
+
+#[test]
+fn what_is_typed_before_the_terminal_answers_is_heard() {
+    let film = clip(30);
+    let env = [(LINK, "20 700"), ("SSH_CONNECTION", "1")];
+    for (key, code) in [("\x03", 130), ("q", 0)] {
+        let mut t = Term::spawn("typed-early", true, &args(&[&film]), Stdio::null(), &env);
+        assert!(t.wait_for("\x1b[c", PATIENCE));
+        t.send(key.as_bytes());
+        assert_eq!(t.wait_exit(PATIENCE), Some(code), "{key:?}");
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!(unread(&t), "", "{key:?}");
+    }
 }
 
 /// The size of the preview a line of the trace tells of.

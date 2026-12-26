@@ -85,8 +85,9 @@ pub fn allow_shm() -> bool {
 
 /// Ask the terminal which transport works. The TTY must already be in raw
 /// mode so the answer is not echoed. A DA1 query bounds the wait: terminals
-/// that ignore graphics still answer it. `cancel` ends the wait early.
-pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Answers, ProbeError> {
+/// that ignore graphics still answer it. Returns what was read as well, for
+/// somebody may have typed meanwhile.
+pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<(Answers, Vec<u8>), ProbeError> {
     let mut query = Vec::new();
     write!(
         query,
@@ -118,7 +119,14 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Ans
     tty.write_all(&query).map_err(ProbeError::Io)?;
     tty.flush().map_err(ProbeError::Io)?;
 
-    let answer = read_until_da1(tty, Duration::from_millis(1500), cancel);
+    // A terminal without an answer is rare, and one on the other side of the
+    // world is not.
+    let (limit, after) = if remote() {
+        (Duration::from_millis(4500), Duration::from_millis(1500))
+    } else {
+        (Duration::from_millis(1500), Duration::from_millis(300))
+    };
+    let answer = read_until_da1(tty, limit, after, cancel);
     // Raw mode hands Ctrl-C over as a byte, and no answer contains one.
     if cancel.load(Ordering::SeqCst) || answer.as_ref().is_ok_and(|a| a.contains(&0x03)) {
         return Err(ProbeError::Cancelled);
@@ -140,7 +148,7 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Ans
         None => return Err(ProbeError::Refused("no graphics reply".into())),
     }
     let accepted = |id| reply(id).is_some_and(|r| r == "OK");
-    Ok(Answers {
+    let answers = Answers {
         transport: if accepted(PROBE_SHM) {
             Transport::SharedMemory
         } else {
@@ -150,7 +158,8 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<Ans
         png: accepted(PROBE_PNG),
         ink: colour_reply(&text, 10),
         paper: colour_reply(&text, 11),
-    })
+    };
+    Ok((answers, answer))
 }
 
 /// The answer to a colour query, `ESC ] 11 ; rgb:RRRR/GGGG/BBBB`, with one to
@@ -166,15 +175,22 @@ fn colour_reply(text: &str, what: u8) -> Option<[u8; 3]> {
     channels.next().is_none().then_some(colour)
 }
 
-fn read_until_da1(tty: &mut File, limit: Duration, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
+/// Read to the last answer. Whoever asks to leave meanwhile still waits for it,
+/// `after` at most, or the shell would get it.
+fn read_until_da1(tty: &mut File, limit: Duration, after: Duration, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
     // A signal can land just before poll; a short wait notices it anyway.
     const SLICE: Duration = Duration::from_millis(100);
-    let deadline = Instant::now() + limit;
+    let mut deadline = Instant::now() + limit;
+    let mut leaving = false;
     let mut out = Vec::new();
     let mut buf = [0u8; 512];
     loop {
+        if !leaving && (cancel.load(Ordering::SeqCst) || out.contains(&0x03)) {
+            leaving = true;
+            deadline = deadline.min(Instant::now() + after);
+        }
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || cancel.load(Ordering::SeqCst) || out.contains(&0x03) {
+        if left.is_zero() {
             return Ok(out);
         }
         let mut pfd = libc::pollfd {

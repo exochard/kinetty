@@ -215,8 +215,8 @@ const FAILURES_BEFORE_REPORT: u32 = 12;
 
 /// From handing over a picture to seeing it, in a terminal on this machine.
 const LATENCY: Duration = Duration::from_millis(2);
-/// Without a new picture for this long, the film stands still.
-const STANDING: Duration = Duration::from_millis(250);
+/// How often to look whether the film stands still.
+const LOOK: Duration = Duration::from_millis(250);
 /// mpv hands frames over at most this early.
 const LONGEST_HOLD: Duration = Duration::from_millis(100);
 
@@ -247,7 +247,7 @@ fn render_loop(
     // The picture on the screen is smaller than it could be.
     let mut reduced = false;
     while !stop.load(Ordering::SeqCst) {
-        signal.wait(STANDING);
+        signal.wait(LOOK);
         if stop.load(Ordering::SeqCst) {
             break;
         }
@@ -261,8 +261,9 @@ fn render_loop(
             out.film(fresh);
         }
         // What is left on the screen gets the time its link needs.
-        let moving = fresh.elapsed() < STANDING;
-        if !started || !(new_frame || resized || reduced && !moving) || !t.visible || t.width == 0 || t.height == 0 {
+        let moving = fresh.elapsed() < out.standing();
+        let sharpen = reduced && !moving && out.arrived();
+        if !started || !(new_frame || resized || sharpen) || !t.visible || t.width == 0 || t.height == 0 {
             if resized {
                 seen_gen = generation;
             }
@@ -274,7 +275,7 @@ fn render_loop(
             Transport::SharedMemory => Plan::WHOLE,
             Transport::Direct => out.plan(t.width, t.height, moving),
         };
-        reduced = plan.scale < 1.0 && moving;
+        reduced = plan.scale < 1.0 && (moving || !out.arrived());
         let shape = t.shape(plan.scale);
         let stride = shape.width as usize * 4;
         let len = stride * shape.height as usize;

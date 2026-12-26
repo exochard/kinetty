@@ -471,7 +471,7 @@ pub fn run(
     // Declared after the session, so an early return can still say why.
     let quiet = term::QuietStderr::new();
     let mut probe_tty = tty.try_clone()?;
-    let screen = match kitty::probe(&mut probe_tty, kitty::allow_shm(), &signals.end) {
+    let (screen, heard) = match kitty::probe(&mut probe_tty, kitty::allow_shm(), &signals.end) {
         Ok(t) => t,
         Err(kitty::ProbeError::Cancelled) => return Ok(Outcome::unplayed(EndKind::Cancelled, None)),
         Err(e) => {
@@ -504,7 +504,7 @@ pub fn run(
     };
     let input = InputThread::spawn(
         tx.clone(),
-        Listener::new(tty.try_clone()?, signals.resized.try_clone()?),
+        Listener::new(tty.try_clone()?, signals.resized.try_clone()?, &heard),
         writer.frames(),
         rescue.asked.clone(),
     )?;

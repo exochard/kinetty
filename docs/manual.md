@@ -173,11 +173,11 @@ The default look asks the terminal for its text and background colours and build
 
 ## Over SSH
 
-Each picture goes out between two small graphics queries. The time between the answers shows how long the link and the terminal needed for it, and the next picture gets the size that fits between two frames of the film, down to about 320×180. The size drops within a few frames when the link slows down, and grows again after a second and a half with room to spare. Pictures wait on this side until the link is free, so keys and seeks take effect without a queue in front of them.
+Each picture goes out between two small graphics queries. The time between the answers shows how long the link and the terminal needed for it, and the next picture gets the size that fits between two frames of the film, down to about 320×180. The size drops within a few frames when the link slows down, and grows again after a second and a half with room to spare. Pictures wait on this side until the link is free, so a key waits behind a picture or two at most.
 
 A paused film is sent once more, as sharp as half a second allows. `i` shows the size, the speed and the distance under Sent as and Link.
 
-`SSH_CONNECTION` marks a remote terminal. Closing waits up to a second and a half for the last answers, so none of them ends up at the shell's prompt.
+`SSH_CONNECTION` marks a remote terminal. Closing waits for the last answers, two and a half seconds at most, so that they do not end up at the shell's prompt. A link that stalls for longer can still leave some there.
 
 ## Remote addresses
 

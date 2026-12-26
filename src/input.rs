@@ -32,9 +32,20 @@ const LONGEST: usize = 4096;
 const PASTE: &[u8] = b"\x1b[200~";
 const PASTED: &[u8] = b"\x1b[201~";
 
+/// How long an escape byte may wait for the rest of a sequence before it is the
+/// Escape key. Over a network the two can come apart.
+const ESCAPE: Duration = Duration::from_millis(40);
+/// The same for what begins an answer or a mouse report. Taken for keys, the
+/// rest of one would act.
+const SEQUENCE: Duration = Duration::from_secs(1);
+/// Without its end, a paste is over when nothing more of it comes.
+const PAUSE: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
 pub struct Decoder {
     held: Vec<u8>,
+    /// Bytes of an unfinished paste without its end in them.
+    searched: usize,
 }
 
 impl Decoder {
@@ -43,18 +54,24 @@ impl Decoder {
         self.decode(out);
     }
 
-    /// Something began and has not ended. An escape byte looks like that until
-    /// it is clear that nothing follows it.
-    pub fn waiting(&self) -> bool {
-        !self.held.is_empty() && !self.held.starts_with(PASTE)
+    /// How long to wait for the end of something that began, an escape byte
+    /// included.
+    pub fn patience(&self) -> Option<Duration> {
+        match self.held.as_slice() {
+            [] => None,
+            paste if paste.starts_with(PASTE) => Some(PAUSE),
+            [0x1b, b'[' | b']' | b'_' | b'P' | b'O'] => Some(SEQUENCE),
+            [0x1b] | [0x1b, _] => Some(ESCAPE),
+            _ => Some(SEQUENCE),
+        }
     }
 
-    /// Nothing followed: what is held was a key, or the start of nothing.
+    /// Nothing followed: what is held was a key, all there is of a paste, or
+    /// the start of nothing.
     pub fn give_up(&mut self, out: &mut Vec<Input>) {
-        if !self.waiting() {
-            return;
-        }
+        self.searched = 0;
         let input = match self.held.as_slice() {
+            paste if paste.starts_with(PASTE) => Some(pasted(&paste[PASTE.len()..])),
             [0x1b] => Some(key(KeyCode::Esc, KeyModifiers::NONE)),
             [0x1b, _] => match with_alt(&self.held) {
                 Step::Take(_, input) => input,
@@ -69,6 +86,20 @@ impl Decoder {
     fn decode(&mut self, out: &mut Vec<Input>) {
         let mut at = 0;
         while at < self.held.len() {
+            if self.held[at..].starts_with(PASTE) {
+                let text = at + PASTE.len();
+                let from = text + self.searched;
+                let end = self.held[from..].windows(PASTED.len()).position(|w| w == PASTED);
+                let Some(end) = end.map(|n| from + n) else {
+                    // The end itself may have come in part.
+                    self.searched = (self.held.len() - text).saturating_sub(PASTED.len() - 1);
+                    break;
+                };
+                out.push(pasted(&self.held[text..end]));
+                self.searched = 0;
+                at = end + PASTED.len();
+                continue;
+            }
             match step(&self.held[at..]) {
                 Step::Take(n, input) => {
                     out.extend(input);
@@ -78,10 +109,14 @@ impl Decoder {
             }
         }
         self.held.drain(..at);
-        if self.held.len() > LONGEST && self.waiting() {
+        if self.held.len() > LONGEST && !self.held.starts_with(PASTE) {
             self.held.clear();
         }
     }
+}
+
+fn pasted(text: &[u8]) -> Input {
+    Input::Event(Event::Paste(String::from_utf8_lossy(text).into_owned()))
 }
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> Input {
@@ -185,16 +220,6 @@ fn csi(b: &[u8]) -> Step {
         return Step::Take(len - 1, None);
     }
     let body = std::str::from_utf8(&b[2..len - 1]).unwrap_or_default();
-    if (body, last) == ("200", b'~') {
-        let from = PASTE.len();
-        return match b[from..].windows(PASTED.len()).position(|w| w == PASTED) {
-            Some(n) => {
-                let text = String::from_utf8_lossy(&b[from..from + n]).into_owned();
-                Step::Take(from + n + PASTED.len(), Some(Input::Event(Event::Paste(text))))
-            }
-            None => Step::More,
-        };
-    }
     // The three bytes of an old mouse report could read as keys.
     if (body, last) == ("", b'M') {
         return if b.len() < 6 { Step::More } else { Step::Take(6, None) };
@@ -357,30 +382,28 @@ pub struct Listener {
     tty: File,
     resized: UnixStream,
     decoder: Decoder,
+    early: Vec<Input>,
 }
 
-/// How long an escape byte may wait for the rest of a sequence before it is the
-/// Escape key. Over a network the two can come apart.
-const ESCAPE: Duration = Duration::from_millis(40);
-/// The same for a sequence nobody could have typed.
-const SEQUENCE: Duration = Duration::from_secs(1);
-
 impl Listener {
-    pub fn new(tty: File, resized: UnixStream) -> Self {
+    /// `heard` has been read from the terminal before.
+    pub fn new(tty: File, resized: UnixStream, heard: &[u8]) -> Self {
+        let (mut decoder, mut early) = (Decoder::default(), Vec::new());
+        decoder.feed(heard, &mut early);
         Listener {
             tty,
             resized,
-            decoder: Decoder::default(),
+            decoder,
+            early,
         }
     }
 
     /// Wait for something, `limit` at most.
     pub fn listen(&mut self, limit: Duration) -> io::Result<Heard> {
-        let limit = match self.decoder.held.as_slice() {
-            [] => limit,
-            [0x1b] | [0x1b, _] => ESCAPE,
-            _ => SEQUENCE,
-        };
+        if !self.early.is_empty() {
+            return Ok(Heard::Inputs(std::mem::take(&mut self.early)));
+        }
+        let limit = self.decoder.patience().unwrap_or(limit);
         let poll = |fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -492,6 +515,42 @@ mod tests {
         }
         let bytes: Vec<&[u8]> = whole.chunks(1).collect();
         assert_eq!(read(&bytes), expected);
+    }
+
+    #[test]
+    fn what_an_answer_is_cut_into_waits_longer_than_the_escape_key() {
+        let patience = |bytes: &[u8]| {
+            let mut decoder = Decoder::default();
+            decoder.feed(bytes, &mut Vec::new());
+            decoder.patience()
+        };
+        assert_eq!(patience(b"q"), None);
+        assert_eq!(patience(b"\x1b"), Some(ESCAPE));
+        let whole = b"\x1b_Gi=3000002;OK\x1b\\";
+        for cut in 2..whole.len() {
+            assert_eq!(patience(&whole[..cut]), Some(SEQUENCE), "cut at {cut}");
+        }
+        for begun in ["\x1b[", "\x1b[<35;4", "\x1b]", "\x1b]11;rgb:1", "\x1bP", "\x1bO"] {
+            assert_eq!(patience(begun.as_bytes()), Some(SEQUENCE), "{begun:?}");
+        }
+        assert_eq!(patience(b"\x1b[200~some text"), Some(PAUSE));
+    }
+
+    #[test]
+    fn a_paste_without_an_end_lets_the_keys_through_again() {
+        let (mut decoder, mut out) = (Decoder::default(), Vec::new());
+        // Large, and read in pieces: each is searched once.
+        let piece = [b'a'; 4096];
+        decoder.feed(PASTE, &mut out);
+        for _ in 0..2048 {
+            decoder.feed(&piece, &mut out);
+            assert!(decoder.held.len() - decoder.searched < 32);
+        }
+        assert!(out.is_empty());
+        decoder.give_up(&mut out);
+        assert!(matches!(&out[..], [Input::Event(Event::Paste(text))] if text.len() == 2048 * 4096));
+        decoder.feed(b"\x03", &mut out);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]
