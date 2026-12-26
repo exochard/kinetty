@@ -5450,6 +5450,104 @@ fn udp_ports(pid: u32) -> Vec<String> {
         .collect()
 }
 
+/// Where the player waits for packets, or nothing when it ends without that.
+fn waits_at(args: &[&str]) -> Option<Vec<String>> {
+    let mut t = Term::spawn("inner-ports-tty", true, args, Stdio::null(), &[]);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        let ports = udp_ports(t.child.id());
+        if !ports.is_empty() {
+            return Some(ports);
+        }
+        if t.child.try_wait().unwrap().is_some() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{args:?} neither opened nor ended: {}", t.output());
+}
+
+/// An RTSP server that refuses all but a transmission to a group, and names
+/// this machine as the group. Returns its address and what it was asked for.
+fn serve_to_a_group(port: u16) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::BufRead;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("rtsp://{}/film", listener.local_addr().unwrap());
+    let (own, asked) = (base.clone(), Arc::<std::sync::Mutex<Vec<String>>>::default());
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = std::io::BufReader::new(stream.try_clone().unwrap())
+                .lines()
+                .map_while(Result::ok);
+            while let Some(request) = lines.next() {
+                let head: Vec<String> = lines.by_ref().take_while(|line| !line.is_empty()).collect();
+                let field = |name: &str| head.iter().find_map(|l| l.strip_prefix(name)).unwrap_or_default();
+                let (mut status, mut more, mut body) = ("200 OK", "Session: 1\r\n".to_owned(), "");
+                if request.starts_with("DESCRIBE") {
+                    body = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=x\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+                            m=video 0 RTP/AVP 33\r\na=control:track\r\n";
+                    let size = body.len();
+                    more =
+                        format!("Content-Type: application/sdp\r\nContent-Base: {own}/\r\nContent-Length: {size}\r\n");
+                } else if request.starts_with("SETUP") {
+                    let transport = field("Transport: ").to_owned();
+                    if transport.contains("multicast") {
+                        let to = format!("destination=127.0.0.1;port={port}-{}", port + 1);
+                        more += &format!("Transport: RTP/AVP;multicast;{to};ttl=0\r\n");
+                    } else {
+                        status = "461 Unsupported Transport";
+                    }
+                    log.lock().unwrap().push(transport);
+                }
+                let answer = format!("RTSP/1.0 {status}\r\nCSeq: {}\r\n{more}\r\n{body}", field("CSeq: "));
+                if stream.write_all(answer.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    (base, asked)
+}
+
+#[test]
+fn a_server_never_says_where_to_listen() {
+    let dir = scratch("inner-late");
+    let (base, _) = serve(dir.clone());
+    let port = |i: u16| 49600 + (std::process::id() % 100) as u16 * 10 + i;
+    // The parts of such a film open while it plays, when the sound that waits
+    // beside it has its permission.
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args(["-v", "error", "-i", &clip(6), "-an", "-c", "copy", "-f", "dash"]);
+    assert!(ffmpeg.arg(dir.join("film.mpd")).status().unwrap().success());
+    let quoted = |address: String| format!("%{}%{address}", address.len());
+    let edl = format!(
+        "# mpv EDL v0\n!mp4_dash,init={}\n{},0,2\n{},2,20\n",
+        quoted(format!("{base}/init-stream0.m4s")),
+        quoted(format!("{base}/chunk-stream0-00001.m4s")),
+        quoted(format!("rist://@127.0.0.1:{}", port(0))),
+    );
+    std::fs::write(dir.join("late.mkv"), edl).unwrap();
+    let sound = format!(r#","audio_files":["srt://127.0.0.1:{}"]"#, port(2));
+    let (session, _) = manifest(&dir, &format!("{base}/late.mkv"), &sound, None);
+    let ports = waits_at(&["--session", session.to_str().unwrap()]);
+    assert_eq!(ports, None, "the late part, or the sound with its permission");
+
+    let (camera, asked) = serve_to_a_group(port(4));
+    let list = dir.join("list.m3u");
+    std::fs::write(&list, format!("#EXTM3U\n{camera}\n")).unwrap();
+    for by in ["lavf", "udp_multicast", "udp"] {
+        let option = format!("engine.options.rtsp-transport=\"{by}\"");
+        let ports = waits_at(&args(&["--set", &option, list.to_str().unwrap()]));
+        // FFmpeg takes a pair for as long as it asks with it.
+        let named = format!("{:04X}", port(4));
+        assert!(!ports.unwrap_or_default().iter().any(|p| p.ends_with(&named)), "{by}");
+        let asked = std::mem::take(&mut *asked.lock().unwrap());
+        assert!(!asked.iter().any(|t| t.contains("multicast")), "{by}: {asked:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn what_a_server_sends_opens_no_port_here() {
     let dir = scratch("inner-ports");
@@ -5477,27 +5575,14 @@ fn what_a_server_sends_opens_no_port_here() {
     ];
     std::fs::write(dir.join("list.m3u"), format!("#EXTM3U\n{}\n", parts.join("\n"))).unwrap();
     let list = format!("{base}/list.m3u");
-    // mpv drops what follows a comma too many in an option.
+    // mpv drops what follows a separator too many in an option.
     let comma = "engine.options.stream-lavf-o='probesize=1000000,'";
-    let opens = |source: &str| {
-        let own = args(&["--set", comma, source]);
-        let mut t = Term::spawn("inner-ports-tty", true, &own, Stdio::null(), &[]);
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(10) {
-            let ports = udp_ports(t.child.id());
-            if !ports.is_empty() {
-                return Some(ports);
-            }
-            if t.child.try_wait().unwrap().is_some() {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("{source} neither opened nor ended: {}", t.output());
-    };
+    let colon = r#"engine.options.stream-lavf-o='user_agent="x":'"#;
+    let opens = |source: &str| waits_at(&args(&["--set", comma, source]));
     for source in parts.iter().chain([&list]) {
         assert_eq!(opens(source), None, "{source}");
     }
+    assert_eq!(waits_at(&args(&["--set", colon, &parts[3]])), None);
     // Somebody typed these, and they say where to wait.
     for typed in [
         format!("{base}/typed.sdp"),

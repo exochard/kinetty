@@ -152,16 +152,30 @@ impl Gate {
             .map(|c| c.name.clone())
             .collect();
         // Those on the network follow while the film plays. They name nothing
-        // further, but parts of an edit list may open as late as they do.
+        // further, but the parts of a film made of several may open as late as
+        // they do, and so may those of the sound that came with it.
         let waiting = extras.iter().any(|c| waits_by_nature(&c.path));
-        let parts = mpv.property("file-format").is_some_and(|f| f.contains("edl"));
-        let reach = if waiting && !parts {
+        let whole = mpv.property("current-demuxer").is_some_and(|d| d != "timeline");
+        let reach = if waiting && whole && self.rules.sound.is_empty() {
             Reach::Waiting
         } else {
             Reach::Network
         };
+        let rtsp = extras.iter().any(|c| is(&c.path, &["rtsp", "rtsps"]));
+        let follow = || {
+            limit(mpv, reach, false)?;
+            streams(mpv, reach)?;
+            match rtsp {
+                true => hold(
+                    mpv,
+                    "demuxer-lavf-o",
+                    &[formats(mpv, reach, false), one_to_one(mpv)?].concat(),
+                ),
+                false => Ok(()),
+            }
+        };
         if !extras.is_empty()
-            && let Err(e) = limit(mpv, reach, false).and_then(|()| streams(mpv, reach))
+            && let Err(e) = follow()
         {
             trace(&format!("cannot limit what follows: {e}"));
         }
@@ -237,12 +251,19 @@ pub fn script_options(own: &str) -> String {
 
 /// A list of mpv's `name=value` pairs with further ones, which win. mpv reads
 /// the length of a value first, so commas and quotes are part of it.
+///
+/// The last of a name counts. But what somebody wrote may end in a separator
+/// too many, which mpv takes for a part of the name after it, so the further
+/// ones stand in front as well.
 fn extended(own: &str, more: &[(&str, &str)]) -> String {
     let more = more
         .iter()
         .map(|(name, value)| format!("{name}=%{}%{value}", value.len()));
-    let own = Some(own.to_owned()).filter(|own| !own.is_empty());
-    own.into_iter().chain(more).collect::<Vec<_>>().join(",")
+    let more = more.collect::<Vec<_>>().join(",");
+    match own.is_empty() || more.is_empty() {
+        true => format!("{own}{more}"),
+        false => format!("{more},{own},{more}"),
+    }
 }
 
 /// Formats that open further files or run as programs. The others hold all
@@ -324,26 +345,32 @@ fn formats(mpv: &Mpv, reach: Reach, pairs: bool) -> Limits {
     }
 }
 
-/// Add limits to an option of FFmpeg's. The last of a name counts, but after a
-/// comma too many mpv takes that comma for a part of the next name. Limits then
-/// stand in front as well.
-fn hold(mpv: &Mpv, name: &str, limits: &Limits) -> Result<(), Error> {
+/// Add limits to an option of FFmpeg's.
+fn hold(mpv: &Mpv, name: &str, limits: &[(&'static str, String)]) -> Result<(), Error> {
+    let more: Vec<(&str, &str)> = limits.iter().map(|(name, value)| (*name, value.as_str())).collect();
     // As it was given: mpv drops the quoting from what it hands back.
-    put(mpv, name, &limited(mpv.given(name), limits))
+    put(mpv, name, &extended(mpv.given(name), &more))
 }
 
-fn limited(given: &str, limits: &Limits) -> String {
-    let more: Vec<(&str, &str)> = limits.iter().map(|(name, value)| (*name, value.as_str())).collect();
-    match given.ends_with(',') && !more.is_empty() {
-        true => extended(&format!("{},{given}", extended("", &more)), &more),
-        false => extended(given, &more),
-    }
+/// RTSP to the player alone. For a transmission to a group the server says
+/// where to listen, and it may name any port of this machine.
+fn one_to_one(mpv: &Mpv) -> Result<Limits, Error> {
+    let by = match option(mpv, "rtsp-transport").as_str() {
+        "tcp" | "http" => return Ok(Vec::new()),
+        "udp" => "udp",
+        // Those FFmpeg tries by itself, less the groups.
+        _ => {
+            put(mpv, "rtsp-transport", "lavf")?;
+            "udp+tcp"
+        }
+    };
+    Ok(vec![("rtsp_transport", by.into())])
 }
 
 /// Hold mpv's own streams to a reach. It opens the parts of an edit list with
 /// them, wherever the list came from.
 fn streams(mpv: &Mpv, reach: Reach) -> Result<(), Error> {
-    hold(mpv, "stream-lavf-o", &vec![protocols(reach == Reach::Waiting)])
+    hold(mpv, "stream-lavf-o", &[protocols(reach == Reach::Waiting)])
 }
 
 /// Hold what opens from here on to itself, or to the network.
@@ -418,7 +445,8 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
     // RTSP comes over TCP, unless the viewer's settings say otherwise.
     let rtsp = is(path, &["rtsp", "rtsps"]);
     let waiting = waits_by_nature(path);
-    let reach = if waiting || rtsp && (typed || option(mpv, "rtsp-transport") != "tcp") {
+    let packets = || !["tcp", "http"].contains(&option(mpv, "rtsp-transport").as_str());
+    let reach = if waiting || rtsp && (typed || packets()) {
         Reach::Waiting
     } else if typed && is_sdp(path) {
         Reach::Described
@@ -465,7 +493,10 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
             put(mpv, "access-references", "no")?;
         }
     }
-    let formats = formats(mpv, reach, pairs);
+    let mut formats = formats(mpv, reach, pairs);
+    if rtsp && !typed {
+        formats.extend(one_to_one(mpv)?);
+    }
     hold(mpv, "demuxer-lavf-o", &formats)?;
 
     let mut later = Vec::new();
@@ -1045,9 +1076,10 @@ mod tests {
     fn further_pairs_follow_the_viewers_own_as_they_were_given() {
         assert_eq!(extended("", &[("a", "1,2")]), "a=%3%1,2");
         let own = r#"user_agent=%5%a, "b"#;
-        assert_eq!(extended(own, &[("a", "")]), format!("{own},a=%0%"));
-        let limits = vec![("x", "1,2".to_owned())];
-        assert_eq!(limited("a=b", &limits), "a=b,x=%3%1,2");
-        assert_eq!(limited("a=b,", &limits), "x=%3%1,2,a=b,,x=%3%1,2");
+        assert_eq!(extended(own, &[("a", "")]), format!("a=%0%,{own},a=%0%"));
+        // Whatever this one ends in, one of the two is read.
+        let own = r#"a="b":"#;
+        assert_eq!(extended(own, &[("x", "1,2")]), format!("x=%3%1,2,{own},x=%3%1,2"));
+        assert_eq!(extended(own, &[]), own);
     }
 }
