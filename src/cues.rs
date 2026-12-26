@@ -148,6 +148,14 @@ impl Transcript {
         starts.len().checked_sub(lines).and_then(|i| starts.get(i)).copied()
     }
 
+    /// What somebody says at `now`.
+    pub fn spoken(&self, now: f64) -> Vec<&Cue> {
+        let begun = &self.cues[..self.cues.partition_point(|c| c.start <= now)];
+        let speech = Speech::until(now, begun.iter());
+        let said = |(i, c): &(usize, &Cue)| c.end > now && speech.has(*i, c);
+        begun.iter().enumerate().filter(said).map(|(_, c)| c).collect()
+    }
+
     /// Where the first line starts.
     pub fn first(&self) -> Option<f64> {
         self.cues.first().map(|c| c.start)

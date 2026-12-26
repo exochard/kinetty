@@ -459,7 +459,10 @@ pub enum Out {
 #[derive(Default)]
 struct Slots {
     video: Mutex<Option<Frame>>,
-    thumb: Mutex<Option<Frame>>,
+    /// The film is off the screen.
+    no_film: AtomicBool,
+    /// Pictures that stand still, by their image id.
+    stills: Mutex<Vec<Frame>>,
     woken: AtomicBool,
     held: AtomicBool,
     spare: Mutex<Option<Vec<u8>>>,
@@ -500,11 +503,15 @@ impl Slots {
     /// The frames to write now, and whether one has to wait for the link.
     fn take(&self, free: bool) -> (Vec<Frame>, bool) {
         self.woken.store(false, Ordering::SeqCst);
-        let slots = [&self.video, &self.thumb].map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
-        if !free {
-            return (Vec::new(), slots.iter().any(|s| s.is_some()));
+        let mut video = self.video.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stills = self.stills.lock().unwrap_or_else(|e| e.into_inner());
+        if self.no_film.load(Ordering::SeqCst) {
+            *video = None;
         }
-        (slots.into_iter().filter_map(|mut s| s.take()).collect(), false)
+        if !free {
+            return (Vec::new(), video.is_some() || !stills.is_empty());
+        }
+        (video.take().into_iter().chain(stills.drain(..)).collect(), false)
     }
 }
 
@@ -566,17 +573,23 @@ impl FrameSender {
 
     /// Replace the waiting frame of this role. False once the writer is gone.
     pub fn put(&self, frame: Frame) -> bool {
-        let slot = if frame.z < 0 {
-            &self.slots.video
-        } else {
-            &self.slots.thumb
-        };
-        let old = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(frame);
-        if let Some(old) = old.filter(|f| f.z < 0) {
-            if let FramePixels::Bytes(b) = old.pixels {
-                self.slots.recycle(b);
+        if frame.films() {
+            let old = self
+                .slots
+                .video
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(frame);
+            if let Some(old) = old {
+                if let FramePixels::Bytes(b) = old.pixels {
+                    self.slots.recycle(b);
+                }
+                self.slots.replaced.fetch_add(1, Ordering::Relaxed);
             }
-            self.slots.replaced.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let mut stills = self.slots.stills.lock().unwrap_or_else(|e| e.into_inner());
+            stills.retain(|f| f.image_id != frame.image_id);
+            stills.push(frame);
         }
         if !self.slots.woken.swap(true, Ordering::SeqCst) {
             return self.tx.send(Out::Wake).is_ok();
@@ -681,13 +694,23 @@ impl Writer {
         }
     }
 
-    /// Take the preview off the screen, and one still waiting to be drawn with
-    /// it: the text path overtakes the pictures.
-    pub fn remove_preview(&self) {
-        *self.slots.thumb.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    /// Take pictures that stand still off the screen, and any still waiting to
+    /// be drawn with them: the text path overtakes the pictures.
+    pub fn remove(&self, ids: &[u32]) {
+        let mut stills = self.slots.stills.lock().unwrap_or_else(|e| e.into_inner());
+        stills.retain(|f| !ids.contains(&f.image_id));
+        drop(stills);
         let mut out = Vec::new();
-        kitty::delete_image(&mut out, crate::render::THUMB_ID);
+        ids.iter().for_each(|id| kitty::delete_image(&mut out, *id));
         let _ = self.tx.send(Out::Text(out));
+    }
+
+    /// Whether the film is on the screen. The renderer may have a picture on
+    /// its way that nobody wants any more.
+    pub fn film(&self, shown: bool) {
+        if self.slots.no_film.swap(!shown, Ordering::SeqCst) == shown {
+            let _ = self.tx.send(Out::Wake);
+        }
     }
 
     /// Drop output instead of writing it while the shell has the screen. True
@@ -718,9 +741,8 @@ impl Writer {
     /// answer reaches the shell. A picture that waits for the link stays unsent.
     pub fn settle(&self, tty: &File) {
         let start = Instant::now();
-        for slot in [&self.slots.video, &self.slots.thumb] {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
+        *self.slots.video.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.slots.stills.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // One in the writer's hands goes out first, and is answered too.
         if self.sync() {
             self.slots.settle(start, || hung_up(tty));
@@ -808,7 +830,7 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
         // Until there is something to see, the shell keeps its screen and what
         // was drawn waits here.
         let enter = !taken.load(Ordering::SeqCst);
-        if enter && !show && frames.iter().all(|f| f.z >= 0) {
+        if enter && !show && !frames.iter().any(Frame::films) {
             for s in syncs {
                 let _ = s.send(());
             }
@@ -817,6 +839,11 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
             }
             continue;
         }
+        if slots.no_film.load(Ordering::SeqCst)
+            && let Some(old) = shown.video.take()
+        {
+            kitty::delete_image(&mut buf, old);
+        }
         let start = Instant::now();
         let written = (|| -> io::Result<()> {
             if enter {
@@ -824,7 +851,7 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
                 tty.write_all(ENTER)?;
             }
             for f in &mut frames {
-                let video = f.z < 0;
+                let video = f.films();
                 let mut encoded = None;
                 if f.stretch.is_some() || slots.link().png {
                     let start = Instant::now();
@@ -866,7 +893,7 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
             return;
         }
         for frame in frames {
-            if frame.z < 0 {
+            if frame.films() {
                 let took = start.elapsed().as_micros() as u64;
                 slots.write_us.fetch_add(took, Ordering::Relaxed);
                 slots.last_write_us.store(took, Ordering::Relaxed);
@@ -974,7 +1001,7 @@ mod tests {
             place: Placement::default(),
             stretch: None,
             z,
-            image_id: 1,
+            image_id: if z < 0 { 1 } else { 3 },
             transient: false,
         }
     }
@@ -992,7 +1019,7 @@ mod tests {
         };
         assert!(writer.frames().put(frame(-5, 1)));
         assert!(writer.frames().put(frame(10, 2)));
-        writer.remove_preview();
+        writer.remove(&[crate::render::THUMB_ID]);
         // The writer puts text first, so a preview left here would come back.
         let (left, _) = slots.take(true);
         assert_eq!(left.iter().map(|f| f.z).collect::<Vec<_>>(), [-5]);

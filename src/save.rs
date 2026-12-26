@@ -1,10 +1,11 @@
-//! Pictures saved with `:w`: where one goes, and the way there.
+//! Files the player writes for the viewer, pictures and clips: where one goes,
+//! and the way there.
 
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,9 +15,41 @@ use crate::text::{clean, clock_name, fit_end, from_home, to_path};
 
 const CLOSED: &str = "the player was closed";
 
+/// What is written, each in one format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Picture,
+    Clip,
+}
+
+impl Kind {
+    fn ending(self) -> &'static str {
+        match self {
+            Kind::Picture => "png",
+            Kind::Clip => "mp4",
+        }
+    }
+
+    /// Endings of the formats people know, which it is not written in.
+    fn others(self) -> &'static [&'static str] {
+        match self {
+            Kind::Picture => &["jpg", "jpeg", "webp", "avif", "jxl", "gif", "bmp"],
+            Kind::Clip => &["mkv", "webm", "mov", "avi", "gif", "ts", "m4v", "webp"],
+        }
+    }
+
+    /// The command that writes over a file.
+    fn command(self) -> &'static str {
+        match self {
+            Kind::Picture => "w",
+            Kind::Clip => "clip",
+        }
+    }
+}
+
 /// The file to write. No name, or a folder, gets a name from the film and the
-/// time. `over` allows a file that is already there.
-pub fn target(typed: &str, film: &str, time: f64, over: bool, room: usize) -> Result<PathBuf, String> {
+/// times it shows. `over` allows a file that is already there.
+pub fn target(kind: Kind, typed: &str, film: &str, times: &[f64], over: bool, room: usize) -> Result<PathBuf, String> {
     let shown = |path: &Path| shown(path, room);
     let path = match typed
         .strip_prefix('~')
@@ -28,14 +61,14 @@ pub fn target(typed: &str, film: &str, time: f64, over: bool, room: usize) -> Re
         }
         None => to_path(typed),
     };
-    let picture = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
-    if picture && path.is_symlink() && path.is_dir() {
+    let ours = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind.ending()));
+    if ours && path.is_symlink() && path.is_dir() {
         return Err(format!("{} leads to a folder", shown(&path)));
     }
     let path = if typed.is_empty() || typed.ends_with('/') || path.is_dir() {
-        path.join(name(film, time))
+        path.join(name(kind, film, times))
     } else {
-        named(path)?
+        named(kind, path)?
     };
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(folder) = folder.filter(|f| !f.is_dir()) {
@@ -44,7 +77,7 @@ pub fn target(typed: &str, film: &str, time: f64, over: bool, room: usize) -> Re
     // A link may lead anywhere. It counts as the file, not as the way to one.
     match fs::symlink_metadata(&path) {
         Ok(found) if !found.is_file() && !found.is_symlink() => Err(format!("{} is not a file", shown(&path))),
-        Ok(_) if !over => Err(format!("{} exists (:w! replaces it)", shown(&path))),
+        Ok(_) if !over => Err(format!("{} exists (:{}! replaces it)", shown(&path), kind.command())),
         _ => Ok(path),
     }
 }
@@ -62,42 +95,75 @@ pub fn shown(path: &Path, room: usize) -> String {
     fit_end(&from_home(&whole), room, false)
 }
 
-/// PNG is the only format offered.
-fn named(path: PathBuf) -> Result<PathBuf, String> {
+fn named(kind: Kind, path: PathBuf) -> Result<PathBuf, String> {
     let ending = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
     match ending.as_deref() {
-        Some("png") => Ok(path),
-        Some("jpg" | "jpeg" | "webp" | "avif" | "jxl" | "gif" | "bmp") => Err("kinetty writes only PNG".into()),
+        Some(ending) if ending == kind.ending() => Ok(path),
+        Some(ending) if kind.others().contains(&ending) => {
+            Err(format!("kinetty writes only {}", kind.ending().to_uppercase()))
+        }
         // The dot belongs to the name.
         _ => {
             let mut path = path.into_os_string();
-            path.push(".png");
+            path.push(format!(".{}", kind.ending()));
             Ok(path.into())
         }
     }
 }
 
-fn name(film: &str, time: f64) -> String {
+fn name(kind: Kind, film: &str, times: &[f64]) -> String {
     // A file name holds 255 bytes on most systems.
     const LONGEST: usize = 200;
     let film = clean(film).replace('/', "-");
     let film = film.trim().trim_start_matches('.');
     let end = (0..=LONGEST.min(film.len())).rfind(|&i| film.is_char_boundary(i));
     let film = Some(&film[..end.unwrap_or(0)]).filter(|f| !f.is_empty());
-    format!("{}-{}.png", film.unwrap_or("picture"), clock_name(time))
+    let times: Vec<String> = times.iter().map(|time| clock_name(*time)).collect();
+    let film = film.unwrap_or(match kind {
+        Kind::Picture => "picture",
+        Kind::Clip => "clip",
+    });
+    format!("{film}-{}.{}", times.join("-"), kind.ending())
 }
 
-/// A picture on its way to its file. It is written beside it under a name of
-/// its own, so whoever looks finds the whole picture or what was there before.
+/// Somebody waits for the file, and wants to know how far it is.
+#[derive(Clone, Default)]
+pub struct Order {
+    given_up: Arc<AtomicBool>,
+    /// It has come to its file, unless it was given up before.
+    writes: Arc<AtomicBool>,
+    percent: Arc<AtomicU32>,
+}
+
+impl Order {
+    pub fn wanted(&self) -> Result<(), String> {
+        match self.given_up.load(Ordering::SeqCst) {
+            true => Err(CLOSED.to_owned()),
+            false => Ok(()),
+        }
+    }
+
+    /// From here on whoever gives it up waits until nothing is left behind.
+    fn writes(&self) -> Result<(), String> {
+        self.writes.store(true, Ordering::SeqCst);
+        self.wanted()
+    }
+
+    /// Whether that is news.
+    pub fn progress(&self, percent: u32) -> bool {
+        self.percent.swap(percent, Ordering::SeqCst) != percent
+    }
+}
+
+/// A picture or a clip on its way to its file. It is written beside it under a
+/// name of its own, so whoever looks finds the whole or what was there before.
 pub struct Saving {
     pub name: String,
     /// The whole way to the file, for the shell.
     pub whole: String,
     /// Left behind only by a process that ends in the middle.
     pub part: PathBuf,
-    given_up: Arc<AtomicBool>,
-    /// It has come to its file, unless it was given up before.
-    writes: Arc<AtomicBool>,
+    order: Order,
     done: Arc<AtomicBool>,
     thread: JoinHandle<Result<u64, String>>,
 }
@@ -105,7 +171,7 @@ pub struct Saving {
 impl Saving {
     /// `picture` brings opaque RGBA rows of `width` pixels. `wake` runs on the
     /// thread that writes, once [`Saving::end`] no longer waits.
-    pub fn start(
+    pub fn picture(
         file: PathBuf,
         name: String,
         over: bool,
@@ -113,26 +179,56 @@ impl Saving {
         picture: Receiver<Result<Vec<u8>, String>>,
         wake: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<Self> {
+        let make = move |part: &Path, order: &Order| {
+            let rgba = picture.recv().map_err(|_| CLOSED)??;
+            let png = png::encode(&rgba, width, png::Margins::default(), png::SMALL);
+            drop(rgba);
+            order.writes()?;
+            begin(part)?.write_all(&png).map_err(|e| said(&e))
+        };
+        Self::start(file, name, over, make, wake)
+    }
+
+    /// `make` writes the clip into the file it is given, which is there.
+    pub fn clip(
+        file: PathBuf,
+        name: String,
+        over: bool,
+        make: impl FnOnce(&Path, &Order) -> Result<(), String> + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let make = move |part: &Path, order: &Order| {
+            order.writes()?;
+            drop(begin(part)?);
+            make(part, order)
+        };
+        Self::start(file, name, over, make, wake)
+    }
+
+    fn start(
+        file: PathBuf,
+        name: String,
+        over: bool,
+        make: impl FnOnce(&Path, &Order) -> Result<(), String> + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let part = format!(".kinetty-{}-{}.part", std::process::id(), now.as_nanos());
         let part = file.with_file_name(part);
         let whole = shown(&file, usize::MAX);
-        let [given_up, writes, done] = [(); 3].map(|()| Arc::new(AtomicBool::new(false)));
+        let (order, done) = (Order::default(), Arc::new(AtomicBool::new(false)));
         let thread = {
-            let (part, given_up, writes, done) = (part.clone(), given_up.clone(), writes.clone(), done.clone());
+            let (part, order, done) = (part.clone(), order.clone(), done.clone());
             std::thread::Builder::new().name("save".into()).spawn(move || {
-                let wanted = || match given_up.load(Ordering::SeqCst) {
-                    true => Err(CLOSED.to_owned()),
-                    false => Ok(()),
-                };
-                let ready = || {
-                    writes.store(true, Ordering::SeqCst);
-                    wanted()
-                };
-                let saved = write(&picture, width, &part, ready, || {
-                    wanted()?;
-                    place(&part, &file, over).map_err(|e| said(&e))
+                let saved = make(&part, &order).and_then(|()| {
+                    order.wanted()?;
+                    let size = fs::metadata(&part).map_err(|e| said(&e))?.len();
+                    place(&part, &file, over).map_err(|e| said(&e))?;
+                    Ok(size)
                 });
+                if saved.is_err() {
+                    let _ = fs::remove_file(&part);
+                }
                 done.store(true, Ordering::SeqCst);
                 wake();
                 saved
@@ -142,11 +238,15 @@ impl Saving {
             name,
             whole,
             part,
-            given_up,
-            writes,
+            order,
             done,
             thread,
         })
+    }
+
+    /// How much of it is there, once that is known.
+    pub fn percent(&self) -> Option<u32> {
+        Some(self.order.percent.load(Ordering::SeqCst)).filter(|percent| *percent > 0)
     }
 
     pub fn done(&self) -> bool {
@@ -155,37 +255,23 @@ impl Saving {
 
     /// Nobody waits for it any more. It may be there already.
     pub fn give_up(&self) {
-        self.given_up.store(true, Ordering::SeqCst);
+        self.order.given_up.store(true, Ordering::SeqCst);
     }
 
     /// Wait for the end of it: how many bytes the file has, or why there is
     /// none. One given up before it came to its file is over at once.
     pub fn end(self) -> Result<u64, String> {
-        if self.given_up.load(Ordering::SeqCst) && !self.writes.load(Ordering::SeqCst) {
+        if self.order.wanted().is_err() && !self.order.writes.load(Ordering::SeqCst) {
             return Err(CLOSED.into());
         }
         self.thread.join().unwrap_or_else(|_| Err("internal error".into()))
     }
 }
 
-fn write(
-    picture: &Receiver<Result<Vec<u8>, String>>,
-    width: u32,
-    part: &Path,
-    ready: impl FnOnce() -> Result<(), String>,
-    place: impl FnOnce() -> Result<(), String>,
-) -> Result<u64, String> {
-    let rgba = picture.recv().map_err(|_| CLOSED)??;
-    let png = png::encode(&rgba, width, png::Margins::default(), png::SMALL);
-    drop(rgba);
-    ready()?;
+/// Under a name nobody else has.
+fn begin(part: &Path) -> Result<fs::File, String> {
     let new = fs::OpenOptions::new().write(true).create_new(true).open(part);
-    let mut new = new.map_err(|e| said(&e))?;
-    let saved = new.write_all(&png).map_err(|e| said(&e)).and_then(|()| place());
-    if saved.is_err() {
-        let _ = fs::remove_file(part);
-    }
-    saved.map(|()| png.len() as u64)
+    new.map_err(|e| said(&e))
 }
 
 /// Give the finished file its name.
@@ -246,7 +332,7 @@ mod tests {
 
     #[test]
     fn a_picture_is_named_after_the_film_and_the_time() {
-        let to = |typed: &str| target(typed, "A/B: part 1", 754.5, false, 40);
+        let to = |typed: &str| target(Kind::Picture, typed, "A/B: part 1", &[754.5], false, 40);
         assert_eq!(to(""), Ok("A-B: part 1-00.12.34.500.png".into()));
         assert_eq!(to("/tmp"), Ok("/tmp/A-B: part 1-00.12.34.500.png".into()));
         assert_eq!(to("kinetty-none"), Ok("kinetty-none.png".into()));
@@ -256,10 +342,20 @@ mod tests {
         assert_eq!(to("x.jpg"), Err("kinetty writes only PNG".into()));
         assert_eq!(to("/no/such/x"), Err("no folder /no/such".into()));
         assert_eq!(
-            target("", &"é".repeat(300), 0.0, false, 40).unwrap().as_os_str().len(),
+            target(Kind::Picture, "", &"é".repeat(300), &[0.0], false, 40)
+                .unwrap()
+                .as_os_str()
+                .len(),
             217
         );
-        assert_eq!(target("", "...", 0.0, false, 40), Ok("picture-00.00.00.000.png".into()));
+        assert_eq!(
+            target(Kind::Picture, "", "...", &[0.0], false, 40),
+            Ok("picture-00.00.00.000.png".into())
+        );
+        let clip = |typed: &str| target(Kind::Clip, typed, "film", &[208.75, 214.417], false, 40);
+        assert_eq!(clip(""), Ok("film-00.03.28.750-00.03.34.417.mp4".into()));
+        assert_eq!(clip("kinetty-none"), Ok("kinetty-none.mp4".into()));
+        assert_eq!(clip("x.webm"), Err("kinetty writes only MP4".into()));
     }
 
     #[test]
@@ -275,7 +371,7 @@ mod tests {
     fn a_picture_given_up_is_not_waited_for() {
         let (_keep, picture) = std::sync::mpsc::channel();
         let file = std::env::temp_dir().join("kinetty-never.png");
-        let saving = Saving::start(file, "never".into(), false, 1, picture, || {}).unwrap();
+        let saving = Saving::picture(file, "never".into(), false, 1, picture, || {}).unwrap();
         saving.give_up();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(saving.end()));
@@ -290,7 +386,7 @@ mod tests {
         let (file, link) = (dir.join("shot.png"), dir.join("link.png"));
         let save = |to: &Path, over: bool, picture: Result<Vec<u8>, String>, give_up: bool| {
             let (tx, rx) = std::sync::mpsc::channel();
-            let saving = Saving::start(to.into(), "shot".into(), over, 1, rx, || {}).unwrap();
+            let saving = Saving::picture(to.into(), "shot".into(), over, 1, rx, || {}).unwrap();
             if give_up {
                 saving.give_up();
             }
@@ -334,27 +430,27 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         let typed = file.to_str().unwrap();
         assert!(
-            target(typed, "", 0.0, false, 40)
+            target(Kind::Picture, typed, "", &[0.0], false, 40)
                 .unwrap_err()
                 .contains("w! replaces it")
         );
-        assert_eq!(target(typed, "", 0.0, true, 40), Ok(file.clone()));
+        assert_eq!(target(Kind::Picture, typed, "", &[0.0], true, 40), Ok(file.clone()));
         std::fs::remove_file(&file).unwrap();
         // One that leads nowhere is there all the same.
         std::os::unix::fs::symlink("/no/such/picture", typed).unwrap();
         assert!(
-            target(typed, "", 0.0, false, 40)
+            target(Kind::Picture, typed, "", &[0.0], false, 40)
                 .unwrap_err()
                 .contains("w! replaces it")
         );
-        assert_eq!(target(typed, "", 0.0, true, 40), Ok(file.clone()));
+        assert_eq!(target(Kind::Picture, typed, "", &[0.0], true, 40), Ok(file.clone()));
         std::fs::remove_file(typed).unwrap();
-        assert!(target("/dev/null.png/..", "", 0.0, true, 40).is_err());
+        assert!(target(Kind::Picture, "/dev/null.png/..", "", &[0.0], true, 40).is_err());
         // Nor does one with the name of a picture lead into another folder.
         std::os::unix::fs::symlink("/tmp", typed).unwrap();
         for over in [false, true] {
             assert!(
-                target(typed, "film", 0.0, over, 40)
+                target(Kind::Picture, typed, "film", &[0.0], over, 40)
                     .unwrap_err()
                     .contains("leads to a folder")
             );

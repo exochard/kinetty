@@ -4635,11 +4635,12 @@ fn the_key_to_skip_comes_with_the_status_line() {
     t.see("nothing again", |s| s[39].is_empty());
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    // Without room for the offer it takes none from the others.
+    // Without room for all its words the offer is shorter, and the others stay.
     let mut t = paused("skip-narrow", &[&film], 20, 12);
     t.send(b":0\rm");
     t.see("the sound", |s| {
-        s.iter().any(|r| r.contains("muted")) && !s.concat().contains("opening")
+        let has = |text: &str| s.concat().contains(text);
+        has("Tab skip") && has("muted") && !has("opening")
     });
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
@@ -5951,4 +5952,353 @@ fn rapid_subtitle_corrections_survive_immediate_quit() {
     let out: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
     assert_eq!(out["sub_delay"], -1.5);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// How bright a film is in each of its pictures: at the place that carries the
+/// number of the picture, and at its brightest in the lower part, where captions
+/// stand.
+fn brightness(file: &Path) -> Vec<(u8, u8)> {
+    let raw = file.with_extension("gray");
+    let small = "scale=64:36:flags=area,format=gray";
+    ffmpeg(
+        &[
+            "-i",
+            file.to_str().unwrap(),
+            "-vf",
+            small,
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+        ],
+        &raw,
+    );
+    let raw = std::fs::read(raw).unwrap();
+    let (pictures, _) = raw.as_chunks::<{ 64 * 36 }>();
+    let low = |p: &[u8]| *p[64 * 24..].iter().max().unwrap();
+    pictures.iter().map(|p| (p[64 * 8 + 32], low(p))).collect()
+}
+
+/// A film of 10 seconds, 25 pictures in each, that get brighter from one to
+/// the next, with a caption from 4 to 6 seconds. Its size is odd.
+fn numbered(dir: &Path) -> PathBuf {
+    let film = dir.join("numbered.mkv");
+    let captions = dir.join("said.srt");
+    std::fs::write(
+        &captions,
+        "1\n00:00:04,000 --> 00:00:06,000\nIIIIIIIIIIIIIIIIIIIIIIII\n",
+    )
+    .unwrap();
+    let picture = "color=black:size=321x181:rate=25:duration=10,format=gray,geq=lum='if(lt(Y,90),mod(N,125)*1.6+20,0)'";
+    let made = [
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            picture,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=10",
+            "-i",
+            captions.to_str().unwrap(),
+        ][..],
+        &[
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "flac",
+            "-c:s",
+            "srt",
+            "-metadata:s:s:0",
+            "language=eng",
+        ][..],
+    ];
+    ffmpeg(&made.concat(), &film);
+    film
+}
+
+fn mp4s(dir: &Path) -> Vec<String> {
+    let names = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<String> = names.filter(|n| n.ends_with(".mp4") || n.contains(".part")).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_clip_has_the_pictures_between_its_ends_and_the_captions_one_sees() {
+    let dir = scratch("clip-cuts");
+    let film = numbered(&dir);
+    let before = brightness(&film);
+    let trace = dir.join("trace");
+    let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
+    let wait = Duration::from_secs(20);
+    let film = film.to_str().unwrap();
+    let mut t = Term::spawn(
+        "clip",
+        true,
+        &args(&["--set", "playback.sub_lang=\"eng\"", film]),
+        Stdio::null(),
+        &env,
+    );
+    assert!(t.playing(wait));
+    t.send(b" ");
+    t.sees("PAUSE");
+    // The line that is spoken there, from its first picture to its last.
+    t.send(format!(":5\r:clip {}/said\r", dir.display()).as_bytes());
+    t.see("both ends of the line", |s| {
+        let row = |a: &str, b: &str| s.iter().any(|r| r.contains(a) && r.contains(b));
+        row("Start  0:04.000", "End  0:06.000") && row("2.000 s", "0:06.000") && row("Enter save", "Esc back")
+    });
+    t.sees("IIIIIIII");
+    t.send(b"\r");
+    wait_for_trace(&trace, "say Saved", 1);
+    t.sees("PAUSE  0:05");
+    let whole = brightness(&dir.join("said.mp4"));
+    assert_eq!(whole.len(), 50);
+    let near = |a: u8, b: u8| a.abs_diff(b) <= 2;
+    for (i, (level, low)) in whole.iter().enumerate() {
+        assert!(
+            near(*level, before[100 + i].0),
+            "picture {i}: {level} for {:?}",
+            before[100 + i]
+        );
+        assert!(*low > 60, "picture {i} has no caption");
+    }
+    // Two pictures off the start, a second and three pictures off the end, and
+    // no captions.
+    t.send(format!(":clip {}/cut\rllH\tHhhhs", dir.display()).as_bytes());
+    t.see("the ends moved", |s| {
+        let row = |a: &str, b: &str| s.iter().any(|r| r.contains(a) && r.contains(b));
+        // Start cannot go before the end by H and comes back to where l left it.
+        row("Start  0:03.080", "End  0:04.880") && row("subs off", "Esc")
+    });
+    assert!(!t.screen().iter().any(|r| r.contains("IIIIIIII")));
+    t.send(b"\r");
+    wait_for_trace(&trace, "say Saved", 2);
+    let cut = brightness(&dir.join("cut.mp4"));
+    assert_eq!(cut.len(), 45);
+    for (i, (level, low)) in cut.iter().enumerate() {
+        assert!(
+            near(*level, before[77 + i].0),
+            "picture {i}: {level} for {:?}",
+            before[77 + i]
+        );
+        assert!(*low < 40, "picture {i} has a caption");
+    }
+    // A file that is there stays, unless it is meant.
+    let saved = std::fs::read(dir.join("cut.mp4")).unwrap();
+    t.send(format!(":clip {}/cut\r", dir.display()).as_bytes());
+    wait_for_trace(&trace, "say Not saved", 1);
+    assert!(
+        std::fs::read_to_string(&trace)
+            .unwrap()
+            .contains("exists (:clip! replaces it)")
+    );
+    assert_eq!(std::fs::read(dir.join("cut.mp4")).unwrap(), saved);
+    t.send(format!(":clip! {}/cut\r", dir.display()).as_bytes());
+    t.sees("Start  0:04.000");
+    t.send(b"\r");
+    wait_for_trace(&trace, "say Saved", 3);
+    assert_eq!(brightness(&dir.join("cut.mp4")).len(), 50);
+    assert_eq!(mp4s(&dir), ["cut.mp4", "said.mp4"]);
+    // What was typed is one thing, where the film stands another.
+    t.send(b":6\r");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(wait), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_clip_plays_in_its_place_and_the_film_goes_on_where_it_was() {
+    let dir = scratch("clip-plays");
+    let trace = dir.join("trace");
+    let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
+    let mut t = Term::spawn("clip-play", true, &args(&[&clip(30)]), Stdio::null(), &env);
+    assert!(t.playing(Duration::from_secs(5)));
+    // A loop is what the clip begins with.
+    t.send(b" :10\rv:12\rv:20\rc");
+    t.see("the loop as a clip", |s| {
+        let has = |text: &str| s.iter().any(|r| r.contains(text));
+        has("Start  0:10.000") && has("End  0:12.000") && has("Space play") && !has("╋")
+    });
+    // Both large pictures and the strip.
+    t.see("three pictures", |_| {
+        let out = t.output();
+        ["i=4,", "i=5,", "i=6,"].iter().all(|id| out.contains(id))
+    });
+    t.send(b" ");
+    t.see("the head between the ends", |s| {
+        s.iter().any(|r| r.contains('╋')) && s.iter().any(|r| r.contains("Space stop"))
+    });
+    t.send(b" ");
+    t.sees("Space play");
+    t.send(b"\x1b");
+    t.see("the film where it was", |s| s.iter().any(|r| r.contains("PAUSE  0:20")));
+    let log = std::fs::read_to_string(&trace).unwrap();
+    assert_eq!(last_set(&log, "ab-loop-a"), Some("10"));
+    assert_eq!(last_set(&log, "ab-loop-b"), Some("12"));
+    // The pictures of the clip go with it.
+    let out = t.output();
+    for id in [4, 5, 6] {
+        let last = |what: String| out.rfind(&what).unwrap_or_else(|| panic!("no {what}"));
+        assert!(
+            last(format!("a=d,d=I,i={id},")) > last(format!("i={id},p=1")),
+            "picture {id} stayed"
+        );
+    }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn leaving_waits_for_a_clip_and_leaves_nothing_of_one_given_up() {
+    let dir = scratch("clip-quit");
+    // Long enough to be caught in the middle.
+    let film = dir.join("long.mkv");
+    let noise = "testsrc2=size=1280x720:rate=25:duration=60";
+    ffmpeg(&["-f", "lavfi", "-i", noise, "-c:v", "mpeg4", "-q:v", "3"], &film);
+    let wait = Duration::from_secs(60);
+    for (name, leave) in [("whole", &b"q"[..]), ("none", b"q"), ("cut", b"\x03")] {
+        let trace = dir.join(format!("trace-{name}"));
+        let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
+        let mut t = Term::spawn(name, true, &args(&[film.to_str().unwrap()]), Stdio::null(), &env);
+        assert!(t.playing(wait));
+        t.send(b" :0\rv:59\rv");
+        t.send(format!(":clip {}/{name}\r\r", dir.display()).as_bytes());
+        wait_for_trace(&trace, "say Saving", 1);
+        t.see("how far it is", |s| s.iter().any(|r| r.contains('%')));
+        t.send(leave);
+        if name == "none" {
+            t.sees("q leaves without it");
+            t.send(b"q");
+        }
+        assert!(t.wait_exit(wait).is_some());
+        let whole = dir.join(format!("{name}.mp4"));
+        assert_eq!(whole.exists(), name == "whole", "{name}");
+        if name == "whole" {
+            assert_eq!(brightness(&whole).len(), 59 * 25);
+        }
+    }
+    assert_eq!(mp4s(&dir), ["whole.mp4"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn words_beside_the_timeline_are_not_part_of_it() {
+    let film = clip(30);
+    let options = ["--set", "ui.hide_after=60", "--set", "ui.controls=\"always\"", &film];
+    let mut t = paused("beside", &options, 120, 40);
+    let seeks = |t: &Term| {
+        let log = std::fs::read_to_string(&t.trace).unwrap();
+        log.lines().filter(|l| l.starts_with("seek ")).count()
+    };
+    t.send(b":10\r:vol 90\rMm");
+    // The letter of a mark shows where the play head is.
+    t.see("the volume and the mark", |s| {
+        s[39].contains("vol 90") && s[38].contains("\u{2501}m\u{2500}")
+    });
+    let (before, pauses) = (seeks(&t), || {
+        std::fs::read_to_string(&t.trace)
+            .unwrap()
+            .matches("cycle pause")
+            .count()
+    });
+    let screen = t.screen();
+    let at = |row: usize, text: &str| screen[row].split(text).next().unwrap().chars().count() + 2;
+    let places = [(at(39, "vol 90"), 40), (at(37, "0:30"), 38), (at(37, "PAUSE"), 38)];
+    let count = pauses();
+    for (i, (col, row)) in places.into_iter().enumerate() {
+        t.send(format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m").as_bytes());
+        wait_for_trace(&t.trace, "cycle pause", count + i + 1);
+        // Two clicks at one place would be a double one.
+        t.send(b"\x1b[<35;5;5M");
+    }
+    assert_eq!(seeks(&t), before, "a click beside the line moved the film");
+    // A near miss is meant for the line.
+    t.send(b"\x1b[<0;70;40M\x1b[<0;70;40m");
+    t.see("the film moves", |_| seeks(&t) > before);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+
+    // Without a wave the time under the pointer shares the row of the state.
+    let options = ["--set", "ui.glyphs=\"ascii\"", "--set", "ui.hide_after=60", &film];
+    let mut t = paused("tip", &options, 120, 40);
+    t.send(b":14\r");
+    t.see("the state", |s| s[37].contains("| PAUSE  0:14"));
+    t.send(b"\x1b[<35;62;39M");
+    t.see("the time alone", |s| {
+        s[37].contains(" 0:15 ") && !s[37].contains("| PAUSE  0:14")
+    });
+    assert!(t.screen()[37].contains("Part A"), "{}", t.screen()[37]);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+}
+
+#[test]
+fn only_a_film_on_this_machine_is_read_for_its_colours() {
+    let dir = scratch("far-parts");
+    ffmpeg(
+        &[
+            "-i",
+            &clip(30),
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-hls_time",
+            "1",
+            "-hls_list_size",
+            "0",
+        ],
+        &dir.join("served.m3u8"),
+    );
+    let (base, hits) = serve(dir.clone());
+    let list = std::fs::read_to_string(dir.join("served.m3u8")).unwrap();
+    let list = list.replace("served", &format!("{base}/served"));
+    std::fs::write(dir.join("here.m3u8"), list).unwrap();
+    let here = dir.join("here.m3u8");
+    let options = ["--set", "ui.hide_after=60", here.to_str().unwrap()];
+    let mut t = Term::spawn("far", true, &args(&options), Stdio::null(), &[]);
+    assert!(t.playing(PATIENCE));
+    t.send(b" ");
+    t.sees("PAUSE");
+    t.send(b"\x1b[<35;60;39M");
+    t.see("a preview", |_| t.output().contains(",i=3,"));
+    std::thread::sleep(Duration::from_millis(300));
+    let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(after - before < 5, "{} more parts were fetched", after - before);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn without_colours_a_low_window_keeps_the_controls_beside_the_picture() {
+    let mut t = Term::spawn(
+        "low-plain",
+        true,
+        &args(&[&clip(30)]),
+        Stdio::null(),
+        &[("NO_COLOR", "1")],
+    );
+    assert!(t.playing(PATIENCE));
+    t.send(b" ");
+    t.sees("PAUSE");
+    for (rows, free) in [(8, 3), (11, 3), (5, 1)] {
+        let count = t.output().matches("a=T,").count();
+        t.resize(80, rows);
+        t.see("a picture above the controls", |_| {
+            let out = t.output();
+            let (_, height) = picture(&t);
+            out.matches("a=T,").count() > count && height <= u32::from(rows - free) * 20
+        });
+    }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
 }

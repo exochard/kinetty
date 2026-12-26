@@ -126,6 +126,8 @@ pub enum Command {
     Profile(String),
     /// Save the picture on the screen: where, and whether over a file.
     Write(String, bool),
+    /// Cut a clip: where it goes, and whether over a file.
+    Clip(String, bool),
     Quit,
 }
 
@@ -288,6 +290,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         help: "Save the picture as PNG",
     },
     CommandSpec {
+        name: "clip",
+        short: "cl",
+        usage: "clip | clip name | clip! name",
+        help: "Cut a clip and save it as MP4",
+    },
+    CommandSpec {
         name: "quit",
         short: "q",
         usage: "q",
@@ -339,7 +347,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         .unwrap_or((line, ""));
     // As in vi, `!` goes ahead where the command would stop and say why.
     let (name, over) = match name.strip_suffix('!').map(canonical) {
-        Some("write") => ("write", true),
+        Some(name @ ("write" | "clip")) => (name, true),
         _ => (canonical(name), false),
     };
     let (name, arg) = if arg.is_empty() && name.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-')) {
@@ -436,6 +444,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "reload" => want_none(Command::Reload),
         "profile" => Ok(Command::Profile(need()?.to_string())),
         "write" => Ok(Command::Write(arg.to_string(), over)),
+        "clip" => Ok(Command::Clip(arg.to_string(), over)),
         "quit" | "q" => want_none(Command::Quit),
         other => Err(format!("command not found: {other}")),
     }

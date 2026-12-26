@@ -94,19 +94,24 @@ impl Colours {
     /// from it says nothing about it, but the first ones stand for their
     /// surroundings until more are known.
     pub fn at(&self, time: f64, duration: f64) -> Option<Rgb> {
+        let reach = (duration / 32.0).max(duration / count(duration) as f64);
         let next = self.0.partition_point(|(at, _)| *at < time);
         let near = [next.checked_sub(1), Some(next)];
         let near = near.into_iter().flatten().filter_map(|i| self.0.get(i));
-        let near = near.filter(|(at, _)| (at - time).abs() <= duration / 32.0);
+        let near = near.filter(|(at, _)| (at - time).abs() <= reach);
         near.min_by(|a, b| (a.0 - time).abs().total_cmp(&(b.0 - time).abs()))
             .map(|(_, colour)| *colour)
     }
 }
 
+/// How many moments of a film are looked at, at most one a second.
+fn count(duration: f64) -> usize {
+    (duration as usize).clamp(1, 192)
+}
+
 /// Moments to look at, spread over a film: first far apart, then between.
 pub fn moments(duration: f64) -> Vec<f64> {
-    const MOST: usize = 192;
-    let count = MOST.min(duration as usize).max(1);
+    let count = count(duration);
     let mut order: Vec<usize> = (0..count).collect();
     // A number read backwards in binary comes far from the one before it.
     order.sort_by_key(|i| i.reverse_bits());

@@ -3,6 +3,7 @@
 
 mod actions;
 mod app;
+mod clip;
 mod command;
 mod config;
 mod cues;

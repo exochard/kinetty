@@ -29,14 +29,16 @@ use crate::navigation::Prefix;
 use crate::opening::{self, Extra, Origin, Rules};
 use crate::playlist::{self, Edit, Item};
 use crate::render::{self, Renderer, Target};
-use crate::save::Saving;
+use crate::save::{Kind, Saving};
 use crate::session::{EndKind, Events, Manifest, Outcome, Skip};
 use crate::term::{self, Out, TextSink};
 use crate::text::{language, media_name};
-use crate::thumbs::{Thumb, Thumbnailer};
+use crate::thumbs::{Ask, Thumb, Thumbnailer, What};
 use crate::timeline::{Motion, PendingSeek, Scrub};
 use crate::ui::{self, Hit, Layout};
 use crate::watch::{Film, Left};
+
+mod cutting;
 
 pub enum AppEvent {
     Input(TermEvent),
@@ -48,8 +50,8 @@ pub enum AppEvent {
     DialogueRead,
     /// A setting could not be written; the next tick says why.
     NotSaved,
-    /// A picture is in its file, or will not be.
-    PictureSaved,
+    /// A picture or a clip is further on its way to its file.
+    Saved,
 }
 
 impl From<EngineEvent> for AppEvent {
@@ -352,6 +354,7 @@ pub struct Ui {
     pub layout: Layout,
     pub wave: crate::wave::Wave,
     pub precision: Option<crate::timeline::Precision>,
+    pub clip: Option<crate::clip::Clip>,
     pub thumb_shown: Option<f64>,
     /// The time and size of the preview under the pointer.
     pub thumb_asked: Option<(f64, (u32, u32))>,
@@ -369,8 +372,9 @@ pub struct App {
     unconfirmed: Vec<Unconfirmed>,
     /// Requests for a caller's captions, and what to call them.
     captions_asked: Vec<(u64, String)>,
-    /// Pictures on their way to a file.
+    /// Pictures and clips on their way to a file, and what was last said of it.
     saving: Vec<Saving>,
+    saving_said: Option<String>,
     /// The player ends once they are there, or at once.
     leaving: bool,
     hurried: bool,
@@ -428,6 +432,8 @@ pub struct App {
 /// replaced when the playing item changes.
 struct Previews {
     worker: Option<Thumbnailer>,
+    /// The one for the large pictures of a clip.
+    fine: Option<Thumbnailer>,
     /// Told to stop, but not gone yet.
     leaving: Vec<JoinHandle<()>>,
     source: String,
@@ -444,7 +450,8 @@ const PATIENCE: Duration = Duration::from_millis(500);
 impl Previews {
     fn close(&mut self) {
         self.leaving.retain(|thread| !thread.is_finished());
-        self.leaving.extend(self.worker.take().map(Thumbnailer::stop));
+        let both = [self.worker.take(), self.fine.take()];
+        self.leaving.extend(both.into_iter().flatten().map(Thumbnailer::stop));
     }
 }
 
@@ -706,6 +713,7 @@ pub fn run(
     );
     app.previews = Previews {
         worker: None,
+        fine: None,
         leaving: Vec::new(),
         source: String::new(),
         colours: Default::default(),
@@ -1149,6 +1157,7 @@ impl App {
             unconfirmed: Vec::new(),
             captions_asked: Vec::new(),
             saving: Vec::new(),
+            saving_said: None,
             leaving: false,
             hurried: false,
             replaying: None,
@@ -1187,6 +1196,7 @@ impl App {
                 layout: Layout::default(),
                 wave: Default::default(),
                 precision: None,
+                clip: None,
                 thumb_shown: None,
                 thumb_asked: None,
                 no_color,
@@ -1213,6 +1223,7 @@ impl App {
             nav: Default::default(),
             previews: Previews {
                 worker: None,
+                fine: None,
                 leaving: Vec::new(),
                 source: String::new(),
                 colours: Default::default(),
@@ -1394,7 +1405,7 @@ impl App {
                 if cut || self.hurried || self.saving.is_empty() {
                     break;
                 }
-                self.wait_for_pictures();
+                self.wait_for_files();
             }
             io.asked.seen();
             schedule.dirty |= self.tick();
@@ -1433,6 +1444,7 @@ impl App {
             }
             dirty = true;
         }
+        dirty |= self.follow_saving();
         let long = Duration::from_secs(1);
         let still = self.media.seeking.is_none();
         if self
@@ -1446,7 +1458,9 @@ impl App {
         if self.dialogue.as_ref().is_some_and(|job| job.ready())
             && let Some(mut job) = self.dialogue.take()
         {
-            self.ui.message = None;
+            if !matches!(job.then, Then::Clip) {
+                self.ui.message = None;
+            }
             if Source::of(&self.engine, job.then.slot()).as_ref() == Some(&job.source) {
                 match job.read(&self.engine) {
                     Ok(transcript) => {
@@ -1459,8 +1473,13 @@ impl App {
                                 self.nav.filter("");
                                 self.replay_from(*slot, *lines, *now);
                             }
+                            Then::Clip => {
+                                self.nav.filter("");
+                                self.clip_reads();
+                            }
                         }
                     }
+                    Err(_) if matches!(job.then, Then::Clip) => {}
                     Err(e) => self.say(Tone::Error, e),
                 }
             }
@@ -1514,7 +1533,7 @@ impl App {
             self.reported_failure = failure;
         }
         // Automatic skips happen once per range and per session.
-        let part = self.active_skip();
+        let part = self.active_skip().filter(|_| self.ui.clip.is_none());
         let entered = std::mem::replace(&mut self.offered, part.as_ref().map(|p| p.index));
         if let Some(active) = part {
             let ranges = self.skip_ranges();
@@ -1707,11 +1726,12 @@ impl App {
                 true
             }
             AppEvent::Engine(e) => self.on_engine(e, io),
+            AppEvent::Thumb(t) if t.source == self.media.path && self.ui.clip.is_some() => self.clip_picture(t),
             AppEvent::Thumb(t) => {
                 self.show_thumb(t, io);
                 self.ui.layout.cursor.is_some()
             }
-            AppEvent::DialogueRead | AppEvent::NotSaved | AppEvent::PictureSaved => false,
+            AppEvent::DialogueRead | AppEvent::NotSaved | AppEvent::Saved => false,
         }
     }
 
@@ -1826,6 +1846,7 @@ impl App {
                 }
                 self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
                 self.close_precision(io);
+                self.close_clip(io);
                 self.nav = crate::navigation::Navigation {
                     marks: self.ctx.marks.clone(),
                     ..Default::default()
@@ -1898,6 +1919,7 @@ impl App {
                 true
             }
             EngineEvent::EndFile(reason, item) => {
+                self.close_clip(io);
                 // To mpv a stream that breaks off has come to its end.
                 let left = self.media.duration.zip(self.media.time).map(|(end, now)| end - now);
                 let early = matches!(reason, EndReason::Eof) && left.is_some_and(|left| left > EARLY);
@@ -2093,6 +2115,7 @@ impl App {
             Then::Browse(query) => self.filter_dialogue(&query, true),
             Then::Find(query) => self.filter_dialogue(&query, false),
             Then::Replay { slot, lines, now } => self.replay_from(slot, lines, now),
+            Then::Clip => {}
         }
     }
 
@@ -2390,10 +2413,15 @@ impl App {
         if self.media.width.is_none() || !self.media.ready() {
             return Err("no picture to save".into());
         }
+        self.new_file(Kind::Picture, typed, &[self.media.time.unwrap_or(0.0)], over)
+    }
+
+    /// Where something of the film is saved, named after it and its times.
+    fn new_file(&self, kind: Kind, typed: &str, times: &[f64], over: bool) -> Result<PathBuf, String> {
         let file = Some(&self.media.path).filter(|p| **p != "-" && !p.contains("://"));
         let stem = file.and_then(|p| Some(crate::text::to_path(p).file_stem()?.to_string_lossy().into_owned()));
         let film = self.ctx.title.clone().or(stem).unwrap_or_else(|| self.display_title());
-        crate::save::target(typed, &film, self.media.time.unwrap_or(0.0), over, self.path_room())
+        crate::save::target(kind, typed, &film, times, over, self.path_room())
     }
 
     /// How much of a path a message shows: there are words beside it.
@@ -2410,20 +2438,19 @@ impl App {
             std::mem::swap(&mut width, &mut height);
         }
         let tx = self.previews.tx.clone();
-        let wake = move || drop(tx.send(AppEvent::PictureSaved));
-        let picture = Saving::start(file, name, over, width, renderer.still((width, height)), wake);
+        let wake = move || drop(tx.send(AppEvent::Saved));
+        let picture = Saving::picture(file, name, over, width, renderer.still((width, height)), wake);
         let picture = picture.map_err(|e| e.to_string())?;
-        self.say_on(format!("Saving {}", picture.name));
         self.saving.push(picture);
+        self.say_saving();
         Ok(())
     }
 
-    /// Asked to leave with a picture still on its way.
-    fn wait_for_pictures(&mut self) {
+    /// Asked to leave with something still on its way.
+    fn wait_for_files(&mut self) {
         if !std::mem::replace(&mut self.leaving, true) {
             self.set_prop("pause", "yes".into());
-            let names: Vec<&str> = self.saving.iter().map(|p| p.name.as_str()).collect();
-            self.say_on(format!("Saving {}; q leaves without it", names.join(", ")));
+            self.say_saving();
         }
     }
 
@@ -2777,6 +2804,13 @@ impl App {
                 }
             }
             ActionId::Loop => self.loop_point(),
+            ActionId::Clip => {
+                if let Err(e) = self.open_clip(String::new(), false, io) {
+                    let mut e = e;
+                    e[..1].make_ascii_uppercase();
+                    self.say(Tone::Info, e);
+                }
+            }
             ActionId::Dialogue => {
                 if self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Dialogue) {
                     self.ui.menus.pop();
@@ -2959,6 +2993,13 @@ impl App {
                 let file = self.picture_file(&name, over)?;
                 (format!("save {}", crate::save::shown(&file, self.path_room())), None)
             }
+            Command::Clip(name, over) => {
+                self.can_clip()?;
+                if !name.is_empty() {
+                    self.new_file(Kind::Clip, &name, &[], over)?;
+                }
+                ("cut a clip".into(), None)
+            }
             Command::Profile(name) => (format!("profile {name}"), None),
             Command::Episode(ep) if !self.ctx.is_session() => {
                 let index = playlist::index(&ep, self.media.playlist_count)?;
@@ -3027,7 +3068,7 @@ impl App {
     }
 
     fn execute(&mut self, cmd: Command, target: Option<f64>, io: &mut Io<'_>) {
-        let saves = matches!(cmd, Command::Write(..));
+        let saves = matches!(cmd, Command::Write(..) | Command::Clip(..));
         let wrong = |e: String| if saves { format!("Not saved: {e}") } else { e };
         let preview = match self.preview_command(cmd.clone()) {
             Ok((_, t)) => t,
@@ -3067,6 +3108,7 @@ impl App {
             }
             Command::Track(slot, pick) => self.pick_track(slot, &pick),
             Command::Write(name, over) => self.save_picture(&name, over, io.renderer),
+            Command::Clip(name, over) => self.open_clip(name, over, io),
             Command::Mute => {
                 self.run_action(ActionId::Mute, io);
                 Ok(())
@@ -3246,6 +3288,9 @@ impl App {
                 self.move_to(origin, Motion::Automatic, None);
             }
             return;
+        }
+        if self.ui.clip.is_some() {
+            return self.clip_key(k, io);
         }
         if let Some(mut p) = self.ui.precision {
             let duration = self.media.duration.unwrap_or_default();
@@ -3807,6 +3852,7 @@ impl App {
             self.say(Tone::Error, "The terminal is not taking output");
         }
         io.writer.release();
+        self.redraw_clip();
         io.renderer.redraw();
         if !was_paused {
             let _ = self.engine.command(&["set", "pause", "no"]);
@@ -3826,6 +3872,9 @@ impl App {
     fn on_mouse(&mut self, m: MouseEvent, io: &mut Io<'_>) -> bool {
         if !self.settings.ui.mouse {
             return false;
+        }
+        if self.ui.clip.is_some() {
+            return self.clip_mouse(m);
         }
         if self.ui.precision.is_some() {
             if matches!(m.kind, MouseEventKind::Moved) {
@@ -3878,7 +3927,7 @@ impl App {
                     Some(Hit::MenuBack) => {
                         self.ui.menus.pop();
                     }
-                    Some(Hit::Panel) => {}
+                    Some(Hit::Panel | Hit::ClipEnd(_) | Hit::ClipStrip) => {}
                     Some(Hit::Video) | None => {
                         if !self.ui.menus.is_empty() || self.ui.prompt.is_some() {
                             self.ui.menus.clear();
@@ -3980,7 +4029,7 @@ impl App {
                 let bar = self.ui.layout.bar.map_or(1.0, |bar| f64::from(bar.width));
                 let left = |shown: &mut f64| (*shown - t).abs() / span * bar > width / 2.0;
                 if self.ui.thumb_shown.take_if(left).is_some() {
-                    io.writer.remove_preview();
+                    io.writer.remove(&[render::THUMB_ID]);
                 }
                 self.ask_preview(t);
             }
@@ -3991,7 +4040,7 @@ impl App {
                     if let Some(w) = &self.previews.worker {
                         w.cancel();
                     }
-                    io.writer.remove_preview();
+                    io.writer.remove(&[render::THUMB_ID]);
                 }
             }
         }
@@ -4005,7 +4054,12 @@ impl App {
         }
         let exact = self.ui.precision.is_some();
         let Some(thumbs) = self.preview_worker() else { return };
-        thumbs.request(time, size.0, size.1, exact);
+        thumbs.request(Ask {
+            time,
+            size,
+            exact,
+            what: What::Preview,
+        });
         self.ui.thumb_asked = Some((time, size));
         self.survey();
     }
@@ -4013,12 +4067,27 @@ impl App {
     /// Learn the colours of the whole film, once. Over a network it would be
     /// fetched for it, so there only the previews teach them.
     fn survey(&mut self) {
+        if self.previews.surveyed {
+            return;
+        }
+        // A list on this machine may name a film that is not.
+        let read = |name: &str| self.engine.property(name).unwrap_or_default();
+        let listed = ["hls", "dash", "concat"]
+            .iter()
+            .any(|list| read("file-format").contains(list));
+        let far = listed || read("demuxer-via-network") == "yes" || read("current-demuxer") == "timeline";
         let p = &mut self.previews;
-        if p.surveyed || !std::path::Path::new(&p.source).is_file() {
+        if far || !crate::text::to_path(&p.source).is_file() {
             return;
         }
         if let (Some(worker), Some(duration)) = (&p.worker, self.media.duration) {
-            worker.look(crate::wave::moments(duration));
+            let look = |time| Ask {
+                time,
+                size: (32, 18),
+                exact: false,
+                what: What::Colour,
+            };
+            worker.look(crate::wave::moments(duration).into_iter().map(look).collect());
             p.surveyed = true;
         }
     }
@@ -4032,12 +4101,7 @@ impl App {
         }
         if self.previews.worker.is_none() || self.previews.source != path {
             self.previews.close();
-            let at = self.engine.property("playlist-playing-pos").unwrap_or_default();
-            let origin = self.rules.origin(&self.engine, &at, &path);
-            let p = &self.previews;
-            let (options, headers) = (p.options.clone(), self.ctx.headers.clone());
-            let w = Thumbnailer::spawn(path.clone(), options, headers, origin, p.tx.clone()).ok()?;
-            self.previews.worker = Some(w);
+            self.previews.worker = Some(self.decoder(false)?);
             self.previews.source = path;
             self.previews.colours = Default::default();
             self.previews.surveyed = false;
@@ -4045,25 +4109,39 @@ impl App {
         self.previews.worker.as_ref()
     }
 
+    fn decoder(&self, fine: bool) -> Option<Thumbnailer> {
+        let path = self.media.path.clone();
+        let at = self.engine.property("playlist-playing-pos").unwrap_or_default();
+        let origin = self.rules.origin(&self.engine, &at, &path);
+        let p = &self.previews;
+        let (options, headers) = (p.options.clone(), self.ctx.headers.clone());
+        Thumbnailer::spawn(path, options, headers, origin, fine, p.tx.clone()).ok()
+    }
+
     fn show_thumb(&mut self, t: Thumb, io: &mut Io<'_>) {
         // A picture from the previous item's decoder is stale.
         if t.source != self.previews.source {
             return;
         }
-        self.previews.colours.learn(t.time, t.colour);
+        let Ask {
+            time,
+            size: (width, height),
+            ..
+        } = t.ask;
+        self.previews.colours.learn(time, t.colour);
         let Some((asked, size)) = self.ui.thumb_asked else {
             return;
         };
-        if (asked - t.time).abs() > 0.01 || size != (t.width, t.height) {
+        if (asked - time).abs() > 0.01 || size != t.ask.size || t.ask.what != What::Preview {
             return;
         }
-        let Some(place) = ui::thumb_place(self, t.width, t.height) else {
+        let Some(place) = ui::thumb_place(self, width, height) else {
             return;
         };
-        self.ui.thumb_shown = Some(t.time);
+        self.ui.thumb_shown = Some(time);
         let frame = Frame {
-            width: t.width,
-            height: t.height,
+            width,
+            height,
             pixels: FramePixels::Bytes(t.pixels),
             place,
             stretch: None,
@@ -4092,6 +4170,7 @@ impl App {
             if s != self.ui.size {
                 self.ui.hover = None;
                 self.update_thumb(None, 0, io);
+                self.redraw_clip();
             }
             self.ui.size = s;
         }
@@ -4101,12 +4180,14 @@ impl App {
 
     fn update_target(&self, io: &mut Io<'_>) {
         let v = self.ui.layout.video_px;
+        let hidden = self.ui.clip.as_ref().is_some_and(|clip| !clip.playing);
+        io.writer.film(!hidden);
         io.renderer.set_target(Target {
             width: v.2,
             height: v.3,
             place: ui::pixel_place(self.ui.size, v.0, v.1),
             cell: (self.ui.size.cell_w(), self.ui.size.cell_h()),
-            visible: v.2 > 0 && v.3 > 0,
+            visible: !hidden && v.2 > 0 && v.3 > 0,
         });
     }
 
@@ -4159,6 +4240,9 @@ impl App {
             .filter(|_| !self.ui.searching)
             .and_then(|ed| Some((ed.text.clone(), self.preview(&ed.text).ok()?.1?)));
         self.relayout(now);
+        if self.settle_clip(io) {
+            self.relayout(now);
+        }
         if self.ui.precision.is_some() {
             let before = self.ui.thumb_asked.is_some();
             self.update_thumb(self.ui.layout.bar.map(|_| Hit::Timeline).as_ref(), 0, io);

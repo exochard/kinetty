@@ -517,6 +517,11 @@ pub fn mark(out: &mut impl Write, id: u32) -> io::Result<()> {
 }
 
 impl Frame {
+    /// One of the film, not a picture that stands still.
+    pub fn films(&self) -> bool {
+        crate::render::VIDEO_IDS.contains(&self.image_id)
+    }
+
     /// Turn plain pixels into a PNG and hand their memory back.
     pub fn compress(&mut self) -> Option<Vec<u8>> {
         let FramePixels::Bytes(raw) = &mut self.pixels else {

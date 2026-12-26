@@ -50,6 +50,7 @@ pub enum ActionId {
     Mark,
     Jump,
     Loop,
+    Clip,
     Frame,
     BackFrame,
     Episodes,
@@ -277,6 +278,12 @@ pub const ACTIONS: &[Spec] = &[
         keys: &["v"],
     },
     Spec {
+        id: ActionId::Clip,
+        name: "clip",
+        help: "Cut a clip",
+        keys: &["c"],
+    },
+    Spec {
         id: ActionId::CopyTime,
         name: "copy-time",
         help: "Copy timestamp",
@@ -392,7 +399,7 @@ impl ActionId {
             VolumeUp | VolumeDown | Mute | CycleAudio | CycleSub | CycleSecond | SubDelayDown | SubDelayUp
             | UndoDelay => "Sound and subtitles",
             Dialogue | Search | MatchNext | MatchPrev | Replay => "Dialogue",
-            Mark | Jump | Loop | CopyTime | CopyRange => "Marks and loops",
+            Mark | Jump | Loop | Clip | CopyTime | CopyRange => "Marks and loops",
             ChapterPrev | ChapterNext | Previous | Next | Skip | Episodes => "Chapters and playlist",
             Tracks | Settings | Stats | Help | Command | Repeat | FullTerminal | Back | Quit => "Panels and window",
         }

@@ -1,6 +1,6 @@
-//! Timeline preview pictures, decoded by a second, silent mpv core so the
-//! main picture never waits for them. Only the newest request is kept; a
-//! request that is superseded while decoding is dropped.
+//! Pictures of other moments of the film, decoded by a second, silent mpv core
+//! so the main picture never waits for them. Of what somebody waits for only the
+//! newest is kept; a preview that is superseded while decoding is dropped.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,22 +16,39 @@ use crate::opening::{self, Origin};
 pub struct Thumb {
     /// The source the picture came from, so stale ones can be dropped.
     pub source: String,
-    pub time: f64,
-    pub width: u32,
-    pub height: u32,
+    pub ask: Ask,
     /// Empty when only the colour was asked for.
     pub pixels: Vec<u8>,
     pub colour: Rgb,
 }
 
-/// Time, width, height, and whether the very frame is meant.
-type Want = (f64, u32, u32, bool);
+/// What a picture is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What {
+    /// The moment under a cursor on the timeline.
+    Preview,
+    /// Only its colour counts.
+    Colour,
+    /// The first or the last picture of a clip.
+    End(usize),
+    /// One of the small ones around a clip.
+    Strip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ask {
+    pub time: f64,
+    pub size: (u32, u32),
+    /// The very frame is meant, not the key frame before it.
+    pub exact: bool,
+    pub what: What,
+}
 
 #[derive(Default)]
 struct Slot {
-    want: Mutex<Option<Want>>,
-    /// Moments whose colour is wanted when no picture is.
-    colours: Mutex<VecDeque<f64>>,
+    want: Mutex<Option<Ask>>,
+    /// Those that wait until nobody waits for that one.
+    later: Mutex<VecDeque<Ask>>,
     cond: Condvar,
 }
 
@@ -47,9 +64,16 @@ impl Thumbnailer {
         mut options: Vec<(String, String)>,
         headers: Vec<String>,
         origin: Origin,
+        fine: bool,
         tx: Sender<T>,
     ) -> std::io::Result<Self> {
         options.retain(|(k, _)| !matches!(k.as_str(), "hwdec" | "start" | "vf" | "panscan"));
+        // Small pictures hide what the decoder leaves out.
+        if !fine {
+            for (k, v) in [("vd-lavc-skiploopfilter", "all"), ("vd-lavc-fast", "yes")] {
+                options.push((k.into(), v.into()));
+            }
+        }
         for (k, v) in [
             ("audio", "no"),
             ("sid", "no"),
@@ -57,9 +81,8 @@ impl Thumbnailer {
             ("hr-seek", "no"),
             ("hwdec", "no"),
             // Each seek needs one picture. Frame threading would decode ahead.
-            ("vd-lavc-threads", "1"),
-            ("vd-lavc-skiploopfilter", "all"),
-            ("vd-lavc-fast", "yes"),
+            // One at a time is quick enough to look at; large ones are not.
+            ("vd-lavc-threads", if fine { "4" } else { "1" }),
             ("demuxer-readahead-secs", "0"),
             ("cache", "no"),
             ("ytdl", "no"),
@@ -82,15 +105,28 @@ impl Thumbnailer {
         Ok(Thumbnailer { slot, stop, handle })
     }
 
-    /// Ask for a picture at `time`, replacing any earlier request.
-    pub fn request(&self, time: f64, width: u32, height: u32, exact: bool) {
-        *self.slot.want.lock().unwrap_or_else(|e| e.into_inner()) = Some((time, width, height, exact));
+    /// Ask for a picture, in place of any that was asked for before.
+    pub fn request(&self, ask: Ask) {
+        *self.slot.want.lock().unwrap_or_else(|e| e.into_inner()) = Some(ask);
         self.slot.cond.notify_one();
     }
 
-    /// Look at these moments for their colour, in this order.
-    pub fn look(&self, moments: Vec<f64>) {
-        *self.slot.colours.lock().unwrap_or_else(|e| e.into_inner()) = moments.into();
+    /// Look at these when nothing else is wanted, in this order. They replace
+    /// what still waits of the same kind and go before the others, except that
+    /// colours come last.
+    pub fn look(&self, asks: Vec<Ask>) {
+        let Some(what) = asks.first().map(|ask| ask.what) else {
+            return;
+        };
+        {
+            let mut later = self.slot.later.lock().unwrap_or_else(|e| e.into_inner());
+            later.retain(|ask| ask.what != what);
+            if what == What::Colour {
+                later.extend(asks);
+            } else {
+                asks.into_iter().rev().for_each(|ask| later.push_front(ask));
+            }
+        }
         // The worker holds this one from its last look to its sleep.
         let _want = self.slot.want.lock().unwrap_or_else(|e| e.into_inner());
         self.slot.cond.notify_one();
@@ -154,24 +190,30 @@ fn run<T: From<Thumb>>(
         }
     }
     let mut buf = Vec::new();
+    let mut asked = 0;
     while active() {
-        let colours = || slot.colours.lock().unwrap_or_else(|e| e.into_inner());
+        let later = || slot.later.lock().unwrap_or_else(|e| e.into_inner());
         let want = {
             let guard = slot.want.lock().unwrap_or_else(|e| e.into_inner());
             let guard = slot
                 .cond
-                .wait_while(guard, |w| w.is_none() && active() && colours().is_empty())
+                .wait_while(guard, |w| w.is_none() && active() && later().is_empty())
                 .unwrap_or_else(|e| e.into_inner());
             if !active() {
                 return Ok(());
             }
             *guard
         };
-        // A picture somebody waits for goes before the colours.
-        let look = want.is_none().then(|| colours().pop_front()).flatten();
-        let Some((time, w, h, exact)) = want.or(look.map(|time| (time, 32, 18, false))) else {
+        let look = want.is_none().then(|| later().pop_front()).flatten();
+        let Some(ask) = want.or(look) else {
             continue;
         };
+        let Ask {
+            time,
+            size: (w, h),
+            exact,
+            what,
+        } = ask;
         let current = || *slot.want.lock().unwrap_or_else(|e| e.into_inner()) == want;
         let finish = || {
             let mut pending = slot.want.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,14 +223,11 @@ fn run<T: From<Thumb>>(
             *pending = None;
             true
         };
-        if mpv
-            .command(&[
-                "seek",
-                &format!("{time:.3}"),
-                if exact { "absolute+exact" } else { "absolute+keyframes" },
-            ])
-            .is_err()
-        {
+        // A seek given up may still tell of its end. What comes after the
+        // answer to this one is its own.
+        asked += 1;
+        let how = if exact { "absolute+exact" } else { "absolute+keyframes" };
+        if mpv.command_async(asked, &["seek", &format!("{time:.3}"), how]).is_err() {
             finish();
             continue;
         }
@@ -197,11 +236,14 @@ fn run<T: From<Thumb>>(
         let stride = w as usize * 4;
         buf.resize(stride * h as usize, 0);
         let started = Instant::now();
+        let mut answered = false;
         let mut seeking = false;
         let mut restarted = false;
         let mut drawn_after = false;
+        let mut superseded = false;
         while started.elapsed() < Duration::from_secs(3) && active() {
             if !current() {
+                superseded = true;
                 break;
             }
             // A paused seek can deliver its only frame before PlaybackRestart.
@@ -216,30 +258,32 @@ fn run<T: From<Thumb>>(
                 }
             }
             match mpv.wait_event(0.02) {
-                Event::Seek => seeking = true,
+                Event::CommandReply { id, error } if id == asked => match error {
+                    Some(_) => break,
+                    None => answered = true,
+                },
+                Event::Seek => seeking = answered,
                 Event::PlaybackRestart if seeking => restarted = true,
                 Event::EndFile(..) | Event::Shutdown => return Ok(()),
                 _ => {}
             }
         }
         if !finish() || !drawn_after {
-            // Later, then: a picture was asked for meanwhile.
-            if let Some(time) = look.filter(|_| !drawn_after && started.elapsed() < Duration::from_secs(3)) {
-                colours().push_front(time);
+            // Later, then: something was asked for meanwhile.
+            if let Some(ask) = look.filter(|_| superseded) {
+                later().push_front(ask);
             }
             continue;
         }
-        if look.is_none() {
+        if what != What::Colour {
             crate::text::trace(&format!("thumbnail {time:.1} {w}x{h}"));
         }
         if tx
             .send(
                 Thumb {
                     source: source.to_string(),
-                    time,
-                    width: w,
-                    height: h,
-                    pixels: if look.is_none() { buf.clone() } else { Vec::new() },
+                    ask,
+                    pixels: if what == What::Colour { Vec::new() } else { buf.clone() },
                     colour: crate::wave::colour(&buf),
                 }
                 .into(),
@@ -266,7 +310,7 @@ fn a_file_that_never_answers_holds_nobody_who_stops_its_previews() {
     std::fs::write(&list, stream).unwrap();
     let (tx, _rx) = std::sync::mpsc::channel::<Thumb>();
     let source = list.to_str().unwrap().to_owned();
-    let previews = Thumbnailer::spawn(source, crate::engine::base_options(), vec![], Origin::Typed, tx).unwrap();
+    let previews = Thumbnailer::spawn(source, crate::engine::base_options(), vec![], Origin::Typed, false, tx).unwrap();
     // Opens for writing once mpv has it open for reading.
     let mut held = None;
     let start = Instant::now();
@@ -285,4 +329,58 @@ fn a_file_that_never_answers_holds_nobody_who_stops_its_previews() {
     drop(held);
     thread.join().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_picture_shows_the_moment_it_was_asked_for_while_others_wait() {
+    // The brightness of a picture tells its second.
+    let file = std::env::temp_dir().join(format!("kinetty-seconds-{}.mkv", std::process::id()));
+    let film = "color=black:size=64x36:rate=1:duration=200,format=gray,geq=lum=N+20";
+    let made = std::process::Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-y", "-f", "lavfi", "-i", film, "-c:v", "ffv1", "-g", "1",
+        ])
+        .arg(&file)
+        .status();
+    assert!(made.expect("ffmpeg makes the fixtures").success());
+    let (tx, rx) = std::sync::mpsc::channel::<Thumb>();
+    let source = file.to_str().unwrap().to_owned();
+    let options = crate::engine::base_options();
+    let previews = Thumbnailer::spawn(source, options, vec![], Origin::Typed, false, tx).unwrap();
+    let ask = |time: f64, what| Ask {
+        time,
+        size: (32, 18),
+        exact: false,
+        what,
+    };
+    // Undisturbed, one near each end tell the levels of all.
+    let [dark, bright] = [20.0, 180.0].map(|time| {
+        previews.request(ask(time, What::Preview));
+        let thumb = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        f64::from(thumb.colour[1])
+    });
+    assert!(bright - dark > 100.0);
+    let colours = crate::wave::moments(40.0).into_iter().map(|t| t * 5.0);
+    let colours: Vec<f64> = colours.collect();
+    previews.look(colours.iter().map(|time| ask(*time, What::Colour)).collect());
+    for i in 0..150u64 {
+        previews.request(ask([14.0, 90.0, 170.0][i as usize % 3], What::Preview));
+        std::thread::sleep(Duration::from_millis(i % 7 * 3));
+    }
+    let mut seen = Vec::new();
+    while let Ok(thumb) = rx.recv_timeout(Duration::from_secs(1)) {
+        seen.push((thumb.ask, thumb.colour[1]));
+    }
+    std::fs::remove_file(&file).unwrap();
+    previews.stop().join().unwrap();
+    let of = |what| seen.iter().filter(|(ask, _)| ask.what == what).count();
+    assert!(of(What::Preview) > 3, "{}", of(What::Preview));
+    assert_eq!(of(What::Colour), colours.len());
+    for (ask, level) in seen {
+        let want = dark + (ask.time.floor() - 20.0) / 160.0 * (bright - dark);
+        assert!(
+            (f64::from(level) - want).abs() < 4.0,
+            "{level} and not {want} for {ask:?}"
+        );
+    }
 }
