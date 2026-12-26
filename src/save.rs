@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::png;
 use crate::text::{clean, clock_name, to_path};
 
+const CLOSED: &str = "the player was closed";
+
 /// The file to write. No name, or a folder, gets a name from the film and the
 /// time. `over` allows a file that is already there.
 pub fn target(typed: &str, film: &str, time: f64, over: bool) -> Result<PathBuf, String> {
@@ -79,6 +81,8 @@ pub struct Saving {
     /// Left behind only by a process that ends in the middle.
     pub part: PathBuf,
     given_up: Arc<AtomicBool>,
+    /// It has come to its file, unless it was given up before.
+    writes: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     thread: JoinHandle<Result<u64, String>>,
 }
@@ -97,14 +101,20 @@ impl Saving {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let part = format!(".kinetty-{}-{}.part", std::process::id(), now.as_nanos());
         let part = file.with_file_name(part);
-        let (given_up, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let [given_up, writes, done] = [(); 3].map(|()| Arc::new(AtomicBool::new(false)));
         let thread = {
-            let (part, given_up, done) = (part.clone(), given_up.clone(), done.clone());
+            let (part, given_up, writes, done) = (part.clone(), given_up.clone(), writes.clone(), done.clone());
             std::thread::Builder::new().name("save".into()).spawn(move || {
-                let saved = write(&picture, width, &part, || {
-                    if given_up.load(Ordering::SeqCst) {
-                        return Err("the player was closed".into());
-                    }
+                let wanted = || match given_up.load(Ordering::SeqCst) {
+                    true => Err(CLOSED.to_owned()),
+                    false => Ok(()),
+                };
+                let ready = || {
+                    writes.store(true, Ordering::SeqCst);
+                    wanted()
+                };
+                let saved = write(&picture, width, &part, ready, || {
+                    wanted()?;
                     place(&part, &file, over).map_err(|e| said(&e))
                 });
                 done.store(true, Ordering::SeqCst);
@@ -116,6 +126,7 @@ impl Saving {
             name,
             part,
             given_up,
+            writes,
             done,
             thread,
         })
@@ -131,8 +142,11 @@ impl Saving {
     }
 
     /// Wait for the end of it: how many bytes the file has, or why there is
-    /// none.
+    /// none. One given up before it came to its file is over at once.
     pub fn end(self) -> Result<u64, String> {
+        if self.given_up.load(Ordering::SeqCst) && !self.writes.load(Ordering::SeqCst) {
+            return Err(CLOSED.into());
+        }
         self.thread.join().unwrap_or_else(|_| Err("internal error".into()))
     }
 }
@@ -141,11 +155,13 @@ fn write(
     picture: &Receiver<Result<Vec<u8>, String>>,
     width: u32,
     part: &Path,
+    ready: impl FnOnce() -> Result<(), String>,
     place: impl FnOnce() -> Result<(), String>,
 ) -> Result<u64, String> {
-    let rgba = picture.recv().map_err(|_| "the player was closed")??;
+    let rgba = picture.recv().map_err(|_| CLOSED)??;
     let png = png::encode(&rgba, width, png::Margins::default(), png::SMALL);
     drop(rgba);
+    ready()?;
     let new = fs::OpenOptions::new().write(true).create_new(true).open(part);
     let mut new = new.map_err(|e| said(&e))?;
     let saved = new.write_all(&png).map_err(|e| said(&e)).and_then(|()| place());
@@ -224,6 +240,18 @@ mod tests {
         assert_eq!(to("/no/such/x"), Err("no folder /no/such".into()));
         assert_eq!(target("", &"é".repeat(300), 0.0, false).unwrap().as_os_str().len(), 217);
         assert_eq!(target("", "...", 0.0, false), Ok("picture-00.00.00.000.png".into()));
+    }
+
+    #[test]
+    fn a_picture_given_up_is_not_waited_for() {
+        let (_keep, picture) = std::sync::mpsc::channel();
+        let file = std::env::temp_dir().join("kinetty-never.png");
+        let saving = Saving::start(file, false, 1, picture, || {}).unwrap();
+        saving.give_up();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(saving.end()));
+        let ended = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(ended, Ok(Err(CLOSED.into())));
     }
 
     #[test]

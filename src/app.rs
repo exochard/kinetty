@@ -2,7 +2,7 @@
 //! events and timers, sends commands to mpv and redraws.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -68,8 +68,8 @@ impl From<Thumb> for AppEvent {
 pub struct Media {
     /// Something has been open in this session.
     pub loaded: bool,
-    /// mpv is opening the next item.
-    pub opening: bool,
+    /// Since when mpv has been opening the next item.
+    pub opening: Option<Instant>,
     pub paused: bool,
     pub time: Option<f64>,
     pub duration: Option<f64>,
@@ -114,15 +114,21 @@ impl Media {
 
     /// The item on screen is open. Between items the old values linger.
     pub fn ready(&self) -> bool {
-        self.loaded && !self.opening
+        self.loaded && self.opening.is_none()
     }
 
     /// Nothing moves until more of the file arrives. mpv tells so for a film
     /// that runs dry, and not for a seek to a part it does not have.
     pub fn waiting(&self, now: Instant) -> bool {
         const LONG: Duration = Duration::from_millis(500);
-        let stuck = self.seeking.is_some_and(|since| now.duration_since(since) >= LONG);
-        self.buffering || !self.ready() || stuck
+        let long = |since: Option<Instant>| since.is_some_and(|t| now.duration_since(t) >= LONG);
+        self.buffering || !self.loaded || long(self.opening) || long(self.seeking)
+    }
+
+    /// A seek brought something. Another one may be on the way already, and mpv
+    /// reports the two as one.
+    fn landed(&mut self, now: Instant) {
+        self.seeking = self.seeking.map(|_| now);
     }
 
     /// Seeking makes sense: a known duration and a seekable stream.
@@ -384,6 +390,8 @@ pub struct App {
     /// The automatic skip waiting for mpv's answer: request id and label.
     auto_skip_seek: Option<(u64, String)>,
     pub renderer_stats: Arc<render::Stats>,
+    /// How many pictures the renderer had at the last look.
+    pictures: u64,
     pub inspector: crate::inspector::Inspector,
     end: Option<(EndKind, Option<String>)>,
     last_progress: Option<Instant>,
@@ -434,6 +442,8 @@ struct Last {
     outcome: Outcome,
     /// The local history, and the marks the item opened with.
     store: Option<(crate::watch::Store, BTreeMap<char, f64>)>,
+    /// What went wrong while closing.
+    news: Vec<String>,
     /// What is still being saved.
     unsaved: Vec<String>,
     /// Files begun for it.
@@ -445,6 +455,7 @@ impl Default for Last {
         Last {
             outcome: Outcome::unplayed(EndKind::Cancelled, None),
             store: None,
+            news: Vec::new(),
             unsaved: Vec::new(),
             parts: Vec::new(),
         }
@@ -452,26 +463,37 @@ impl Default for Last {
 }
 
 impl Last {
-    /// Write it down. Returns the exit code and what the viewer has to know.
-    fn write(&mut self, result: Option<&Path>) -> (i32, Vec<String>) {
-        let mut news = Vec::new();
-        let outcome = &self.outcome;
-        if let Some((mut store, opened)) = self.store.take() {
-            let _ = store.finish(outcome.position.or(store.left), &opened, &outcome.marks);
-        }
-        if let Some(path) = result {
-            let _ = crate::session::write_result(path, outcome);
-        } else if let Some(e) = outcome.error.as_ref().filter(|_| outcome.reason == EndKind::Error) {
-            news.push(e.clone());
-        }
-        for part in &self.parts {
-            let _ = std::fs::remove_file(part);
-        }
+    fn farewell(&mut self, result: Option<PathBuf>) -> term::Farewell {
+        let outcome = self.outcome.clone();
+        let mut news = std::mem::take(&mut self.news);
+        let failed = outcome.reason == EndKind::Error && result.is_none();
+        news.extend(outcome.error.clone().filter(|_| failed));
+        // Any of it may have come to the disk a moment ago.
         if !self.unsaved.is_empty() {
-            news.push(format!("closing took too long; not saved: {}", self.unsaved.join(", ")));
+            let unsaved = self.unsaved.join(", ");
+            news.push(format!("closing took too long; may not be saved: {unsaved}"));
         }
-        (outcome.exit_code().into(), news)
+        let (store, parts) = (self.store.take(), std::mem::take(&mut self.parts));
+        term::Farewell {
+            code: outcome.exit_code().into(),
+            news,
+            rest: Box::new(move || {
+                if let Some(path) = &result {
+                    let _ = crate::session::write_result(path, &outcome);
+                }
+                let place = store
+                    .map(|(mut store, opened)| store.finish(outcome.position.or(store.left), &opened, &outcome.marks));
+                for part in &parts {
+                    let _ = std::fs::remove_file(part);
+                }
+                place.and_then(Result::err).iter().map(forgotten).collect()
+            }),
+        }
     }
+}
+
+fn forgotten(e: &std::io::Error) -> String {
+    format!("could not save local history: {e}")
 }
 
 /// A setting on its way to the file.
@@ -532,7 +554,7 @@ pub fn run(
         let (result, last) = (ctx.result.clone(), last.clone());
         term::Rescue::start(&session, &writer, signals, &quiet, move || {
             let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
-            last.write(result.as_deref())
+            last.farewell(result)
         })?
     };
     let input = InputThread::spawn(
@@ -676,6 +698,13 @@ pub fn run(
     app.profile_arg = profile_arg;
     app.launch_overrides = overrides.clone();
     app.overrides = overrides;
+    // The delay a film starts with moves both tracks, as one set later does.
+    if let Some((_, delay)) = options.iter().rfind(|(name, _)| name == "sub-delay")
+        && let Ok(delay) = delay.parse()
+        && !options.iter().any(|(name, _)| name == "secondary-sub-delay")
+    {
+        app.delay_second(delay);
+    }
 
     if !app.ctx.is_session() {
         let (file, tx) = (app.config_file.clone(), app.previews.tx.clone());
@@ -720,7 +749,7 @@ pub fn run(
     let outcome = app.outcome();
     // Silent at once, while what was watched is written down.
     app.set_prop("pause", "yes".into());
-    let mut saved = app.ctx.store.as_mut().map(|store| {
+    let place = app.ctx.store.as_mut().map(|store| {
         // Leaving before the first picture keeps the place.
         store.finish(app.media.time.or(store.left), &app.nav.marks, &app.nav.changed)
     });
@@ -735,12 +764,16 @@ pub fn run(
     *last.lock().unwrap_or_else(|e| e.into_inner()) = Last {
         outcome: outcome.clone(),
         store: None,
+        news: place.and_then(Result::err).iter().map(forgotten).collect(),
         unsaved,
         parts: pictures.iter().map(|p| p.part.clone()).collect(),
     };
-    let saved_now = |what: &str| {
+    // Whoever ends the player tells it, this thread or the rescue.
+    let settled = |what: &str, wrong: Option<String>| {
         let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
         last.unsaved.retain(|name| name != what);
+        let wrong = wrong.filter(|line| !last.news.contains(line));
+        last.news.extend(wrong);
     };
     rescue.closing();
     // mpv discards the active index on stop, so the queue is copied first.
@@ -748,15 +781,15 @@ pub fn run(
         if app.media.loaded {
             store.snapshot(&app.engine, &app.rules);
         }
-        let written = store.save_queue();
-        saved_now(queue);
-        saved = saved.map(|place| place.and(written));
+        settled(queue, store.save_queue().err().as_ref().map(forgotten));
     }
-    let unsaved = app.saver.take().map(|saver| {
+    if let Some(saver) = app.saver.take() {
         saver.flush();
-        saved_now(setting);
-        saver.written()
-    });
+        settled(setting, None);
+        for e in saver.written().into_iter().filter_map(|w| w.error) {
+            settled(setting, Some(format!("setting not saved: {e}")));
+        }
+    }
     let _ = app.engine.command(&["stop"]);
 
     // Teardown order: output producers, the render context, the event
@@ -767,8 +800,10 @@ pub fn run(
     }
     renderer.shutdown();
     // One that waited for the renderer has its answer now.
-    let ends = pictures.into_iter().map(|p| (p.name.clone(), p.end()));
-    let lost: Vec<String> = ends.filter_map(|(name, end)| end.err().map(|_| name)).collect();
+    for picture in pictures {
+        let name = picture.name.clone();
+        settled(&name, picture.end().err().map(|_| format!("not saved: {name}")));
+    }
     // The answers still to come are the player's, not the shell's.
     writer.settle(&tty);
     input.stop();
@@ -787,15 +822,8 @@ pub fn run(
     drop(quiet);
     drop(rescue);
     drop(session);
-    if let Some(Err(e)) = saved {
-        crate::text::complain(&format!("could not save local history: {e}"));
-    }
-    for name in lost {
-        crate::text::complain(&format!("not saved: {name}"));
-    }
-    for e in unsaved.unwrap_or_default().into_iter().filter_map(|w| w.error) {
-        crate::text::complain(&format!("setting not saved: {e}"));
-    }
+    let news = std::mem::take(&mut last.lock().unwrap_or_else(|e| e.into_inner()).news);
+    news.iter().for_each(|line| crate::text::complain(line));
     Ok(outcome)
 }
 
@@ -1142,6 +1170,7 @@ impl App {
             skipped,
             auto_skip_seek: None,
             renderer_stats,
+            pictures: 0,
             inspector: Default::default(),
             end: None,
             last_progress: None,
@@ -1375,7 +1404,7 @@ impl App {
             && let Some(mut job) = self.dialogue.take()
         {
             self.ui.message = None;
-            if Source::selected(&self.engine).as_ref() == Some(&job.source) {
+            if Source::of(&self.engine, job.then.slot()).as_ref() == Some(&job.source) {
                 match job.read(&self.engine) {
                     Ok(transcript) => {
                         self.nav.track = Some(job.source.clone());
@@ -1383,9 +1412,9 @@ impl App {
                         match &job.then {
                             Then::Browse(query) => self.filter_dialogue(query, true),
                             Then::Find(query) => self.filter_dialogue(query, false),
-                            Then::Replay(lines) => {
+                            Then::Replay { slot, lines, now } => {
                                 self.nav.filter("");
-                                self.replay(*lines);
+                                self.replay_from(*slot, *lines, *now);
                             }
                         }
                     }
@@ -1405,6 +1434,10 @@ impl App {
         {
             self.ui.reveal_until = None;
             dirty = true;
+        }
+        let pictures = self.renderer_stats.news.load(Ordering::SeqCst);
+        if std::mem::replace(&mut self.pictures, pictures) != pictures {
+            self.media.landed(now);
         }
         let waiting = self.media.waiting(now);
         dirty |= std::mem::replace(&mut self.ui.waiting, waiting) != waiting;
@@ -1466,6 +1499,7 @@ impl App {
             let last = Last {
                 outcome: self.outcome(),
                 store: self.ctx.store.clone().map(|store| (store, self.nav.marks.clone())),
+                news: Vec::new(),
                 unsaved: self.saving.iter().map(|p| p.name.clone()).collect(),
                 parts: self.saving.iter().map(|p| p.part.clone()).collect(),
             };
@@ -1708,13 +1742,16 @@ impl App {
             }
             EngineEvent::Starting => {
                 self.aside = None;
-                self.media.opening = true;
+                self.media.opening = Some(Instant::now());
+                self.replaying = None;
                 true
             }
             EngineEvent::FileLoaded => {
                 crate::text::trace("file loaded");
-                self.media.opening = false;
-                self.dialogue = None;
+                self.media.opening = None;
+                if self.dialogue.take().is_some() {
+                    self.ui.message = None;
+                }
                 self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
                 self.close_precision(io);
                 self.nav = crate::navigation::Navigation {
@@ -1761,6 +1798,7 @@ impl App {
                 true
             }
             EngineEvent::Restarted => {
+                self.media.landed(Instant::now());
                 PendingSeek::restarted(&mut self.ui.pending_seek);
                 let now = self.engine.property("time-pos").and_then(|t| t.parse().ok());
                 if let Some(t) = now {
@@ -1919,6 +1957,7 @@ impl App {
         } else {
             (self.landing(SeekTarget::Absolute(target)), "absolute")
         };
+        self.replaying = None;
         let id = self.send_cmd(&["seek", &format!("{t:.3}"), mode])?;
         if let Some(from) = origin {
             self.nav.jumps.record(motion, from, t);
@@ -1938,7 +1977,7 @@ impl App {
             self.say(Tone::Info, "Waiting for media");
             return;
         }
-        let Some(source) = Source::selected(&self.engine) else {
+        let Some(source) = Source::of(&self.engine, then.slot()) else {
             let none = self.offered(Slot::Subtitles).next().is_none();
             let nothing = match self.chosen(Slot::Subtitles) {
                 _ if none => "No subtitles",
@@ -1952,7 +1991,7 @@ impl App {
             _ if self.nav.track.as_ref() != Some(&source) => self.read_dialogue(source, then),
             Then::Browse(query) => self.filter_dialogue(&query, true),
             Then::Find(query) => self.filter_dialogue(&query, false),
-            Then::Replay(lines) => self.replay(lines),
+            Then::Replay { slot, lines, now } => self.replay_from(slot, lines, now),
         }
     }
 
@@ -1962,7 +2001,7 @@ impl App {
         match crate::dialogue::Load::start(source, then, wake) {
             Ok(job) => {
                 self.dialogue = Some(job);
-                self.say(Tone::Info, "Reading dialogue…");
+                self.say_on("Reading dialogue…".into());
             }
             Err(e) => self.say(Tone::Error, e),
         }
@@ -1994,7 +2033,11 @@ impl App {
 
     /// Whether the list still belongs to the track on screen.
     fn dialogue_is_current(&self) -> bool {
-        self.nav.track.is_some() && Source::selected(&self.engine) == self.nav.track
+        self.has_read(Slot::Subtitles)
+    }
+
+    fn has_read(&self, slot: Slot) -> bool {
+        self.nav.track.is_some() && Source::of(&self.engine, slot) == self.nav.track
     }
 
     fn jump_match(&mut self, backwards: bool) {
@@ -2180,17 +2223,22 @@ impl App {
                 return;
             }
         };
-        let first = slot == Slot::Subtitles;
+        self.replay_from(slot, lines, self.cue_time());
+    }
+
+    /// `now` is when somebody asked, in the track's own clock.
+    fn replay_from(&mut self, slot: Slot, lines: usize, now: f64) {
         let read;
-        let own = first && self.dialogue_is_current();
+        let own = self.has_read(slot);
         let known = if own {
             &self.nav.transcript
         } else {
-            let text = self
-                .engine
-                .property(if first { "sub-lines" } else { "secondary-sub-lines" });
-            let Some(text) = text else {
-                return self.replay_unseen(lines, first);
+            let name = match slot {
+                Slot::Second => "secondary-sub-lines",
+                _ => "sub-lines",
+            };
+            let Some(text) = self.engine.property(name) else {
+                return self.replay_unseen(slot, lines, now);
             };
             read = Transcript::from_mpv(&text).unwrap_or_default();
             &read
@@ -2198,25 +2246,32 @@ impl App {
         // mpv has a file beside the film as a whole, and a track inside it as
         // far as the film has run.
         let whole = own || self.media.track(slot).is_some_and(|t| t.external);
-        let (now, delay) = (self.cue_time(), self.subtitle_delay());
-        let from = if whole { f64::MIN } else { self.nav.heard.0 - delay };
+        // It reads them where the film is, whatever delay they show with.
+        let from = if whole { f64::MIN } else { self.nav.heard.0 };
         let beginning = known.first().filter(|t| whole && *t <= now);
         if let Some(t) = known.back(now, lines, from).or(beginning) {
-            self.move_to(t + delay, Motion::Automatic, None);
+            self.move_to(t + self.subtitle_delay(), Motion::Automatic, None);
             self.play_on();
         } else if whole {
             self.say(Tone::Info, "No line before this one");
-        } else if let Some(source) = Source::selected(&self.engine).filter(|_| first) {
-            self.read_dialogue(source, Then::Replay(lines));
+        } else if let Some(source) = Source::of(&self.engine, slot) {
+            self.read_dialogue(source, Then::Replay { slot, lines, now });
         } else {
             self.say(Tone::Info, UNREAD);
         }
     }
 
     /// The same for lines that are pictures. mpv alone knows their times.
-    fn replay_unseen(&mut self, lines: usize, first: bool) {
-        let slot = if first { "primary" } else { "secondary" };
-        self.async_cmd(&["sub-seek", &(1 - lines as i64).to_string(), slot]);
+    fn replay_unseen(&mut self, slot: Slot, lines: usize, now: f64) {
+        let (name, start) = match slot {
+            Slot::Second => ("secondary", "secondary-sub-start"),
+            _ => ("primary", "sub-start"),
+        };
+        let shown = self.engine.property(start).and_then(|t| t.parse::<f64>().ok());
+        // One that has only begun is not heard yet.
+        let begun = shown.is_some_and(|start| now - start < crate::cues::BEGUN);
+        let step = 1 - lines as i64 - i64::from(begun);
+        self.async_cmd(&["sub-seek", &step.to_string(), name]);
         self.replaying = Some((Instant::now(), self.shown_time().unwrap_or_default()));
     }
 
@@ -2472,6 +2527,8 @@ impl App {
     }
 
     pub fn run_action(&mut self, id: ActionId, io: &mut Io<'_>) {
+        // Somebody who goes on no longer waits for the line.
+        self.replaying = None;
         let prefix = self.nav.prefix.take();
         let count = match prefix {
             Some(Prefix::Count(n)) => Some(n),
@@ -3116,7 +3173,12 @@ impl App {
             self.ui.precision = Some(p);
             return;
         }
-        if self.dialogue.is_some() {
+        if let Some(job) = &self.dialogue {
+            let action = key_name(&k).and_then(|name| self.settings.keys.get(&name));
+            // The line is on its way.
+            if action == Some(ActionId::Replay) && matches!(job.then, Then::Replay { .. }) {
+                return;
+            }
             self.dialogue = None;
             self.ui.message = None;
             if k.code == KeyCode::Esc {
@@ -3723,6 +3785,7 @@ impl App {
                             .and_then(|s| s.last_sent)
                             .is_none_or(|l| now.duration_since(l) > Duration::from_millis(90));
                         if send {
+                            self.replaying = None;
                             self.async_cmd(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
                         }
                         let last_sent = if send {
@@ -3979,6 +4042,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_is_what_takes_longer_than_half_a_second() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut m = Media::default();
+        assert!(m.waiting(at(0)), "nothing is open yet");
+        m.loaded = true;
+        assert!(!m.waiting(at(0)));
+        // A held key: one seek after another, each with its picture.
+        m.seeking = Some(at(0));
+        for landed in [300, 600, 900, 1200] {
+            assert!(!m.waiting(at(landed)), "at {landed}");
+            m.landed(at(landed));
+        }
+        assert!(m.waiting(at(1700)));
+        m.seeking = None;
+        m.landed(at(1800));
+        assert!(m.seeking.is_none() && !m.waiting(at(5000)));
+        // The next item of a list.
+        m.opening = Some(at(6000));
+        assert!(!m.waiting(at(6400)) && m.waiting(at(6500)));
+    }
 
     #[test]
     fn key_names_match_binding_names() {

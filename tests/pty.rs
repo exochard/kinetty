@@ -2334,6 +2334,24 @@ fn an_item_that_did_not_play_is_named_and_marked() {
 }
 
 #[test]
+fn a_page_that_ytdlp_cannot_read_says_why() {
+    let dir = scratch("page-gone");
+    std::fs::write(dir.join("watch"), "<!doctype html><title>One</title>").unwrap();
+    let (base, _) = serve(dir.clone());
+    let (path, log) = ytdlp("page-gone", None);
+    let says = "#!/bin/sh\necho 'ERROR: [site] One: Video unavailable' >&2\nexit 1\n";
+    std::fs::write(log.with_file_name("yt-dlp"), says).unwrap();
+    let page = format!("{base}/watch");
+    let page = args(&[&page]);
+    let mut t = Term::spawn("page-gone-tty", true, &page, Stdio::null(), &[("PATH", &path)]);
+    assert_eq!(t.wait_exit(Duration::from_secs(10)), Some(1));
+    let told = t.stderr();
+    let why = "Playback failed: [site] One: Video unavailable";
+    assert!(told.contains(why), "{told}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn an_address_that_does_not_open_says_why() {
     let dir = scratch("nothing-here");
     let (base, _) = serve(dir.clone());
@@ -3520,11 +3538,18 @@ fn what_closing_left_unsaved_is_said_on_the_terminal() {
     t.send(b"o");
     t.sees("Subtitles");
     t.send(b"l");
-    std::fs::OpenOptions::new().write(true).open(&config).unwrap();
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut writer = std::fs::OpenOptions::new();
+    writer.write(true).custom_flags(libc::O_NONBLOCK);
+    let start = Instant::now();
+    while writer.open(&config).is_err() {
+        assert!(start.elapsed() < PATIENCE, "nobody looked at the file");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     std::thread::sleep(Duration::from_millis(300));
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    let told = t.wait_for("not saved: the last change of a setting", PATIENCE);
+    let told = t.wait_for("may not be saved: the last change of a setting", PATIENCE);
     assert!(told, "{}", std::fs::read_to_string(&t.trace).unwrap());
     assert_eq!(termios(&t.slave), t.found);
     std::fs::remove_dir_all(dir).unwrap();
@@ -3629,26 +3654,23 @@ fn the_spoken_line_is_heard_again() {
     let mut t = replay("replay-top", "9.5", &top, ":sd +0.5\r");
     wait_for_trace(&t.trace, "set secondary-sub-delay 0.500", 1);
     t.send(b"r");
-    wait_for_trace(&t.trace, "seek 3.000 absolute", 0);
     wait_for_trace(&t.trace, "seek 8.750 absolute", 1);
+    assert!(!std::fs::read_to_string(&t.trace).unwrap().contains("seek 3.000"));
+    quit(t);
+    // The one it starts with, too.
+    let t = replay("replay-top-later", "11", &[&top[..], &later[..]].concat(), "r");
+    wait_for_trace(&t.trace, "set secondary-sub-delay 2.000", 1);
+    wait_for_trace(&t.trace, "seek 10.250 absolute", 1);
     quit(t);
     // Inside the film mpv knows a line once it has come by. Opened behind it,
-    // the player reads the track.
-    let inside = dir.join("inside.mkv");
-    let made = Command::new("ffmpeg")
-        .args(["-v", "error", "-i", &film, "-i"])
-        .arg(dir.join("talk.srt"))
-        .args(["-map", "0", "-map", "1", "-c", "copy"])
-        .arg(&inside)
-        .status()
-        .unwrap();
-    assert!(made.success());
-    std::fs::remove_file(dir.join("talk.srt")).unwrap();
-    std::fs::rename(&inside, &film).unwrap();
-    let t = replay("replay-inside", "12", &[], "r");
-    wait_for_trace(&t.trace, "say Reading dialogue", 1);
-    wait_for_trace(&t.trace, "seek 8.250 absolute", 1);
-    quit(t);
+    // the player reads the track, the one at the top as well.
+    put_inside(&dir, "talk.srt", &film);
+    for (name, extra) in [("replay-inside", &[][..]), ("replay-inside-top", &top[..])] {
+        let t = replay(name, "12", extra, "r");
+        wait_for_trace(&t.trace, "say Reading dialogue", 1);
+        wait_for_trace(&t.trace, "seek 8.250 absolute", 1);
+        quit(t);
+    }
     // A jump leaves lines out, so the last one mpv has read is not the one
     // before.
     let mut t = replay("replay-jump", "4", &[], ":14\r");
@@ -3657,6 +3679,154 @@ fn the_spoken_line_is_heard_again() {
     wait_for_trace(&t.trace, "say Reading dialogue", 1);
     wait_for_trace(&t.trace, "seek 8.250 absolute", 1);
     quit(t);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Move the captions beside a film into it.
+fn put_inside(dir: &Path, captions: &str, film: &str) {
+    let inside = dir.join("inside.mkv");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-copyts", "-i", film, "-i"])
+        .arg(dir.join(captions))
+        .args(["-map", "0", "-map", "1", "-c", "copy"])
+        .arg(&inside)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::remove_file(dir.join(captions)).unwrap();
+    std::fs::rename(&inside, film).unwrap();
+}
+
+#[test]
+fn a_line_that_takes_long_to_find_counts_from_the_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, film) = captioned("replay-slow", STATION.as_bytes());
+    put_inside(&dir, "talk.srt", &film);
+    let path = std::env::var("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|p| p.join("ffmpeg"))
+        .find(|p| p.is_file());
+    let (bin, log) = (dir.join("bin"), dir.join("runs"));
+    std::fs::create_dir(&bin).unwrap();
+    let slow = format!(
+        "#!/bin/sh\necho >> '{}'\nsleep 2\nexec '{}' \"$@\"\n",
+        log.display(),
+        real.unwrap().display()
+    );
+    std::fs::write(bin.join("ffmpeg"), slow).unwrap();
+    std::fs::set_permissions(bin.join("ffmpeg"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{path}", bin.display());
+    let film = args(&["--start", "14", &film]);
+    let mut t = Term::spawn("replay-slow-tty", true, &film, Stdio::null(), &[("PATH", &path)]);
+    assert!(t.playing(PATIENCE));
+    // The next line comes while the track is read. Somebody asks again.
+    t.send(b"r");
+    std::thread::sleep(Duration::from_millis(700));
+    t.send(b"r");
+    t.sees("Reading dialogue");
+    wait_for_trace(&t.trace, "seek ", 1);
+    let trace = std::fs::read_to_string(&t.trace).unwrap();
+    assert!(trace.contains("seek 8.250 absolute"), "{trace}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_delay_does_not_change_which_lines_are_known() {
+    let cues = "1\n00:00:03,000 --> 00:00:04,000\nOne\n\n2\n00:00:07,000 --> 00:00:08,000\nTwo\n\n\
+                3\n00:00:28,000 --> 00:00:29,000\nThree\n";
+    let (dir, film) = captioned("replay-known", cues.as_bytes());
+    put_inside(&dir, "talk.srt", &film);
+    let options = ["--start", "4", "--set", "engine.options.sub-delay=\"8\"", &film];
+    let mut t = paused("replay-known-tty", &options, 120, 40);
+    // Over the second line. The first one is known from before.
+    t.send(b":10.1\r");
+    t.sees("0:10");
+    t.send(b":8x\r ");
+    t.see("the film goes on", |s| {
+        (16..25).any(|at| s[39].contains(&format!("0:{at}")))
+    });
+    t.send(b"r");
+    wait_for_trace(&t.trace, "seek 15.000 absolute", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Subtitles that are pictures, as a Blu-ray has them: a white square for each
+/// line.
+fn picture_captions(lines: &[(f64, f64)]) -> Vec<u8> {
+    let mut stream = Vec::new();
+    let mut segment = |at: f64, kind: u8, body: &[u8]| {
+        stream.extend(b"PG");
+        stream.extend(((at * 90000.0) as u32).to_be_bytes());
+        stream.extend([0; 4]);
+        stream.push(kind);
+        stream.extend((body.len() as u16).to_be_bytes());
+        stream.extend(body);
+    };
+    let window = [1, 0, 0, 100, 0, 100, 0, 8, 0, 8];
+    for (i, (start, end)) in lines.iter().enumerate() {
+        let screen = |step: u8, state: u8, objects: &[u8]| {
+            let size = [1, 64, 0, 180, 16];
+            [&size[..], &[0, i as u8 * 2 + step, state, 0, 0], objects].concat()
+        };
+        segment(*start, 0x16, &screen(0, 0x80, &[1, 0, 0, 0, 0, 0, 100, 0, 100]));
+        segment(*start, 0x17, &window);
+        segment(*start, 0x14, &[0, 0, 1, 235, 128, 128, 255]);
+        let rows = [0, 0x88, 1, 0, 0].repeat(8);
+        let object = [&[0, 0, 0, 0xc0, 0, 0, rows.len() as u8 + 4, 0, 8, 0, 8][..], &rows].concat();
+        segment(*start, 0x15, &object);
+        segment(*start, 0x80, &[]);
+        segment(*end, 0x16, &screen(1, 0, &[0]));
+        segment(*end, 0x17, &window);
+        segment(*end, 0x80, &[]);
+    }
+    stream
+}
+
+#[test]
+fn a_line_that_is_a_picture_is_heard_again() {
+    let dir = scratch("replay-pictures");
+    let film = dir.join("film.mkv").to_str().unwrap().to_owned();
+    std::fs::copy(clip(30), &film).unwrap();
+    std::fs::write(dir.join("lines.sup"), picture_captions(&[(2.0, 4.0), (6.0, 9.0)])).unwrap();
+    put_inside(&dir, "lines.sup", &film);
+    let open = |name: &str, more: &[&str]| {
+        let film = [more, &[&film]].concat();
+        let t = Term::spawn(name, true, &args(&film), Stdio::null(), &[]);
+        assert!(t.playing(PATIENCE));
+        t
+    };
+    // Slow enough to meet the second line while it has only begun.
+    let slow = ["--start", "5.9", "--set", "engine.options.speed=\"0.1\""];
+    let cases = [
+        ("0:06", &slow[..], "sub-seek -1 primary"),
+        ("0:07", &["--start", "5.5"][..], "sub-seek 0 primary"),
+    ];
+    for (at, start, asked) in cases {
+        let mut t = open(&format!("replay-pictures-{}", &at[2..]), start);
+        t.send(b"y");
+        t.sees(at);
+        t.send(b"r");
+        wait_for_trace(&t.trace, asked, 1);
+        t.send(b"q");
+        assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    }
+    // Nothing comes before the first, and the seek after it is one of its own.
+    let paused = ["--start", "1.5", "--set", "engine.options.pause=yes"];
+    let mut t = open("replay-pictures-none", &paused);
+    t.send(b"r");
+    wait_for_trace(&t.trace, "sub-seek 0 primary", 1);
+    t.send(b"h");
+    wait_for_trace(&t.trace, "seek 0.000 absolute", 1);
+    std::thread::sleep(Duration::from_millis(1500));
+    let trace = std::fs::read_to_string(&t.trace).unwrap();
+    assert!(!trace.contains("set pause no"), "{trace}");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

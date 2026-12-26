@@ -90,6 +90,8 @@ impl Target {
 
 #[derive(Default)]
 pub struct Stats {
+    /// How often mpv had a new picture.
+    pub news: AtomicU64,
     pub frames: AtomicU64,
     /// Width and height of the last picture, in one number.
     pub size: AtomicU64,
@@ -276,6 +278,7 @@ fn render_loop(
         // Before mpv's first frame there would be only black to show.
         started |= new_frame;
         if new_frame {
+            stats.news.fetch_add(1, Ordering::SeqCst);
             fresh = Instant::now();
             out.film(fresh);
         }
@@ -314,7 +317,7 @@ fn render_loop(
         let shape = t.shape(plan.scale);
         let stride = shape.width as usize * 4;
         let len = stride * shape.height as usize;
-        let started = Instant::now();
+        let began = Instant::now();
         let pixels = match transport {
             Transport::SharedMemory => match render_shared(&mut ctx, t, stride, len) {
                 Ok(p) => Ok(p),
@@ -371,6 +374,7 @@ fn render_loop(
                 *stats.gpu_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                 signal = ctx.signal();
                 seen_gen = 0;
+                started = false;
                 continue;
             }
             Err(e) => {
@@ -386,7 +390,7 @@ fn render_loop(
         };
         stats
             .render_us
-            .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            .fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         if ctx.is_gpu() {
             stats
                 .readback_us

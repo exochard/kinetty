@@ -1,6 +1,7 @@
 //! Extract a selected text track off the playback thread. The child can
 //! only read a local container and writes WebVTT into a private pipe.
 use crate::cues::{Transcript, decode};
+use crate::engine::Slot;
 use crate::mpv::Mpv;
 use crate::text::to_path;
 use std::io::Read;
@@ -16,11 +17,11 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn selected(mpv: &Mpv) -> Option<Self> {
-        if let Some(path) = mpv
-            .property("current-tracks/sub/external-filename")
-            .filter(|p| !p.is_empty())
-        {
+    /// The track that shows in a slot.
+    pub fn of(mpv: &Mpv, slot: Slot) -> Option<Self> {
+        let track = if slot == Slot::Second { "sub2" } else { "sub" };
+        let about = |what: &str| mpv.property(&format!("current-tracks/{track}/{what}"));
+        if let Some(path) = about("external-filename").filter(|p| !p.is_empty()) {
             let meta = std::fs::metadata(to_path(&path)).ok()?;
             return meta.is_file().then(|| Self::Sidecar(path, meta.modified().ok()));
         }
@@ -28,7 +29,7 @@ impl Source {
         if path.contains("://") || !to_path(&path).is_file() {
             return None;
         }
-        let index = mpv.property("current-tracks/sub/ff-index")?.parse().ok()?;
+        let index = about("ff-index")?.parse().ok()?;
         Some(Self::Embedded(path, index))
     }
 }
@@ -39,8 +40,18 @@ pub enum Then {
     Browse(String),
     /// Go to the next one of them.
     Find(String),
-    /// Hear the last so many lines again.
-    Replay(usize),
+    /// Hear the last so many lines again, counted from when somebody asked, in
+    /// the track's own clock.
+    Replay { slot: Slot, lines: usize, now: f64 },
+}
+
+impl Then {
+    pub fn slot(&self) -> Slot {
+        match self {
+            Then::Replay { slot, .. } => *slot,
+            Then::Browse(_) | Then::Find(_) => Slot::Subtitles,
+        }
+    }
 }
 
 pub struct Load {

@@ -505,19 +505,23 @@ fn title(property: impl Fn(&str) -> Option<String>) -> Option<String> {
 
 /// A line of mpv's log. The first error after an item starts is what stopped
 /// it; those that follow say it again in other words.
-fn noted(reason: &mut Option<String>, prefix: &str, level: &str, text: &str) -> EngineEvent {
+fn noted(reason: &mut Option<(bool, String)>, prefix: &str, level: &str, text: &str) -> EngineEvent {
     let text = text.trim_end();
     if matches!(level, "error" | "fatal") && reason.is_none() {
         let told = text.strip_prefix("error: ").unwrap_or(text);
-        *reason = Some(told.trim_end_matches('.').to_owned());
+        let told = told.strip_prefix("ERROR: ").unwrap_or(told);
+        *reason = Some((prefix == "ytdl_hook", told.trim_end_matches('.').to_owned()));
     }
     EngineEvent::Log(format!("[{prefix}] {level}: {text}"))
 }
 
 fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, mut gate: Gate, stop: &AtomicBool, tx: &Sender<T>) {
     let mut reason = None;
+    // An item that did not open. mpv hands out its events before its log, so it
+    // goes on once the log is read.
+    let mut given_up = None;
     while !stop.load(Ordering::SeqCst) {
-        let ev = mpv.wait_event(1.0);
+        let ev = mpv.wait_event(if given_up.is_some() { 0.0 } else { 1.0 });
         let out = match ev {
             Event::Loading(id) => {
                 let refused = gate.loading(mpv);
@@ -530,6 +534,14 @@ fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, mut gate: Gate, st
             Event::NotOpened(id) => {
                 gate.failed(mpv);
                 mpv.continue_hook(id);
+                continue;
+            }
+            Event::GivenUp(id) => {
+                given_up = Some(id);
+                continue;
+            }
+            Event::Nothing => {
+                given_up.take().inspect(|id| mpv.continue_hook(*id));
                 continue;
             }
             Event::Preloaded(id) => {
@@ -551,7 +563,13 @@ fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, mut gate: Gate, st
             Event::FileLoaded => EngineEvent::FileLoaded,
             Event::PlaybackRestart => EngineEvent::Restarted,
             Event::EndFile(EndReason::NotOpened(told), item) => {
-                EngineEvent::EndFile(EndReason::Error(reason.take().unwrap_or(told)), item)
+                let why = reason.take().map_or(told, |(_, why)| why);
+                EngineEvent::EndFile(EndReason::Error(why), item)
+            }
+            // A web page is no film to mpv, and yt-dlp knows what is wrong with it.
+            Event::EndFile(EndReason::Error(told), item) => {
+                let page = reason.take().filter(|(page, _)| *page);
+                EngineEvent::EndFile(EndReason::Error(page.map_or(told, |(_, why)| why)), item)
             }
             Event::EndFile(why, item) => EngineEvent::EndFile(why, item),
             Event::CommandReply { id, error } => EngineEvent::Reply { id, error },

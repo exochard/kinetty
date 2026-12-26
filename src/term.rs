@@ -293,9 +293,38 @@ impl Asked {
     }
 }
 
+/// How long the disk may take for what is left to write then.
+const DISK: Duration = Duration::from_secs(1);
+
+/// What a player that mpv does not let go leaves behind.
+pub struct Farewell {
+    pub code: i32,
+    pub news: Vec<String>,
+    /// What still has to be written. Returns what went wrong with it.
+    pub rest: Box<dyn FnOnce() -> Vec<String> + Send>,
+}
+
+impl Farewell {
+    /// The news come first: the disk may be what holds the player. Returns the
+    /// exit code.
+    fn say(self, limit: Duration, mut tell: impl FnMut(&str)) -> i32 {
+        self.news.iter().for_each(|line| tell(line));
+        let (tx, rx) = mpsc::channel();
+        let rest = self.rest;
+        let writes = std::thread::Builder::new()
+            .name("farewell".into())
+            .spawn(move || drop(tx.send(rest())));
+        match writes.map(|_| rx.recv_timeout(limit)) {
+            Ok(Ok(news)) => news.iter().for_each(|line| tell(line)),
+            _ => tell("the disk does not answer"),
+        }
+        self.code
+    }
+}
+
 /// Ends the process when mpv holds the thread that should. The terminal comes
-/// back first, and `last` runs, which returns the exit code. It watches from
-/// the start: mpv can stop answering at any time, not only while it closes.
+/// back first, then `last` runs. It watches from the start: mpv can stop
+/// answering at any time, not only while it closes.
 pub struct Rescue {
     closing: Sender<()>,
     pub asked: Asked,
@@ -307,7 +336,7 @@ impl Rescue {
         writer: &Writer,
         signals: &Signals,
         quiet: &QuietStderr,
-        last: impl FnOnce() -> (i32, Vec<String>) + Send + 'static,
+        last: impl FnOnce() -> Farewell + Send + 'static,
     ) -> io::Result<Self> {
         // Dropped after a normal end it would clear the screen the shell has back.
         let session = std::mem::ManuallyDrop::new(session.copy()?);
@@ -348,19 +377,13 @@ impl Rescue {
             // Restores the modes even when the screen takes no more output.
             drop(std::mem::ManuallyDrop::into_inner(session));
             kitty::release();
-            let (code, said) = last();
-            for line in said {
-                match &news {
-                    Some(tty) => {
-                        let _ = write_within(
-                            tty,
-                            crate::text::complaint(&line).as_bytes(),
-                            Duration::from_millis(200),
-                        );
-                    }
-                    None => crate::text::complain(&line),
+            let code = last().say(DISK, |line| match &news {
+                Some(tty) => {
+                    let line = crate::text::complaint(line);
+                    let _ = write_within(tty, line.as_bytes(), Duration::from_millis(200));
                 }
-            }
+                None => crate::text::complain(line),
+            });
             // `exit` would wait for the read that never ends.
             // SAFETY: ends the process at once; nothing is left to write.
             unsafe { libc::_exit(code) }
@@ -920,6 +943,24 @@ impl Write for TextSink {
 mod tests {
     use super::*;
     use crate::kitty::Placement;
+
+    #[test]
+    fn a_disk_that_does_not_answer_holds_no_news() {
+        let farewell = |rest: Box<dyn FnOnce() -> Vec<String> + Send>| {
+            let mut told = Vec::new();
+            let news = vec!["shot.png".into()];
+            let farewell = Farewell { code: 3, news, rest };
+            let code = farewell.say(Duration::from_millis(100), |line| told.push(line.to_owned()));
+            (code, told.join(", "))
+        };
+        let gone = farewell(Box::new(|| {
+            std::thread::sleep(Duration::from_secs(60));
+            Vec::new()
+        }));
+        assert_eq!(gone, (3, "shot.png, the disk does not answer".into()));
+        let full = farewell(Box::new(|| vec!["no space".into()]));
+        assert_eq!(full, (3, "shot.png, no space".into()));
+    }
 
     fn frame(z: i32, tag: u8) -> Frame {
         Frame {

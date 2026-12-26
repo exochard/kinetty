@@ -61,14 +61,8 @@ impl Navigation {
     /// The entry spoken at `now`. In a silence, the next one.
     pub fn nearest(&self, now: f64) -> usize {
         let after = self.starts_before(|t| t <= now);
-        // A sign or a watermark stays up while other lines come and go. It is
-        // not what someone is saying.
-        let long = |c: &Cue| c.end - c.start > 10.0;
-        // Two speakers overlap for a moment only.
-        let beside = |c: &Cue, other: &Cue| other.end > c.start + 2.0 && (other.end <= now || !long(other));
-        let sign = |i: usize, c: &Cue| {
-            long(c) && (0..after).any(|j| j != i && self.cue(j).is_some_and(|other| beside(c, other)))
-        };
+        let beside = |c: &Cue, j: usize| self.cue(j).is_some_and(|other| c.stands_beside(other, now));
+        let sign = |i: usize, c: &Cue| (0..after).any(|j| j != i && beside(c, j));
         let spoken = |i: &usize| self.cue(*i).is_some_and(|c| c.end > now && !sign(*i, c));
         let Some(last) = (0..after).rev().find(spoken) else {
             return after.min(self.matches.len().saturating_sub(1));

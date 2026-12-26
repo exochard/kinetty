@@ -13,7 +13,9 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 | `input` (`input.rs`) | reading `/dev/tty` and the resize signal | key, mouse, paste and resize events to main; the terminal's answers to the link |
 | `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures to main |
 | `settings` (`config.rs`) | writes to the settings file | failures to main |
-| `rescue` (`term.rs`) | nothing until a request to end goes unanswered or closing takes too long | restores the terminal, writes the result and ends the process |
+| `save` (`save.rs`), one for each picture | the file it writes | the end of it to main |
+| `dialogue` (`dialogue.rs`) | reading one subtitle track | its text to main |
+| `rescue` (`term.rs`) | nothing until a request to end goes unanswered or closing takes too long | restores the terminal, says what may be lost, writes the result as far as the disk answers and ends the process |
 
 ## Codemap
 

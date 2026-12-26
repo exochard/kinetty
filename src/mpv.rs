@@ -72,6 +72,7 @@ mod ffi {
     pub const FORMAT_FLAG: c_int = 3;
     pub const FORMAT_DOUBLE: c_int = 5;
 
+    pub const EVENT_NONE: c_int = 0;
     pub const EVENT_SHUTDOWN: c_int = 1;
     pub const EVENT_LOG_MESSAGE: c_int = 2;
     pub const EVENT_COMMAND_REPLY: c_int = 5;
@@ -253,6 +254,7 @@ impl Mpv {
         for (which, name, priority) in [
             (HOOK_LOAD, c"on_load", -100),
             (HOOK_FAILED, c"on_load_fail", -100),
+            (HOOK_GIVEN_UP, c"on_load_fail", 100),
             (HOOK_PRELOADED, c"on_preloaded", 0),
         ] {
             // SAFETY: live handle, static hook name.
@@ -323,9 +325,11 @@ impl Mpv {
                 match ev.reply_userdata {
                     HOOK_LOAD => Event::Loading(id),
                     HOOK_FAILED => Event::NotOpened(id),
+                    HOOK_GIVEN_UP => Event::GivenUp(id),
                     _ => Event::Preloaded(id),
                 }
             }
+            ffi::EVENT_NONE => Event::Nothing,
             ffi::EVENT_SHUTDOWN => Event::Shutdown,
             ffi::EVENT_START_FILE => Event::StartFile,
             ffi::EVENT_FILE_LOADED => Event::FileLoaded,
@@ -399,6 +403,7 @@ impl Drop for Mpv {
 
 const HOOK_LOAD: u64 = 1;
 const HOOK_FAILED: u64 = 2;
+const HOOK_GIVEN_UP: u64 = 3;
 const HOOK_PRELOADED: u64 = 0;
 
 #[derive(Clone, Copy, Debug)]
@@ -433,6 +438,8 @@ pub enum Event {
     Loading(u64),
     /// It did not open, and may be given another address.
     NotOpened(u64),
+    /// Nothing more is tried, and the log tells why.
+    GivenUp(u64),
     Preloaded(u64),
     Shutdown,
     StartFile,
@@ -455,6 +462,8 @@ pub enum Event {
         level: String,
         text: String,
     },
+    /// The queue is empty, and so is the log.
+    Nothing,
     Other,
 }
 
