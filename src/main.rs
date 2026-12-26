@@ -193,10 +193,17 @@ fn report_failure(result: Option<&std::path::Path>, error: &anyhow::Error) {
 /// What to play: the caller's session, the last queue, or what was typed.
 fn context(cli: &Cli, manifest: Option<session::Manifest>) -> anyhow::Result<app::Context> {
     let mut ctx = match manifest {
-        Some(m) => app::Context::from_manifest(m).map_err(anyhow::Error::msg)?,
+        Some(m) => {
+            if m.source == "-" {
+                stdin_holds_media()?;
+            }
+            app::Context::from_manifest(m).map_err(anyhow::Error::msg)?
+        }
         None if cli.resume => {
             let queue = watch::resume()?;
+            let listed = queue.listed();
             let mut ctx = app::Context::standalone(queue.files);
+            ctx.listed = listed;
             ctx.queue_start = Some(queue.index);
             ctx
         }
@@ -204,8 +211,8 @@ fn context(cli: &Cli, manifest: Option<session::Manifest>) -> anyhow::Result<app
             if cli.media.is_empty() {
                 anyhow::bail!("nothing to play. Give a file, a URL or - for standard input (see --help).");
             }
-            if cli.media.iter().any(|m| m == "-") && std::io::stdin().is_terminal() {
-                anyhow::bail!("`-` reads media from standard input, but standard input is the terminal.");
+            if cli.media.iter().any(|m| m == "-") {
+                stdin_holds_media()?;
             }
             let media: Vec<String> = cli.media.iter().map(|m| text::from_bytes(m.as_bytes())).collect();
             for m in &media {
@@ -228,6 +235,13 @@ fn context(cli: &Cli, manifest: Option<session::Manifest>) -> anyhow::Result<app
         ctx.title = Some(text::clean(t));
     }
     Ok(ctx)
+}
+
+fn stdin_holds_media() -> anyhow::Result<()> {
+    if std::io::stdin().is_terminal() {
+        anyhow::bail!("`-` reads media from standard input, but standard input is the terminal.");
+    }
+    Ok(())
 }
 
 /// Run the player and turn a panic into an error. Its message would appear on

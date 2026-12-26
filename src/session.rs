@@ -236,7 +236,10 @@ const OPTIONS: [&str; 72] = [
 const SOUND: [&str; 7] = ["alsa", "null", "oss", "pipewire", "pulse", "sdl", "sndio"];
 
 fn accepted(name: &str, value: &str) -> bool {
-    OPTIONS.contains(&name) && (name != "ao" || value.split(',').all(|ao| SOUND.contains(&ao)))
+    // A line break in a header's value would begin another header.
+    OPTIONS.contains(&name)
+        && !value.contains(['\r', '\n'])
+        && (name != "ao" || value.split(',').all(|ao| SOUND.contains(&ao)))
 }
 
 /// The result file a manifest names, even when the rest of it is no good.
@@ -527,6 +530,7 @@ mod tests {
         let text = BASE.replace("}", &format!(r#","options":{{{fields},"alang":"jpn","sid":"no"}}}}"#));
         let m = Manifest::parse(&text).unwrap();
         assert_eq!(m.ignored, bad.map(|(name, _)| name));
+        assert!(!accepted("user-agent", "a\r\nX-Other: b") && accepted("user-agent", "a b"));
         assert_eq!(m.options.keys().collect::<Vec<_>>(), ["alang", "sid"]);
         assert!(accepted("ao", "pipewire,pulse"));
     }

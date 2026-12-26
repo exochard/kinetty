@@ -278,7 +278,7 @@ pub struct Rescue {
 impl Rescue {
     pub fn start(session: &Session, writer: &Writer, last: impl FnOnce() -> i32 + Send + 'static) -> io::Result<Self> {
         // Dropped after a normal end it would clear the screen the shell has back.
-        let mut session = std::mem::ManuallyDrop::new(session.copy()?);
+        let session = std::mem::ManuallyDrop::new(session.copy()?);
         let slots = writer.slots.clone();
         let (tx, rx) = mpsc::channel::<()>();
         std::thread::Builder::new().name("rescue".into()).spawn(move || {
@@ -289,9 +289,13 @@ impl Rescue {
             slots.held.store(true, Ordering::SeqCst);
             // Ends a picture that was cut short.
             let _ = write_within(&session.tty, b"\x1b\\", Duration::from_millis(200));
-            let _ = session.suspend();
+            // Restores the modes even when the screen takes no more output.
+            drop(std::mem::ManuallyDrop::into_inner(session));
             kitty::release();
-            std::process::exit(last());
+            let code = last();
+            // `exit` would wait for the read that never ends.
+            // SAFETY: ends the process at once; nothing is left to write.
+            unsafe { libc::_exit(code) }
         })?;
         Ok(Rescue { _closing: tx })
     }

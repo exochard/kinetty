@@ -233,12 +233,16 @@ impl Mpv {
         Ok(f(ptrs.as_mut_ptr()))
     }
 
-    /// Ask to be told before an item opens and once it is open. The event loop
-    /// continues each hook.
+    /// Ask to be told before an item opens, when it did not and when it did.
+    /// The event loop continues each hook.
     pub fn hook_opening(&self) -> Result<(), Error> {
         // The yt-dlp script asks for 10, which mpv's Lua layer makes -40, and
         // must find an address already decided about.
-        for (which, name, priority) in [(HOOK_LOAD, c"on_load", -100), (HOOK_PRELOADED, c"on_preloaded", 0)] {
+        for (which, name, priority) in [
+            (HOOK_LOAD, c"on_load", -100),
+            (HOOK_FAILED, c"on_load_fail", -100),
+            (HOOK_PRELOADED, c"on_preloaded", 0),
+        ] {
             // SAFETY: live handle, static hook name.
             let code = unsafe { ffi::mpv_hook_add(self.raw(), which, name.as_ptr(), priority) };
             check(code, || name.to_string_lossy().into_owned())?;
@@ -304,10 +308,10 @@ impl Mpv {
             ffi::EVENT_HOOK => {
                 // SAFETY: MPV_EVENT_HOOK carries an mpv_event_hook.
                 let id = unsafe { (*ev.data.cast::<ffi::MpvEventHook>()).id };
-                if ev.reply_userdata == HOOK_LOAD {
-                    Event::Loading(id)
-                } else {
-                    Event::Preloaded(id)
+                match ev.reply_userdata {
+                    HOOK_LOAD => Event::Loading(id),
+                    HOOK_FAILED => Event::NotOpened(id),
+                    _ => Event::Preloaded(id),
                 }
             }
             ffi::EVENT_SHUTDOWN => Event::Shutdown,
@@ -381,6 +385,7 @@ impl Drop for Mpv {
 }
 
 const HOOK_LOAD: u64 = 1;
+const HOOK_FAILED: u64 = 2;
 const HOOK_PRELOADED: u64 = 0;
 
 #[derive(Clone, Copy, Debug)]
@@ -411,6 +416,8 @@ pub enum EndReason {
 pub enum Event {
     /// An item is about to open.
     Loading(u64),
+    /// It did not open, and may be given another address.
+    NotOpened(u64),
     Preloaded(u64),
     Shutdown,
     StartFile,

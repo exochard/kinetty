@@ -1,5 +1,5 @@
 //! Standalone local playback. Caller sessions never construct a store.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -7,7 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
 
 use crate::text::{from_bytes, to_path};
-use crate::{mpv::Mpv, playlist, session::write_json};
+use crate::{engine::Rules, mpv::Mpv, playlist, session::write_json};
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Deserialize, Serialize)]
@@ -20,6 +20,9 @@ pub struct Bookmark {
 pub struct Queue {
     pub files: Vec<String>,
     pub index: usize,
+    /// Those of the files somebody typed. The others may reach less far.
+    #[serde(default)]
+    typed: Vec<String>,
 }
 
 pub struct Store {
@@ -48,6 +51,12 @@ fn directory() -> Option<PathBuf> {
 }
 
 impl Queue {
+    /// The files that came out of a list or a folder.
+    pub fn listed(&self) -> HashSet<String> {
+        let listed = self.files.iter().filter(|f| !self.typed.contains(f));
+        listed.cloned().collect()
+    }
+
     fn available(self) -> Option<Self> {
         if self.index >= self.files.len() {
             return None;
@@ -68,6 +77,7 @@ impl Queue {
         Some(Self {
             index: index.min(files.len() - 1),
             files,
+            typed: self.typed,
         })
     }
 }
@@ -168,20 +178,24 @@ impl Store {
         write_json(&key, &Bookmark { position, marks })
     }
 
-    pub fn snapshot(&mut self, engine: &Mpv) {
+    pub fn snapshot(&mut self, engine: &Mpv, rules: &Rules) {
         self.queue = (|| {
             let index = playlist::position(engine).unwrap_or_default();
             let keep = |s: &String| {
                 let path = std::path::absolute(to_path(s)).ok().filter(|_| local(s))?;
                 Some(from_bytes(path.as_os_str().as_bytes()))
             };
-            let kept: Vec<Option<String>> = playlist::filenames(engine)?.iter().map(keep).collect();
+            let names = playlist::filenames(engine)?;
+            let kept: Vec<Option<String>> = names.iter().map(keep).collect();
+            let typed = |i: &usize| rules.typed(engine, &i.to_string(), &names[*i]);
+            let typed = (0..names.len()).filter(typed).filter_map(|i| kept[i].clone()).collect();
             // A stream or a deleted file leaves the list; the rest stays.
             kept.get(index)?.as_ref()?;
             let index = kept[..index].iter().flatten().count();
             Some(Queue {
                 files: kept.into_iter().flatten().collect(),
                 index,
+                typed,
             })
         })();
     }
@@ -202,11 +216,20 @@ fn missing_entries_preserve_the_selected_item_or_advance() {
         let q = Queue {
             files: vec![path.clone(), "-".into(), path.clone()],
             index,
+            typed: vec![],
         };
         let filtered = q.available().unwrap();
         assert_eq!(filtered.files.len(), 2);
         assert_eq!(filtered.index, 1);
     }
+}
+
+#[test]
+fn a_queue_remembers_what_was_typed_and_an_older_one_counts_as_listed() {
+    let old: Queue = serde_json::from_str(r#"{"files":["/a","/b"],"index":0}"#).unwrap();
+    assert_eq!(old.listed().len(), 2);
+    let new: Queue = serde_json::from_str(r#"{"files":["/a","/b"],"index":0,"typed":["/b"]}"#).unwrap();
+    assert_eq!(new.listed(), HashSet::from(["/a".to_owned()]));
 }
 
 #[test]
