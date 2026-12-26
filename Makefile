@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: build check install dist
+.PHONY: build check bench install dist
 
 PREFIX ?= $(HOME)/.local
 CARGO ?= cargo
@@ -13,6 +13,9 @@ check:
 	$(CARGO) clippy --locked --all-targets -- -D warnings
 	$(CARGO) test --locked --all-targets
 	$(CARGO) build --locked --release
+
+bench: build
+	python3 scripts/bench.py "$(BIN)"
 
 install: build
 	install -Dm755 "$(BIN)" "$(DESTDIR)$(PREFIX)/bin/kinetty"

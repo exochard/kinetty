@@ -113,7 +113,7 @@ Another program can start kinetty from a manifest file, follow it over a Unix so
 make check
 ```
 
-This runs the formatter, Clippy and the tests. The terminal tests play generated clips in a simulated terminal, so they need FFmpeg. `make dist` packs a release build for another Linux machine; the manual has the [install steps](docs/manual.md#install-from-an-archive).
+This runs the formatter, Clippy and the tests. The terminal tests play generated clips in a simulated terminal, so they need FFmpeg. `make bench` counts the frames that reach the terminal, with the time between them and the processor time and memory they cost. `make dist` packs a release build for another Linux machine; the manual has the [install steps](docs/manual.md#install-from-an-archive).
 
 Read [ARCHITECTURE.md](ARCHITECTURE.md) for the map and [CONVENTIONS.md](CONVENTIONS.md) before a change.
 
