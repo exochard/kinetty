@@ -4,10 +4,6 @@
 //! mpv owns the media clock. The rest of the program only displays the last
 //! observation it received here.
 
-use std::collections::HashSet;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileTypeExt;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -16,6 +12,7 @@ use std::thread::JoinHandle;
 use serde::Deserialize;
 
 use crate::mpv::{self, EndReason, Event, Mpv, PropKind, PropValue};
+use crate::opening::{Gate, Opening, Rules};
 use crate::text::{media_name, redact};
 
 /// A property the player watches.
@@ -223,7 +220,7 @@ pub enum EngineEvent {
     /// address. It ends without being opened.
     Refused(String),
     /// A file is open and waits for `continue_hook` before it plays.
-    Opening(u64),
+    Opening(u64, Opening),
     FileLoaded,
     Restarted,
     EndFile(EndReason),
@@ -345,7 +342,7 @@ impl Engine {
             let (mpv, stop) = (mpv.clone(), stop.clone());
             std::thread::Builder::new()
                 .name("mpv-events".into())
-                .spawn(move || event_loop(&mpv, threads, &rules, &stop, &tx))
+                .spawn(move || event_loop(&mpv, threads, Gate::new(rules), &stop, &tx))
                 .map_err(|e| mpv::Error {
                     context: "event thread".into(),
                     message: e.to_string(),
@@ -441,268 +438,6 @@ fn rotation(track: Option<i64>, property: impl Fn(&str) -> Option<String>) -> Op
     Some((extra + own) % 360)
 }
 
-/// Who asked for what plays. It decides how far an item may reach.
-#[derive(Clone, Default)]
-pub struct Rules {
-    /// A caller named the source, and nobody typed it.
-    pub session: bool,
-    /// yt-dlp is there for the pages somebody typed, not for every address.
-    pub typed_pages: bool,
-    /// Items of a saved queue that had come out of a list or a folder.
-    pub listed: HashSet<String>,
-}
-
-impl Rules {
-    /// Whether somebody typed the address of the item at `index`, rather than
-    /// a list, a folder or a caller naming it.
-    pub fn typed(&self, mpv: &Mpv, index: &str, path: &str) -> bool {
-        // mpv notes the list or folder an item came out of.
-        let list = mpv.property(&format!("playlist/{index}/playlist-path"));
-        list.is_none() && !self.session && !self.listed.contains(path)
-    }
-}
-
-pub fn is_page(address: &str) -> bool {
-    ["http://", "https://", "ytdl://"]
-        .iter()
-        .any(|scheme| address.starts_with(scheme))
-}
-
-/// Pages mpv's script gives to yt-dlp without trying them itself.
-fn only_for_ytdlp(address: &str) -> bool {
-    let host = address.split_once("://").map_or("", |(_, rest)| rest);
-    let host = host
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let site = |name: &str| {
-        host.strip_suffix(name)
-            .is_some_and(|h| h.is_empty() || h.ends_with('.'))
-    };
-    address.starts_with("ytdl://") || is_page(address) && ["youtube.com", "youtu.be", "twitch.tv"].into_iter().any(site)
-}
-
-/// Pages yt-dlp was asked about. What it found on one is followed as well.
-#[derive(Default)]
-struct Followed(HashSet<String>);
-
-impl Followed {
-    fn may(&self, mpv: &Mpv, rules: &Rules, path: &str) -> bool {
-        let at = mpv.property("playlist-playing-pos").unwrap_or_default();
-        let list = || mpv.property(&format!("playlist/{at}/playlist-path"));
-        !rules.typed_pages || rules.typed(mpv, &at, path) || list().is_some_and(|list| self.0.contains(&list))
-    }
-}
-
-/// Opens to nothing. A hook cannot say no, so the item ends with an error, as
-/// any broken file does.
-const NOTHING: &str = "null://";
-
-/// Decide about the item mpv is about to open, and return the address of one
-/// that is refused.
-fn admit(mpv: &Mpv, rules: &Rules, followed: &mut Followed) -> Option<String> {
-    let path = mpv.property("path")?;
-    let at = mpv.property("playlist-playing-pos").unwrap_or_default();
-    let typed = rules.typed(mpv, &at, &path);
-    let only = rules.typed_pages && only_for_ytdlp(&path);
-    if !typed && path != "-" && !openable(&path) || only && !followed.may(mpv, rules, &path) {
-        let _ = mpv.command(&["set", "stream-open-filename", NOTHING]);
-        return Some(path);
-    }
-    limit(mpv, &path, typed);
-    if only {
-        followed.0.insert(path);
-    }
-    None
-}
-
-/// mpv could not open an item by itself. For a page yt-dlp is next, unless
-/// nobody asked for that page.
-fn not_opened(mpv: &Mpv, rules: &Rules, followed: &mut Followed) {
-    let Some(path) = mpv.property("path").filter(|p| rules.typed_pages && is_page(p)) else {
-        return;
-    };
-    if followed.may(mpv, rules, &path) {
-        followed.0.insert(path);
-    } else {
-        let _ = mpv.command(&["set", "stream-open-filename", NOTHING]);
-    }
-}
-
-/// Formats that open further files or run as programs. The others hold all
-/// there is to play.
-const REACHING: [&str; 15] = [
-    "avisynth",
-    "concat",
-    "dash",
-    "dvdvideo",
-    "hls",
-    "image2",
-    "image2pipe",
-    "imf",
-    "mlv",
-    "rtp",
-    "rtsp",
-    "sap",
-    "sdp",
-    "vapoursynth",
-    "webm_dash_manifest",
-];
-/// Those of them a stream on the network is made of.
-const STREAMS: [&str; 5] = ["dash", "hls", "rtp", "rtsp", "sdp"];
-/// What a stream may name: more of the network, and nothing on this machine.
-const PROTOCOLS: &str = "http,https,httpproxy,tcp,tls,crypto,data,udp,udplite,rtp,srtp,rtmp,rtmpe,rtmps,rtmpt,rtmpte,rtmpts,ffrtmpcrypt,ffrtmphttp,mmsh,mmst,ftp,srt,rist";
-
-/// Keep an item to itself: what it is and the captions beside it, but no file
-/// or device it names. mpv and FFmpeg hold to this, so the player need not
-/// know how a list, a cue sheet or an edit list is written.
-pub fn limit(mpv: &Mpv, path: &str, typed: bool) {
-    let set = |name: &str, value: &str| {
-        if let Err(e) = mpv.command(&["set", &format!("file-local-options/{name}"), value]) {
-            crate::text::trace(&format!("cannot limit an item: {e}"));
-        }
-    };
-    let formats = |streams: bool| {
-        let all = mpv.property("demuxer-lavf-list").unwrap_or_default();
-        let kept = |name: &&str| !REACHING.contains(name) || streams && STREAMS.contains(name);
-        let kept = all.split(',').filter(kept).collect::<Vec<_>>().join(",");
-        let mut value = mpv.property("options/demuxer-lavf-o").unwrap_or_default();
-        let more = [("format_whitelist", kept.as_str()), ("protocol_whitelist", PROTOCOLS)];
-        // A file of captions may lie in two parts, so files stay allowed there.
-        for (name, list) in more.into_iter().take(if streams { 2 } else { 1 }) {
-            if !value.is_empty() {
-                value.push(',');
-            }
-            // mpv reads the length first, so the commas are part of the value.
-            value.push_str(&format!("{name}=%{}%{list}", list.len()));
-        }
-        set("demuxer-lavf-o", &value);
-    };
-    if path == "-" {
-        if !typed {
-            set("access-references", "no");
-            formats(false);
-        }
-        return;
-    }
-    let Some(file) = local(path) else {
-        if network(path) {
-            formats(true);
-        }
-        return;
-    };
-    let pipes = pipes_beside(&file);
-    if pipes.iter().any(|p| p.extension().is_some()) {
-        // One of them may be named like the captions of this film.
-        set("autoload-files", "no");
-    }
-    if !file.is_file() {
-        return;
-    }
-    let ending = file
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if typed {
-        // A film may have anything beside it. A list may name what it likes.
-        let films = ["options/video-exts", "options/audio-exts"].map(|list| mpv.property(list).unwrap_or_default());
-        if films.iter().any(|list| list.split(',').any(|e| e == ending)) {
-            formats(false);
-        }
-        return;
-    }
-    formats(false);
-    if ["m3u", "m3u8", "pls"].contains(&ending.as_str()) {
-        // Read as nothing else. Its items come by here themselves.
-        set("demuxer", "playlist");
-    } else if is_matroska(&file) && pipes.is_empty() {
-        // Linked chapters lie in other films of the same folder.
-        set("demuxer", "mkv");
-    } else {
-        set("access-references", "no");
-    }
-}
-
-fn is_matroska(file: &Path) -> bool {
-    use std::io::Read as _;
-    let mut start = [0; 4];
-    let read = std::fs::File::open(file).and_then(|mut f| f.read_exact(&mut start));
-    read.is_ok() && start == [0x1a, 0x45, 0xdf, 0xa3]
-}
-
-/// Whether an address nobody typed may be opened. A device or a pipe blocks
-/// the player or takes its keyboard, and mpv's own schemes reach local files
-/// by other names.
-pub fn openable(address: &str) -> bool {
-    let Some(path) = local(address) else {
-        return network(address);
-    };
-    match std::fs::metadata(&path) {
-        Ok(m) => m.is_file() || m.is_dir(),
-        // What cannot be found or reached fails in mpv, which says so better.
-        Err(e) => matches!(
-            e.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-        ),
-    }
-}
-
-/// What to open for a track a caller names: an absolute path, which mpv reads
-/// no other meaning into, or an address on the network.
-pub fn track(address: &str) -> Option<String> {
-    let Some(path) = local(address) else {
-        return network(address).then(|| address.into());
-    };
-    let path = std::path::absolute(path).ok()?;
-    // The pictures of an `.idx` are in a file beside it.
-    let whole = path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("idx")) || pipes_beside(&path).is_empty();
-    let plain = whole && std::fs::metadata(&path).is_ok_and(|m| m.is_file());
-    plain.then(|| crate::text::from_bytes(path.as_os_str().as_bytes()))
-}
-
-fn scheme(address: &str) -> Option<(&str, &str)> {
-    address
-        .split_once("://")
-        .filter(|(name, _)| name.bytes().all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b)))
-}
-
-fn local(address: &str) -> Option<std::path::PathBuf> {
-    match scheme(address) {
-        Some((name, rest)) if name.eq_ignore_ascii_case("file") => {
-            Some(crate::text::to_path(&crate::text::unescape(rest)))
-        }
-        Some(_) => None,
-        None => Some(crate::text::to_path(address)),
-    }
-}
-
-fn network(address: &str) -> bool {
-    // Without `tls`, whose addresses can name files of keys to read.
-    const NETWORK: [&str; 32] = [
-        "http", "https", "ytdl", "rtmp", "rtmpe", "rtmps", "rtmpt", "rtmpte", "rtmpts", "rtsp", "rtsps", "mms", "mmsh",
-        "mmst", "srt", "rist", "udp", "udplite", "rtp", "srtp", "tcp", "ftp", "ftps", "sftp", "smb", "dav", "davs",
-        "webdav", "webdavs", "ipfs", "ipns", "gopher",
-    ];
-    scheme(address).is_some_and(|(name, _)| NETWORK.contains(&name.to_ascii_lowercase().as_str()))
-}
-
-/// Pipes and devices in the folder of a file, by link or by themselves.
-fn pipes_beside(path: &Path) -> Vec<std::path::PathBuf> {
-    let pipe = |t: std::fs::FileType| t.is_fifo() || t.is_char_device() || t.is_block_device();
-    let entries = path.parent().and_then(|folder| std::fs::read_dir(folder).ok());
-    let entries = entries.into_iter().flatten().flatten();
-    entries
-        .filter(|e| match e.file_type() {
-            Ok(t) if t.is_symlink() => std::fs::metadata(e.path()).is_ok_and(|m| pipe(m.file_type())),
-            Ok(t) => pipe(t),
-            Err(_) => false,
-        })
-        .map(|e| e.path())
-        .collect()
-}
-
 /// What to call the playing item. mpv names an untitled stream after its
 /// address, so the title is only usable next to the path it belongs to.
 fn title(property: impl Fn(&str) -> Option<String>) -> Option<String> {
@@ -712,32 +447,32 @@ fn title(property: impl Fn(&str) -> Option<String>) -> Option<String> {
     (property("path").as_ref() == Some(&path)).then(|| media_name(&title, &path))
 }
 
-fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, rules: &Rules, stop: &AtomicBool, tx: &Sender<T>) {
-    let mut followed = Followed::default();
+fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, mut gate: Gate, stop: &AtomicBool, tx: &Sender<T>) {
     while !stop.load(Ordering::SeqCst) {
         let ev = mpv.wait_event(1.0);
         let out = match ev {
             Event::Loading(id) => {
-                let refused = admit(mpv, rules, &mut followed);
+                let refused = gate.loading(mpv);
                 mpv.continue_hook(id);
                 match refused {
-                    Some(path) => EngineEvent::Refused(crate::text::address_name(&path)),
+                    Some(name) => EngineEvent::Refused(name),
                     None => continue,
                 }
             }
             Event::NotOpened(id) => {
-                not_opened(mpv, rules, &mut followed);
+                gate.failed(mpv);
                 mpv.continue_hook(id);
                 continue;
             }
             Event::Preloaded(id) => {
+                let opening = gate.opened(mpv);
                 if threads
                     && below_4k(|key| mpv.property(key)) == Some(true)
                     && mpv.command(&["set", "file-local-options/vd-lavc-threads", "4"]).is_ok()
                 {
                     crate::text::trace("decoder threads 4");
                 }
-                EngineEvent::Opening(id)
+                EngineEvent::Opening(id, opening)
             }
             Event::StartFile => EngineEvent::Starting,
             Event::Other | Event::Seek | Event::VideoReconfig => continue,
@@ -783,117 +518,6 @@ mod tests {
             translate(Watched::TimePos, PropValue::Double(0.0)),
             Some(Prop::Time(Some(0.0)))
         ));
-    }
-
-    #[test]
-    fn a_playlist_opens_files_and_network_addresses_only() {
-        let link = std::env::temp_dir().join(format!("kinetty-device-{}.mkv", std::process::id()));
-        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
-        for bad in [
-            "/dev/null",
-            "/dev/tty",
-            "file:///dev/null",
-            "FILE:///dev/%6eull",
-            "/tmp/../dev/null",
-            link.to_str().unwrap(),
-            "edl:///dev/tty",
-            "av://lavfi:testsrc",
-            "fd://0",
-            "memory://#EXTM3U",
-            "tls://x.org?cafile=/dev/tty",
-        ] {
-            assert!(!openable(bad), "{bad}");
-        }
-        std::fs::remove_file(&link).unwrap();
-        let own = std::env::current_exe().unwrap();
-        for good in [
-            own.to_str().unwrap(),
-            "/tmp",
-            "/no/such/film.mkv",
-            "https://x.org/a.m3u8?u=file:///dev/tty",
-            "HTTP://x.org/a",
-            "ytdl://abc",
-            "What? A film: part 1.mkv",
-        ] {
-            assert!(openable(good), "{good}");
-        }
-    }
-
-    fn folder(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("kinetty-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn only_yt_dlp_opens_the_pages_its_script_takes_first() {
-        for page in [
-            "ytdl://abc",
-            "https://www.youtube.com/watch?v=x",
-            "http://YouTu.be/x",
-            "https://m.twitch.tv?x",
-        ] {
-            assert!(only_for_ytdlp(page), "{page}");
-        }
-        for other in [
-            "https://x.org/youtube.com/a.mkv",
-            "https://notyoutube.com/a",
-            "/films/youtube.com",
-            "rtsp://youtube.com/a",
-        ] {
-            assert!(!only_for_ytdlp(other), "{other}");
-        }
-    }
-
-    #[test]
-    fn a_callers_track_opens_as_what_was_checked() {
-        let dir = folder("tracks");
-        let captions = dir.join("one two.srt");
-        std::fs::write(&captions, "x").unwrap();
-        let captions = captions.to_str().unwrap();
-        assert_eq!(track(captions).as_deref(), Some(captions));
-        let address = format!("file://{}", captions.replace(' ', "%20"));
-        assert_eq!(track(&address).as_deref(), Some(captions));
-        assert_eq!(track("https://x.org/a.vtt").as_deref(), Some("https://x.org/a.vtt"));
-        // mpv would read a scheme or a home folder into a name left relative.
-        let here = std::env::current_dir().unwrap().join("Cargo.toml");
-        assert_eq!(track("Cargo.toml").as_deref(), here.to_str());
-        let home = std::env::var("HOME").unwrap();
-        for bad in [
-            "-",
-            "~",
-            "~/..",
-            &home,
-            "/dev/null",
-            "file:///dev/null%00",
-            "/dev/null\0",
-            "/no/such/captions.srt",
-            "edl:///dev/tty",
-            "fd://0",
-        ] {
-            assert_eq!(track(bad), None, "{bad}");
-        }
-        let pictures = dir.join("a.IDX");
-        std::fs::write(&pictures, "x").unwrap();
-        assert!(track(pictures.to_str().unwrap()).is_some());
-        std::os::unix::fs::symlink("/dev/null", dir.join("a.SUB")).unwrap();
-        assert_eq!(track(pictures.to_str().unwrap()), None);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn pipes_and_devices_beside_a_film_are_found_through_links() {
-        let dir = folder("beside");
-        let film = dir.join("film.mkv");
-        std::fs::write(&film, "x").unwrap();
-        std::fs::create_dir(dir.join("extras")).unwrap();
-        std::os::unix::fs::symlink("film.mkv", dir.join("same.mkv")).unwrap();
-        assert!(pipes_beside(&film).is_empty());
-        let link = dir.join("film.srt");
-        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
-        assert_eq!(pipes_beside(&film), [link]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -680,6 +680,10 @@ pub fn engine_option_conflict(name: &str) -> Option<&'static str> {
         "really-quiet",
         "msg-level",
         "player-operation-mode",
+        // It would open the next item before the player has seen it.
+        "prefetch-playlist",
+        // Without that thread a server that stops answering stops the player.
+        "demuxer-thread",
     ];
     if owned.contains(&name) || name.starts_with("input-") || name.starts_with("vo-") {
         Some("is owned by the player")
@@ -1188,8 +1192,11 @@ mod tests {
 
     #[test]
     fn engine_options_cannot_take_the_screen() {
-        let err = resolve(&[layer("c", "[engine.options]\nvo = \"gpu\"\n")], None, &no_themes()).unwrap_err();
-        assert!(err.contains("owned by the player"), "{err}");
+        for own in ["vo = \"gpu\"", "prefetch-playlist = \"yes\"", "demuxer-thread = \"no\""] {
+            let file = format!("[engine.options]\n{own}\n");
+            let err = resolve(&[layer("c", &file)], None, &no_themes()).unwrap_err();
+            assert!(err.contains("owned by the player"), "{err}");
+        }
         let s = resolve(&[layer("c", "[engine.options]\nhwdec = \"no\"\n")], None, &no_themes()).unwrap();
         assert_eq!(s.engine.options["hwdec"], "no");
     }

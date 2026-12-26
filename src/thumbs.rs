@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::mpv::{Event, Mpv, RenderContext};
+use crate::opening::{self, Origin};
 
 pub struct Thumb {
     /// The source the picture came from, so stale ones can be dropped.
@@ -36,7 +37,7 @@ impl Thumbnailer {
         source: String,
         mut options: Vec<(String, String)>,
         headers: Vec<String>,
-        typed: bool,
+        origin: Origin,
         tx: Sender<T>,
     ) -> std::io::Result<Self> {
         options.retain(|(k, _)| !matches!(k.as_str(), "hwdec" | "start" | "vf" | "panscan"));
@@ -53,6 +54,7 @@ impl Thumbnailer {
             ("demuxer-readahead-secs", "0"),
             ("cache", "no"),
             ("ytdl", "no"),
+            ("autoload-files", "no"),
         ] {
             options.push((k.into(), v.into()));
         }
@@ -63,7 +65,7 @@ impl Thumbnailer {
             std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
                 // Reopening libmpv on every hover retains decoder allocations.
                 // Keep one paused core per source with no cache or read-ahead.
-                if let Err(e) = run(&source, &options, &headers, typed, &slot, &stop, &tx) {
+                if let Err(e) = run(&source, &options, &headers, origin, &slot, &stop, &tx) {
                     crate::text::trace(&format!("thumbnails stopped: {e}"));
                 }
             })?
@@ -97,7 +99,7 @@ fn run<T: From<Thumb>>(
     source: &str,
     options: &[(String, String)],
     headers: &[String],
-    typed: bool,
+    origin: Origin,
     slot: &Slot,
     stop: &AtomicBool,
     tx: &Sender<T>,
@@ -122,7 +124,7 @@ fn run<T: From<Thumb>>(
                 break;
             }
             Event::Loading(id) => {
-                crate::engine::limit(&mpv, source, typed);
+                opening::enter(&mpv, source, origin, &[])?;
                 mpv.continue_hook(id);
             }
             Event::NotOpened(id) => mpv.continue_hook(id),
@@ -235,7 +237,7 @@ fn a_file_that_never_answers_holds_nobody_who_stops_its_previews() {
     std::fs::write(&list, stream).unwrap();
     let (tx, _rx) = std::sync::mpsc::channel::<Thumb>();
     let source = list.to_str().unwrap().to_owned();
-    let previews = Thumbnailer::spawn(source, crate::engine::base_options(), vec![], true, tx).unwrap();
+    let previews = Thumbnailer::spawn(source, crate::engine::base_options(), vec![], Origin::Typed, tx).unwrap();
     // Opens for writing once mpv has it open for reading.
     let mut held = None;
     let start = Instant::now();

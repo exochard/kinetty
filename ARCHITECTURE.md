@@ -13,12 +13,13 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 | `input` (`input.rs`) | reading `/dev/tty` and the resize signal | key, mouse, paste and resize events to main; the terminal's answers to the link |
 | `thumbnails` (`thumbs.rs`) | a second, silent mpv core | preview pictures to main |
 | `settings` (`config.rs`) | writes to the settings file | failures to main |
-| `rescue` (`term.rs`) | nothing until closing takes too long | restores the terminal, writes the result and ends the process |
+| `rescue` (`term.rs`) | nothing until a request to end goes unanswered or closing takes too long | restores the terminal, writes the result and ends the process |
 
 ## Codemap
 
 - `mpv.rs`: the libmpv FFI. Other `unsafe` calls stand beside what they need: `gl.rs`, `kitty.rs` (shared memory), `term.rs` (modes and signals) and a few descriptors in `app.rs` and `session.rs`.
-- `engine.rs`: options, observed properties, track and cache parsing. `admit` decides about every item before mpv opens it.
+- `engine.rs`: options, observed properties, track and cache parsing.
+- `opening.rs`: which items may open and what each may open in turn. Its `Gate` answers mpv's hooks before, between and after.
 - `inspector.rs` samples mpv and process memory while the statistics menu is open. The writer counts flushed and replaced video images.
 - `render.rs`: render loop and target geometry. The terminal writer alternates image IDs after coalescing frames.
 - `kitty.rs`: the probe (transport, usage hints, PNG, the terminal's colours), shared-memory and direct frame transport.
@@ -54,10 +55,13 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - When the GPU renderer fails, the software one takes over. mpv plays to its `null` output in between, because it drops the picture of an item that loses its renderer. Nothing is reopened, so a stream or standard input goes on as well.
 - The software renderer cannot turn a picture. `engine::turn_for_software` adds a filter that does, for the player and for previews.
 - An item counts as typed when mpv knows no list or folder it came out of, and a saved queue remembers which of its files were. Any other item has to be a file or a network address, and yt-dlp sees only typed pages and what it found on them.
-- `engine::limit` keeps an item to itself, for the player and for previews. It sets mpv's `access-references`, `demuxer`, `sub-demuxer` and `audio-demuxer`, and FFmpeg's format and protocol whitelists, which nested files inherit. The player never reads a list to judge what mpv would make of it.
+- `opening::enter` keeps an item to itself, for the player and for previews. It sets mpv's `access-references` and `demuxer` and FFmpeg's format and protocol whitelists, which nested files inherit. An item whose limits cannot be set does not open. The player never reads a list to judge what mpv would make of it.
+- One set of limits holds for all that opens at the same time, so an item opens in two steps. What reaches further than captions may opens alone, and what lies beside it follows in mpv's `on_preloaded` hook. Cover art always waits, because no mpv option names its reader. Other captions and sound open together with the film: mpv compares the tracks with those of the film before to keep the viewer's choice, and does so before that hook.
+- A viewer's own `demuxer-lavf-o` is extended from the text it was set with. mpv drops the quoting from what it hands back.
 - Nothing on the main thread waits for a preview decoder. It ends on its own and is joined when the player closes.
 - A caller's options are accepted by exact name. mpv has options under the same prefixes that run commands, load libraries and write files.
-- The check of a local track or list entry and the open that follows use the same absolute path.
+- mpv gets the absolute path that was checked, for a caller's source, a track and every item nobody typed. It reads schemes, home folders and standard input into names, and `loadfile` turns `file://-` into a dash.
+- mpv can hold the main thread inside a call for good. The rescue watches from the start: a signal or Ctrl-C that stays unseen for five seconds, or a close that takes four, ends the process. The main loop leaves it the outcome and the local history once a second.
 - Teardown order: thumbnails, input, render context, event thread, mpv core, then the screen. The render context holds an `Arc<Mpv>`, so it can never outlive the core.
 - mpv owns the clock. The UI shows the last observed time, or a pending seek target that is cleared when mpv confirms or rejects the seek.
 - Paste and typed text in the command line never reach key bindings.

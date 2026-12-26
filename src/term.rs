@@ -271,22 +271,71 @@ impl Session {
 /// waiting inside a call that nothing can end. A terminal that takes no output
 /// needs up to two and a half seconds of this.
 const CLOSING: Duration = Duration::from_secs(4);
+/// How long the player may leave a request to end unanswered.
+const UNANSWERED: Duration = Duration::from_secs(5);
+const LOOK_ROUND: Duration = Duration::from_millis(250);
 
-/// Ends the process when closing takes too long. The terminal comes back
-/// first, and `last` runs, which returns the exit code.
+/// The moment somebody pressed Ctrl-C, until the player has seen it.
+#[derive(Clone, Default)]
+pub struct Asked(Arc<Mutex<Option<Instant>>>);
+
+impl Asked {
+    fn at(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn ask(&self) {
+        self.at().get_or_insert_with(Instant::now);
+    }
+
+    pub fn seen(&self) {
+        *self.at() = None;
+    }
+}
+
+/// Ends the process when mpv holds the thread that should. The terminal comes
+/// back first, and `last` runs, which returns the exit code. It watches from
+/// the start: mpv can stop answering at any time, not only while it closes.
 pub struct Rescue {
-    _closing: Sender<()>,
+    closing: Sender<()>,
+    pub asked: Asked,
 }
 
 impl Rescue {
-    pub fn start(session: &Session, writer: &Writer, last: impl FnOnce() -> i32 + Send + 'static) -> io::Result<Self> {
+    pub fn start(
+        session: &Session,
+        writer: &Writer,
+        signals: &Signals,
+        last: impl FnOnce() -> i32 + Send + 'static,
+    ) -> io::Result<Self> {
         // Dropped after a normal end it would clear the screen the shell has back.
         let session = std::mem::ManuallyDrop::new(session.copy()?);
-        let slots = writer.slots.clone();
-        let (tx, rx) = mpsc::channel::<()>();
+        let (slots, end) = (writer.slots.clone(), signals.end.clone());
+        let (closing, rx) = mpsc::channel::<()>();
+        let rescue = Rescue {
+            closing,
+            asked: Asked::default(),
+        };
+        let asked = rescue.asked.clone();
         std::thread::Builder::new().name("rescue".into()).spawn(move || {
-            if rx.recv_timeout(CLOSING) != Err(mpsc::RecvTimeoutError::Timeout) {
-                return;
+            let (mut closes, mut signal) = (None, None);
+            loop {
+                match rx.recv_timeout(LOOK_ROUND) {
+                    Ok(()) => closes = Some(Instant::now()),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                // The player takes the flag down when it has seen it.
+                signal = signal
+                    .or_else(|| Some(Instant::now()))
+                    .filter(|_| end.load(Ordering::SeqCst));
+                let late = |since: Option<Instant>, limit| since.is_some_and(|t| t.elapsed() >= limit);
+                if match closes {
+                    Some(_) => late(closes, CLOSING),
+                    None => late(signal, UNANSWERED) || late(*asked.at(), UNANSWERED),
+                } {
+                    break;
+                }
             }
             crate::text::trace("mpv did not let go; leaving without it");
             slots.held.store(true, Ordering::SeqCst);
@@ -300,7 +349,12 @@ impl Rescue {
             // SAFETY: ends the process at once; nothing is left to write.
             unsafe { libc::_exit(code) }
         })?;
-        Ok(Rescue { _closing: tx })
+        Ok(rescue)
+    }
+
+    /// The player is on its way out.
+    pub fn closing(&self) {
+        let _ = self.closing.send(());
     }
 }
 

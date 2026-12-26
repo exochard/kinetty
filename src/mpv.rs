@@ -188,6 +188,7 @@ pub fn client_api_version() -> (u32, u32) {
 /// An initialized mpv core.
 pub struct Mpv {
     handle: NonNull<ffi::MpvHandle>,
+    options: Vec<(String, String)>,
 }
 
 // SAFETY: libmpv documents its client API as thread-safe, apart from
@@ -205,7 +206,10 @@ impl Mpv {
             context: "mpv_create".into(),
             message: "out of memory".into(),
         })?;
-        let mpv = Mpv { handle };
+        let mpv = Mpv {
+            handle,
+            options: options.to_vec(),
+        };
         for (name, value) in options {
             let n = cstring(name)?;
             let v = cstring(value)?;
@@ -224,6 +228,13 @@ impl Mpv {
 
     fn raw(&self) -> *mut ffi::MpvHandle {
         self.handle.as_ptr()
+    }
+
+    /// An option as it was written when the core started, empty when it was not
+    /// set.
+    pub fn given(&self, name: &str) -> &str {
+        let last = self.options.iter().rev().find(|(option, _)| option == name);
+        last.map_or("", |(_, value)| value)
     }
 
     fn with_args<R>(args: &[&str], f: impl FnOnce(*mut *const c_char) -> R) -> Result<R, Error> {

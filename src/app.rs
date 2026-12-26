@@ -2,10 +2,10 @@
 //! events and timers, sends commands to mpv and redraws.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -18,12 +18,13 @@ use ratatui::backend::CrosstermBackend;
 use crate::actions::ActionId;
 use crate::command::{self, ChapterPick, Command, Editor, Panel, SeekTarget, TrackPick};
 use crate::config::{self, Controls, Settings};
-use crate::engine::{Chapter, Engine, EngineEvent, Prop, Rules, Track, TrackKind};
+use crate::engine::{Chapter, Engine, EngineEvent, Prop, Track, TrackKind};
 use crate::input::{Heard, Input, Listener};
 use crate::kitty::{self, Frame, FramePixels};
 use crate::link::Link;
 use crate::mpv::EndReason;
 use crate::navigation::Prefix;
+use crate::opening::{self, Opening, Rules};
 use crate::playlist::{self, Edit};
 use crate::render::{self, Renderer, Target};
 use crate::session::{EndKind, Events, Manifest, Outcome, Skip};
@@ -178,9 +179,9 @@ impl Context {
     pub fn from_manifest(mut m: Manifest) -> Result<Self, String> {
         // These open beside the video, past the check its own address gets.
         let count = m.audio_files.len() + m.sub_files.len();
-        m.audio_files = m.audio_files.iter().filter_map(|a| crate::engine::track(a)).collect();
+        m.audio_files = m.audio_files.iter().filter_map(|a| opening::track(a)).collect();
         m.sub_files
-            .retain_mut(|s| crate::engine::track(&s.path).map(|path| s.path = path).is_some());
+            .retain_mut(|s| opening::track(&s.path).map(|path| s.path = path).is_some());
         if m.audio_files.len() + m.sub_files.len() < count {
             m.ignored.push("a track that is not a file".into());
         }
@@ -347,6 +348,7 @@ pub struct App {
     pub nav: crate::navigation::Navigation,
     previews: Previews,
     rules: Rules,
+    last: Arc<Mutex<Last>>,
     reported_failure: Option<String>,
     /// The picture is drawn by the GPU, as last seen, and the video track.
     on_gpu: bool,
@@ -374,6 +376,39 @@ impl Previews {
     fn close(&mut self) {
         self.leaving.retain(|thread| !thread.is_finished());
         self.leaving.extend(self.worker.take().map(Thumbnailer::stop));
+    }
+}
+
+/// What to leave behind should mpv hold the main thread for good, as of the
+/// last second.
+struct Last {
+    outcome: Outcome,
+    /// The local history, and the marks the item opened with.
+    store: Option<(crate::watch::Store, BTreeMap<char, f64>)>,
+}
+
+impl Default for Last {
+    fn default() -> Self {
+        Last {
+            outcome: Outcome::unplayed(EndKind::Cancelled, None),
+            store: None,
+        }
+    }
+}
+
+impl Last {
+    /// Write it down and return the exit code.
+    fn write(&mut self, result: Option<&Path>) -> i32 {
+        let outcome = &self.outcome;
+        if let Some((mut store, opened)) = self.store.take() {
+            let _ = store.finish(outcome.position.or(store.left), &opened, &outcome.marks);
+        }
+        if let Some(path) = result {
+            let _ = crate::session::write_result(path, outcome);
+        } else if let Some(e) = outcome.error.as_ref().filter(|_| outcome.reason == EndKind::Error) {
+            crate::text::complain(e);
+        }
+        outcome.exit_code().into()
     }
 }
 
@@ -424,16 +459,25 @@ pub fn run(
     }
     let (tx, rx) = mpsc::channel::<AppEvent>();
     let writer = term::Writer::spawn(&session, Link::new(screen.png && kitty::remote()))?;
+    let last: Arc<Mutex<Last>> = Arc::default();
+    let rescue = {
+        let (result, last) = (ctx.result.clone(), last.clone());
+        term::Rescue::start(&session, &writer, signals, move || {
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            last.write(result.as_deref())
+        })?
+    };
     let input = InputThread::spawn(
         tx.clone(),
         Listener::new(tty.try_clone()?, signals.resized.try_clone()?),
         writer.frames(),
+        rescue.asked.clone(),
     )?;
 
     let mut options = crate::engine::base_options();
     // yt-dlp reads pages a person asked for. An address from a caller, or from
     // a list, was checked by nobody who expects a program to follow it.
-    let pages = !ctx.is_session() && ctx.sources.iter().any(|s| crate::engine::is_page(s));
+    let pages = !ctx.is_session() && ctx.sources.iter().any(|s| opening::is_page(s));
     options.push(("ytdl".into(), if pages { "yes" } else { "no" }.into()));
     if settings.ui.full_terminal {
         options.push(("panscan".into(), "1".into()));
@@ -466,7 +510,13 @@ pub fn run(
         session: ctx.is_session(),
         typed_pages: pages && !settings.engine.options.contains_key("ytdl"),
         listed: std::mem::take(&mut ctx.listed),
+        sound: ctx.audio_files.clone(),
     };
+    if rules.typed_pages {
+        let own = settings.engine.options.get("script-opts");
+        let own = own.map(String::as_str).unwrap_or_default();
+        options.push(("script-opts".into(), opening::script_options(own)));
+    }
     let mut engine =
         Engine::start(&options, rules.clone(), tx.clone()).map_err(|e| anyhow::anyhow!("mpv could not start: {e}"))?;
     let mpv = engine.mpv.clone();
@@ -485,7 +535,8 @@ pub fn run(
         } else {
             "append"
         };
-        mpv.command(&["loadfile", source, mode])
+        let source = opening::source(source, ctx.is_session());
+        mpv.command(&["loadfile", &source, mode])
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     if let Some(index) = ctx.queue_start {
@@ -551,6 +602,7 @@ pub fn run(
         tx,
     };
     app.rules = rules;
+    app.last = last.clone();
     app.decodes_on_gpu = decodes_on_gpu;
     app.config_file = config_file;
     app.profile_arg = profile_arg;
@@ -583,6 +635,7 @@ pub fn run(
         renderer: &renderer,
         writer: &writer,
         signals,
+        asked: &rescue.asked,
         tty: &tty,
         session: &mut session,
     };
@@ -600,6 +653,7 @@ pub fn run(
         // `main` adds what the panic said.
         Err(_) => app.end = Some((EndKind::Error, Some(PANICKED.into()))),
     }
+    rescue.asked.seen();
     let outcome = app.outcome();
     // Silent at once, while what was watched is written down.
     app.set_prop("pause", "yes".into());
@@ -609,17 +663,11 @@ pub fn run(
     });
     // From here on mpv has to answer. The place needs only the disk, however
     // slow that is.
-    let rescue = {
-        let (result, outcome) = (app.ctx.result.clone(), outcome.clone());
-        term::Rescue::start(&session, &writer, move || {
-            if let Some(path) = &result {
-                let _ = crate::session::write_result(path, &outcome);
-            } else if let Some(e) = outcome.error.as_ref().filter(|_| outcome.reason == EndKind::Error) {
-                crate::text::complain(e);
-            }
-            outcome.exit_code().into()
-        })
+    *last.lock().unwrap_or_else(|e| e.into_inner()) = Last {
+        outcome: outcome.clone(),
+        store: None,
     };
+    rescue.closing();
     // mpv discards the active index on stop, so the queue is copied first.
     if let Some(store) = &mut app.ctx.store {
         if app.media.loaded {
@@ -738,6 +786,7 @@ pub struct Io<'a> {
     renderer: &'a Renderer,
     writer: &'a term::Writer,
     signals: &'a term::Signals,
+    asked: &'a term::Asked,
     tty: &'a std::fs::File,
     session: &'a mut term::Session,
 }
@@ -748,7 +797,12 @@ struct InputThread {
 }
 
 impl InputThread {
-    fn spawn(tx: Sender<AppEvent>, mut terminal: Listener, frames: term::FrameSender) -> std::io::Result<Self> {
+    fn spawn(
+        tx: Sender<AppEvent>,
+        mut terminal: Listener,
+        frames: term::FrameSender,
+        asked: term::Asked,
+    ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = std::thread::Builder::new().name("input".into()).spawn(move || {
@@ -767,6 +821,9 @@ impl InputThread {
                     match input {
                         Input::Read(id) => frames.read(id, now),
                         Input::Event(ev) => {
+                            if matches!(&ev, TermEvent::Key(k) if key_name(k).as_deref() == Some("ctrl-c")) {
+                                asked.ask();
+                            }
                             if tx.send(AppEvent::Input(ev)).is_err() {
                                 return;
                             }
@@ -965,6 +1022,7 @@ impl App {
             },
             reported_failure: None,
             rules: Rules::default(),
+            last: Arc::default(),
             on_gpu,
             decodes_on_gpu: false,
             between_renderers: false,
@@ -1131,6 +1189,7 @@ impl App {
             if self.end.is_some() {
                 break;
             }
+            io.asked.seen();
             schedule.dirty |= self.tick();
             if self.ui.menus.last().is_some_and(|m| m.kind == MenuKind::Stats) {
                 schedule.dirty |= self.inspector.refresh(
@@ -1238,6 +1297,11 @@ impl App {
         {
             self.last_progress = Some(now);
             self.send_progress();
+            let last = Last {
+                outcome: self.outcome(),
+                store: self.ctx.store.clone().map(|store| (store, self.nav.marks.clone())),
+            };
+            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = last;
         }
         dirty
     }
@@ -1399,7 +1463,7 @@ impl App {
             }
             // Opening at the saved position, where a seek after loading would show
             // the beginning first and let an early key act on the wrong time.
-            EngineEvent::Opening(hook) => {
+            EngineEvent::Opening(hook, opening) => {
                 let fixed = self.ctx.start.is_some() || self.settings.engine.options.contains_key("start");
                 let saved = || {
                     let store = self.ctx.store.as_ref().filter(|_| !fixed)?;
@@ -1414,6 +1478,7 @@ impl App {
                 if !self.on_gpu {
                     crate::engine::turn_for_software(&self.engine);
                 }
+                self.open_captions(&opening);
                 self.engine.continue_hook(hook);
                 false
             }
@@ -1461,31 +1526,11 @@ impl App {
                     self.media.duration = Some(length).filter(|d| *d > 0.0);
                 }
                 self.skipped.iter_mut().for_each(|s| *s = false);
-                // Session captions arrive after mpv has selected embedded tracks.
-                let sid = self
-                    .ctx
-                    .options
-                    .iter()
-                    .find(|(k, _)| k == "sid")
-                    .map(|(_, v)| v)
-                    .or_else(|| self.settings.engine.options.get("sid"));
-                let primary = sid.is_none_or(|s| s == "auto");
-                for (i, s) in self.ctx.sub_files.clone().into_iter().enumerate() {
-                    let mode = if primary && i == 0 { "select" } else { "auto" };
-                    let mut args = vec!["sub-add".to_string(), s.path, mode.into()];
-                    if !s.title.is_empty() || !s.lang.is_empty() {
-                        args.push(if s.title.is_empty() {
-                            s.lang.clone()
-                        } else {
-                            s.title.clone()
-                        });
-                        args.push(s.lang.clone());
-                    }
-                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    if let Some(id) = self.send_cmd(&refs) {
-                        let name = args.get(3).filter(|n| !n.is_empty());
-                        let name = name.cloned().unwrap_or_else(|| crate::text::address_name(&args[1]));
-                        self.captions_asked.push((id, crate::text::clean(&name)));
+                // The film does not wait for a server that keeps its captions.
+                for (name, args) in self.caption_commands(true) {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    if let Some(id) = self.send_cmd(&args) {
+                        self.captions_asked.push((id, name));
                     }
                 }
                 true
@@ -1533,8 +1578,7 @@ impl App {
                 let captions = asked.map(|i| self.captions_asked.swap_remove(i).1);
                 match (error, skip) {
                     (Some(_), _) if captions.is_some() => {
-                        let name = captions.unwrap_or_default();
-                        self.say(Tone::Error, format!("Captions not opened: {name}"));
+                        self.captions_failed(&captions.unwrap_or_default());
                     }
                     (Some(e), Some(kind)) => {
                         self.say(Tone::Error, format!("Could not skip {kind}: {e}"));
@@ -1568,6 +1612,50 @@ impl App {
     }
 
     /// Queue a command; its id, or `None` when mpv refused it at once.
+    /// Open the captions a caller keeps on this machine, before mpv chooses
+    /// tracks.
+    fn open_captions(&mut self, opening: &Opening) {
+        if self.ctx.sub_files.is_empty() {
+            return;
+        }
+        for (name, args) in self.caption_commands(false) {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            crate::text::trace(&args.join(" "));
+            if opening.captions(&self.engine, &args).is_err() {
+                self.captions_failed(&name);
+            }
+        }
+        if let Err(e) = opening.network_captions(&self.engine) {
+            crate::text::trace(&format!("cannot limit captions: {e}"));
+        }
+    }
+
+    /// What to call each of the caller's captions, and the command that adds
+    /// them. The first are shown when nothing else was chosen.
+    fn caption_commands(&self, network: bool) -> Vec<(String, Vec<String>)> {
+        let own = self.ctx.options.iter().find(|(k, _)| k == "sid").map(|(_, v)| v);
+        let sid = own.or_else(|| self.settings.engine.options.get("sid"));
+        let primary = sid.is_none_or(|s| s == "auto");
+        let files = self.ctx.sub_files.iter().enumerate();
+        files
+            .filter(|(_, s)| opening::network(&s.path) == network)
+            .map(|(i, s)| {
+                let mode = if primary && i == 0 { "select" } else { "auto" };
+                let mut args = vec!["sub-add".to_string(), s.path.clone(), mode.into()];
+                let title = if s.title.is_empty() { &s.lang } else { &s.title };
+                if title.is_empty() {
+                    return (crate::text::clean(&crate::text::address_name(&s.path)), args);
+                }
+                args.extend([title.clone(), s.lang.clone()]);
+                (crate::text::clean(title), args)
+            })
+            .collect()
+    }
+
+    fn captions_failed(&mut self, name: &str) {
+        self.say(Tone::Error, format!("Captions not opened: {name}"));
+    }
+
     fn send_cmd(&mut self, args: &[&str]) -> Option<u64> {
         self.next_request += 1;
         crate::text::trace(&args.join(" "));
@@ -3367,10 +3455,10 @@ impl App {
         if self.previews.worker.is_none() || self.previews.source != path {
             self.previews.close();
             let at = self.engine.property("playlist-playing-pos").unwrap_or_default();
-            let typed = self.rules.typed(&self.engine, &at, &path);
+            let origin = self.rules.origin(&self.engine, &at, &path);
             let p = &self.previews;
             let (options, headers) = (p.options.clone(), self.ctx.headers.clone());
-            let w = Thumbnailer::spawn(path.clone(), options, headers, typed, p.tx.clone()).ok()?;
+            let w = Thumbnailer::spawn(path.clone(), options, headers, origin, p.tx.clone()).ok()?;
             self.previews.worker = Some(w);
             self.previews.source = path;
         }

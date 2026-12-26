@@ -15,6 +15,7 @@ mod kitty;
 mod link;
 mod mpv;
 mod navigation;
+mod opening;
 mod playlist;
 mod png;
 mod render;

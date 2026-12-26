@@ -38,6 +38,7 @@ Every key, command and setting. The [README](../README.md) covers building from 
 | Esc | close the top layer |
 | q | quit |
 | ctrl-z | stop the job and return to the shell; `fg` resumes |
+| ctrl-c | quit, after five seconds even when the player no longer answers |
 
 Prefix a step with a count. With the default bindings, `3l` seeks forward
 15 seconds and `2k` raises the volume by two steps. Counts also work with
@@ -178,7 +179,7 @@ An untitled stream shows its file name, or its host when the address names no me
 
 A web page typed on the command line goes to `yt-dlp` when mpv cannot play it, and so do the videos `yt-dlp` finds there. Addresses in your own playlists do not, nor does anything a caller sends. Set `ytdl = "yes"` under `[engine.options]` if your playlists hold video pages.
 
-An entry of a playlist or a folder may be a file, a folder, another playlist or an address on the network. Devices, pipes and mpv's own schemes are skipped. A file that is played this way opens nothing else: edit lists, cue sheets, archives and stream lists saved to disk do not play from a list. Type the name of one yourself and it plays. Captions and sound beside a film are read as captions and sound only.
+An entry of a playlist or a folder may be a file, a folder, another playlist or an address on the network. Devices, pipes and mpv's own schemes are skipped. A file that is played this way opens nothing else: edit lists, cue sheets, archives and stream lists saved to disk do not play from a list. Type the name of one yourself and it plays. Captions, sound and cover art beside a film are read as that and nothing else. In a folder with a pipe or a device in it they stay closed.
 
 Two things reach further. A Matroska film with linked chapters finds the parts in its own folder, unless that folder holds a pipe or a device. A stream from the network may name more addresses there, but no file on your machine.
 
@@ -188,7 +189,7 @@ After `--resume`, whatever came out of a list or a folder keeps these limits.
 
 Programs that browse media can hand playback to this player through a versioned contract: `--capabilities` prints it, `--session MANIFEST` plays a private JSON manifest, events stream to the caller's Unix socket, and a result file appears atomically when playback ends. See [`src/session.rs`](../src/session.rs) for the fields.
 
-Once the manifest is read, every end leaves a result, including a setting that stops the player before it starts and a file that never answers. A manifest that others can read, or that speaks another contract, gets none.
+Once the manifest is read, every end leaves a result, including a setting that stops the player before it starts and a file that never answers. A signal ends the player within ten seconds. A manifest that others can read, or that speaks another contract, gets none.
 
 `options` takes the mpv options listed in [`src/session.rs`](../src/session.rs), such as `hwdec`, `cache`, `sid` and the caption style. Others are left out, and the player names them on the screen. Filters (`vf`, `af`) are among those, because they can load plug-ins and run scripts. Tracks in `audio_files` and `sub_files` must be files or network addresses. The source and the tracks have the limits of an [entry of a playlist](#remote-addresses): a stream list, for one, has to come from a server. `-` needs a standard input that is not the terminal.
 

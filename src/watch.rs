@@ -6,8 +6,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
 
+use crate::opening::{self, Origin, Rules};
 use crate::text::{from_bytes, to_path};
-use crate::{engine::Rules, mpv::Mpv, playlist, session::write_json};
+use crate::{mpv::Mpv, playlist, session::write_json};
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Deserialize, Serialize)]
@@ -16,7 +17,7 @@ pub struct Bookmark {
     pub marks: BTreeMap<char, f64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Queue {
     pub files: Vec<String>,
     pub index: usize,
@@ -25,6 +26,7 @@ pub struct Queue {
     typed: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
     active: Option<PathBuf>,
@@ -186,8 +188,15 @@ impl Store {
                 Some(from_bytes(path.as_os_str().as_bytes()))
             };
             let names = playlist::filenames(engine)?;
-            let kept: Vec<Option<String>> = names.iter().map(keep).collect();
-            let typed = |i: &usize| rules.typed(engine, &i.to_string(), &names[*i]);
+            // mpv opens nothing on this machine for a list a server keeps, and
+            // would not know the next time where the name came from.
+            let served = |i: usize| {
+                let list = engine.property(&format!("playlist/{i}/playlist-path"));
+                list.is_some_and(|list| opening::network(&list))
+            };
+            let kept = names.iter().enumerate().map(|(i, s)| keep(s).filter(|_| !served(i)));
+            let kept: Vec<Option<String>> = kept.collect();
+            let typed = |i: &usize| rules.origin(engine, &i.to_string(), &names[*i]) == Origin::Typed;
             let typed = (0..names.len()).filter(typed).filter_map(|i| kept[i].clone()).collect();
             // A stream or a deleted file leaves the list; the rest stays.
             kept.get(index)?.as_ref()?;

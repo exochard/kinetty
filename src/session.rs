@@ -157,7 +157,7 @@ impl std::error::Error for ManifestError {}
 /// Options a caller may pass to the engine, name by name. mpv has others under
 /// the same prefixes that run a command, load a library or open a file.
 /// Whatever is not here is left out, and the viewer is told.
-const OPTIONS: [&str; 72] = [
+const OPTIONS: [&str; 71] = [
     "aid",
     "alang",
     "ao",
@@ -180,7 +180,6 @@ const OPTIONS: [&str; 72] = [
     "demuxer-max-bytes",
     "demuxer-readahead-secs",
     "demuxer-seekable-cache",
-    "demuxer-thread",
     "force-media-title",
     "hr-seek",
     "hwdec",
@@ -516,6 +515,7 @@ mod tests {
             ("demuxer", "lavf"),
             ("demuxer-lavf-format", "lavfi"),
             ("demuxer-lavf-o", "graph=amovie=/x[out0]"),
+            ("demuxer-thread", "no"),
             ("include", "/x"),
             ("input-conf", "/x"),
             ("script", "x.lua"),
