@@ -4524,7 +4524,10 @@ fn the_play_head_carries_the_state_the_time_and_the_chapter() {
         t.send(b"pkkkk");
         t.see("the ends", |s| {
             controls(s).is_some_and(|[over, _, under]| {
-                under.contains("16×") && under.contains("Enter seek") && over.contains("0:14") && over.contains("0:15")
+                under.contains("zoom 16×")
+                    && under.contains("Enter seek")
+                    && over.contains("0:14")
+                    && over.contains("0:15")
             })
         });
         t.send(b"\x1b");
@@ -6265,6 +6268,26 @@ fn a_wave_leaves_the_state_and_the_time_in_sight() {
     t.see("both back in their places", |s| {
         s[37].contains("PAUSE  0:14") && s[39].contains("Part A") && !s[39].contains("PAUSE")
     });
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+}
+
+#[test]
+fn a_preview_goes_along_with_the_pointer() {
+    let film = clip(30);
+    let options = ["--set", "ui.hide_after=60", &film];
+    let mut t = paused("along", &options, 120, 40);
+    t.send(b"\x1b[<35;60;39M");
+    assert!(t.wait_for("i=3,p=1", PATIENCE), "no preview at the first move");
+    let (sent, moved) = (t.output().len(), |t: &Term| t.output().matches("a=p,i=3,p=1,").count());
+    // One cell on it is the same moment, so nothing but the place changes.
+    let before = moved(&t);
+    t.send(b"\x1b[<35;61;39M");
+    t.see("the picture moves", |_| moved(&t) > before);
+    assert!(!t.output()[sent..].contains("a=d,d=I,i=3"));
+    // Far from there it would show another scene.
+    t.send(b"\x1b[<35;110;39M");
+    t.see("the picture goes", |_| t.output()[sent..].contains("a=d,d=I,i=3"));
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
 }

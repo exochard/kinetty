@@ -148,6 +148,9 @@ impl Thumbnailer {
     }
 }
 
+/// How long a preview may take when another is wanted already.
+const NEARLY: Duration = Duration::from_millis(250);
+
 fn run<T: From<Thumb>>(
     source: &str,
     options: &[(String, String)],
@@ -242,7 +245,10 @@ fn run<T: From<Thumb>>(
         let mut drawn_after = false;
         let mut superseded = false;
         while started.elapsed() < Duration::from_secs(3) && active() {
-            if !current() {
+            // A pointer on the move would else never see one. Another is
+            // wanted all the time, and this one is nearly there.
+            let another = slot.want.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            if !current() && (look.is_some() || !another || started.elapsed() > NEARLY) {
                 superseded = true;
                 break;
             }
@@ -268,7 +274,8 @@ fn run<T: From<Thumb>>(
                 _ => {}
             }
         }
-        if !finish() || !drawn_after {
+        finish();
+        if !drawn_after {
             // Later, then: something was asked for meanwhile.
             if let Some(ask) = look.filter(|_| superseded) {
                 later().push_front(ask);
@@ -367,7 +374,10 @@ fn a_picture_shows_the_moment_it_was_asked_for_while_others_wait() {
         previews.request(ask([14.0, 90.0, 170.0][i as usize % 3], What::Preview));
         std::thread::sleep(Duration::from_millis(i % 7 * 3));
     }
-    let mut seen = Vec::new();
+    // A pointer that never rests sees pictures on its way all the same.
+    let mut seen: Vec<(Ask, u8)> = rx.try_iter().map(|thumb| (thumb.ask, thumb.colour[1])).collect();
+    let early = seen.iter().filter(|(ask, _)| ask.what == What::Preview).count();
+    assert!(early > 25, "{early}");
     while let Ok(thumb) = rx.recv_timeout(Duration::from_secs(1)) {
         seen.push((thumb.ask, thumb.colour[1]));
     }

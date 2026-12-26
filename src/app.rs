@@ -355,7 +355,7 @@ pub struct Ui {
     pub wave: crate::wave::Wave,
     pub precision: Option<crate::timeline::Precision>,
     pub clip: Option<crate::clip::Clip>,
-    pub thumb_shown: Option<f64>,
+    pub thumb_shown: Option<(f64, kitty::Placement)>,
     /// The time and size of the preview under the pointer.
     pub thumb_asked: Option<(f64, (u32, u32))>,
     pub no_color: bool,
@@ -528,6 +528,8 @@ const EARLY: f64 = 10.0;
 
 /// How long an error stays, unless a key comes first.
 const ERROR_SECS: u64 = 6;
+/// Previews lie over the text.
+const THUMB_Z: i32 = 10;
 
 /// A track may hold more lines than mpv has seen.
 const UNREAD: &str = "No earlier line read yet";
@@ -4028,13 +4030,10 @@ impl App {
                 let dur = self.media.duration.unwrap_or(1.0);
                 let q = (dur / 400.0).max(1.0);
                 let t = self.ui.precision.map_or_else(|| (t / q).round() * q, |p| p.cursor);
-                // The picture on the screen goes when the pointer has left it
-                // behind: it would stand over a time it does not show.
-                let width = f64::from(ui::thumb_size(self).0) / f64::from(self.ui.size.cell_w());
-                let span = self.ui.precision.map_or(dur, |p| p.window(dur).1);
-                let bar = self.ui.layout.bar.map_or(1.0, |bar| f64::from(bar.width));
-                let left = |shown: &mut f64| (*shown - t).abs() / span * bar > width / 2.0;
-                if self.ui.thumb_shown.take_if(left).is_some() {
+                // The picture goes along with the pointer until the next one
+                // is there. One from too far away would show another scene.
+                if self.ui.thumb_shown.is_some_and(|(shown, _)| self.far(t, shown)) {
+                    self.ui.thumb_shown = None;
                     io.writer.remove(&[render::THUMB_ID]);
                 }
                 self.ask_preview(t);
@@ -4049,6 +4048,27 @@ impl App {
                     io.writer.remove(&[render::THUMB_ID]);
                 }
             }
+        }
+    }
+
+    /// Whether two times lie further apart on the timeline than half a preview.
+    fn far(&self, a: f64, b: f64) -> bool {
+        let film = self.media.duration.unwrap_or(1.0);
+        let width = f64::from(ui::thumb_size(self).0) / f64::from(self.ui.size.cell_w());
+        let span = self.ui.precision.map_or(film, |p| p.window(film).1);
+        let bar = self.ui.layout.bar.map_or(1.0, |bar| f64::from(bar.width));
+        (a - b).abs() / span * bar > width / 2.0
+    }
+
+    /// Bring the preview to the cursor.
+    fn follow_cursor(&mut self, io: &mut Io<'_>) {
+        let (width, height) = ui::thumb_size(self);
+        let place = ui::thumb_place(self, width, height);
+        if let (Some((_, at)), Some(place)) = (&mut self.ui.thumb_shown, place)
+            && *at != place
+        {
+            *at = place;
+            io.writer.place(render::THUMB_ID, place, THUMB_Z);
         }
     }
 
@@ -4138,20 +4158,24 @@ impl App {
         let Some((asked, size)) = self.ui.thumb_asked else {
             return;
         };
-        if (asked - time).abs() > 0.01 || size != t.ask.size || t.ask.what != What::Preview {
+        if size != t.ask.size || t.ask.what != What::Preview || self.far(asked, time) {
             return;
+        }
+        // It can be there before the first draw with the cursor in it.
+        if self.ui.layout.hover_tip.is_none() {
+            self.relayout(Instant::now());
         }
         let Some(place) = ui::thumb_place(self, width, height) else {
             return;
         };
-        self.ui.thumb_shown = Some(time);
+        self.ui.thumb_shown = Some((time, place));
         let frame = Frame {
             width,
             height,
             pixels: FramePixels::Bytes(t.pixels),
             place,
             stretch: None,
-            z: 10,
+            z: THUMB_Z,
             image_id: render::THUMB_ID,
             transient: self.ui.screen.transient,
         };
@@ -4291,6 +4315,7 @@ impl App {
             }
         }
         self.update_target(io);
+        self.follow_cursor(io);
         let app = &*self;
         io.terminal.draw(|f| ui::draw(f, app, &app.ui.layout))?;
         Ok(moves)

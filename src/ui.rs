@@ -1094,7 +1094,7 @@ fn layout_precise(l: &mut Layout, p: crate::timeline::Precision, c: Place, g: &G
         spans.push((crate::timeline::timestamp(p.cursor) + "   ", Role::Text));
     }
     if p.zoom > 1.0 {
-        spans.push((own(g, format!("{}×   ", p.zoom)), Role::Text));
+        spans.push((own(g, format!("zoom {}×   ", p.zoom)), Role::Text));
     }
     let used: usize = spans.iter().map(|(text, _)| width(text)).sum();
     let keys = "h l move  j k zoom  , . frame  Enter seek  Esc back";
@@ -1498,9 +1498,10 @@ fn line_items(app: &App, l: &mut Layout, bar: Rect, t: f64, g: &Glyph) {
         for (i, (glyph, role)) in cells.iter().enumerate() {
             let gap = gaps.contains(&i) && wave.height(i) < 1.25;
             let high = if gap { 0 } else { wave.eighths(i, row) };
-            // The thin line is a sixth of a cell high.
-            let block =
-                (high > usize::from(row == 0)).then(|| (BLOCKS[high - 1].into(), Role::Film(film(i, wave.height(i)))));
+            // The thin line lies in the middle of its cell, where half a block
+            // ends.
+            let block = (high > if row == 0 { 3 } else { 0 })
+                .then(|| (BLOCKS[high - 1].into(), Role::Film(film(i, wave.height(i)))));
             let fixed = row == 0 && *role == Role::Chosen;
             let cell = match block {
                 Some(block) if !fixed => Some(block),

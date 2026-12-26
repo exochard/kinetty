@@ -627,6 +627,17 @@ fn packets<'a>(
     Ok(())
 }
 
+/// Move an image that is on the screen, without sending it again.
+pub fn place_image(out: &mut Vec<u8>, id: u32, place: Placement, z: i32) {
+    let Placement { col, row, x_off, y_off } = place;
+    let _ = write!(
+        out,
+        "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p=1,q=2,C=1,X={x_off},Y={y_off},z={z}\x1b\\\x1b8",
+        row + 1,
+        col + 1
+    );
+}
+
 /// Delete an image and free its data.
 pub fn delete_image(out: &mut Vec<u8>, id: u32) {
     let _ = write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");

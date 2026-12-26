@@ -694,6 +694,20 @@ impl Writer {
         }
     }
 
+    /// Move a picture that stands still. One that still waits to be drawn is
+    /// drawn there.
+    pub fn place(&self, id: u32, place: kitty::Placement, z: i32) {
+        let mut stills = self.slots.stills.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(waiting) = stills.iter_mut().find(|f| f.image_id == id) {
+            waiting.place = place;
+            return;
+        }
+        drop(stills);
+        let mut out = Vec::new();
+        kitty::place_image(&mut out, id, place, z);
+        let _ = self.tx.send(Out::Text(out));
+    }
+
     /// Take pictures that stand still off the screen, and any still waiting to
     /// be drawn with them: the text path overtakes the pictures.
     pub fn remove(&self, ids: &[u32]) {
