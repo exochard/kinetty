@@ -5244,7 +5244,10 @@ fn the_films_played_before_are_listed_and_play_on() {
     std::fs::remove_file(&raw).unwrap();
     // A shell completes the names, one film a line.
     let (names, _) = told(&state, &["--complete-recent"]);
-    assert_eq!(names.lines().nth(1), Some("The Long One\t0:15 of 0:30"), "{names}");
+    assert_eq!(names.lines().nth(2), Some("The Long One\t0:15 of 0:30"), "{names}");
+    // It looks at no film for that: a disk that is gone would hold the shell.
+    assert!(names.starts_with("raw.h264\t"), "{names}");
+    assert!(!told(&state, &["-r"]).0.contains("raw.h264"));
     std::fs::remove_file(&long).unwrap();
     assert_eq!(told(&state, &["-r"]).0.lines().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();

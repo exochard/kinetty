@@ -1,11 +1,11 @@
 //! Standalone local playback. Caller sessions never construct a store.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::opening::{self, Origin, Rules};
 use crate::text::{from_bytes, to_path};
@@ -36,6 +36,8 @@ pub struct Film {
 
 pub struct Recent {
     pub film: Film,
+    /// Its disk did not answer, so it may be there or not.
+    pub silent: bool,
     /// None once it was seen to its end.
     pub position: Option<f64>,
     pub when: SystemTime,
@@ -142,25 +144,139 @@ pub fn resume() -> anyhow::Result<Queue> {
         .ok_or_else(|| anyhow::anyhow!("No files left in the saved playlist"))
 }
 
-/// The films played before that are still there, the latest first.
+/// How long the disks of the films may take to answer.
+const ANSWER: Duration = Duration::from_millis(500);
+
+/// The films played before, the latest first, as their records have them. No
+/// film is looked at, so none on a disk that is gone holds anybody up; one may
+/// have been moved since.
+pub fn recorded() -> io::Result<Vec<Recent>> {
+    let mut seen = HashSet::new();
+    let mut films = records()?;
+    films.retain(|(_, film)| seen.insert(film.film.path.clone()));
+    Ok(films.into_iter().map(|(_, film)| film).collect())
+}
+
+/// Those that are still there. A disk that does not answer in time keeps its
+/// films in the list, marked.
 pub fn recent() -> io::Result<Vec<Recent>> {
-    let records = match directory().map(fs::read_dir) {
-        Some(Ok(records)) => records,
+    let films = records()?;
+    // Another film may lie at that path by now.
+    let there = |(name, path): &(String, String)| record(path).is_ok_and(|now| now == *name);
+    let asked = films
+        .iter()
+        .map(|(name, f)| (name.clone(), f.film.path.clone()))
+        .collect();
+    let answers = ask(asked, &mounts(), ANSWER, there);
+    let mut out: Vec<Recent> = Vec::new();
+    for ((_, mut film), answer) in films.into_iter().zip(answers) {
+        film.silent = answer.is_none();
+        if answer != Some(false) && !(film.silent && out.iter().any(|f| f.film.path == film.film.path)) {
+            out.push(film);
+        }
+    }
+    Ok(out)
+}
+
+/// Every record with a film in it, the latest first, with its name.
+fn records() -> io::Result<Vec<(String, Recent)>> {
+    let entries = match directory().map(fs::read_dir) {
+        Some(Ok(entries)) => entries,
         Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => return Ok(Vec::new()),
     };
     let read = |entry: fs::DirEntry| {
+        let name = entry.file_name().into_string().ok()?;
+        // Anything else in there may be a pipe nobody writes into.
+        if !name.ends_with(".json") || !entry.file_type().ok()?.is_file() {
+            return None;
+        }
         let when = entry.metadata().and_then(|m| m.modified()).ok()?;
         let saved: Bookmark = serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
         let film = saved.film.filter(|f| to_path(&f.path).is_absolute())?;
-        // Another film may lie at that path by now.
-        let same = record(&film.path).is_ok_and(|name| *name == *entry.file_name());
         let position = saved.position;
-        same.then_some(Recent { film, position, when })
+        let silent = false;
+        Some((
+            name,
+            Recent {
+                film,
+                position,
+                when,
+                silent,
+            },
+        ))
     };
-    let mut films: Vec<Recent> = records.flatten().filter_map(read).collect();
-    films.sort_by_key(|film| std::cmp::Reverse(film.when));
+    let mut films: Vec<_> = entries.flatten().filter_map(read).collect();
+    films.sort_by_key(|(_, film)| std::cmp::Reverse(film.when));
     Ok(films)
+}
+
+/// Where file systems begin, the longest path first. Read without a look at
+/// any of them.
+fn mounts() -> Vec<PathBuf> {
+    let table = fs::read("/proc/self/mountinfo").unwrap_or_default();
+    let unescaped = |field: &[u8]| {
+        let mut out = Vec::new();
+        let mut rest = field;
+        while let Some((&byte, tail)) = rest.split_first() {
+            let octal = tail
+                .get(..3)
+                .and_then(|d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 8).ok());
+            match octal.filter(|_| byte == b'\\') {
+                Some(byte) => {
+                    out.push(byte);
+                    rest = &tail[3..];
+                }
+                None => {
+                    out.push(byte);
+                    rest = tail;
+                }
+            }
+        }
+        PathBuf::from(std::ffi::OsString::from_vec(out))
+    };
+    let lines = table.split(|b| *b == b'\n');
+    let mut mounts: Vec<PathBuf> = lines
+        .filter_map(|line| line.split(|b| *b == b' ').nth(4))
+        .map(unescaped)
+        .collect();
+    mounts.sort_by_key(|path| std::cmp::Reverse(path.as_os_str().len()));
+    mounts
+}
+
+/// Ask about every film, each file system on a thread of its own: one that is
+/// gone holds whoever asks for good. None for what was not answered in time.
+fn ask(
+    films: Vec<(String, String)>,
+    mounts: &[PathBuf],
+    limit: Duration,
+    there: impl Fn(&(String, String)) -> bool + Copy + Send + 'static,
+) -> Vec<Option<bool>> {
+    let mut answers = vec![None; films.len()];
+    let mut by_mount: HashMap<Option<&PathBuf>, Vec<_>> = HashMap::new();
+    for (i, film) in films.into_iter().enumerate() {
+        let path = to_path(&film.1);
+        let mount = mounts.iter().find(|mount| path.starts_with(mount));
+        by_mount.entry(mount).or_default().push((i, film));
+    }
+    let (tx, answered) = std::sync::mpsc::channel();
+    for films in by_mount.into_values() {
+        let tx = tx.clone();
+        let asks = move || {
+            for (i, film) in films {
+                if tx.send((i, there(&film))).is_err() {
+                    return;
+                }
+            }
+        };
+        let _ = std::thread::Builder::new().name("history".into()).spawn(asks);
+    }
+    drop(tx);
+    let end = Instant::now() + limit;
+    while let Ok((i, answer)) = answered.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        answers[i] = Some(answer);
+    }
+    answers
 }
 
 impl Store {
@@ -375,4 +491,21 @@ fn records_survive_a_new_device_number_and_another_window() {
     assert_eq!(serde_json::from_slice::<Bookmark>(&raw).unwrap().position, Some(0.0));
     assert_eq!(last.marks, BTreeMap::from([('a', 3.0), ('b', 5.0), ('c', 7.0)]));
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_disk_that_does_not_answer_holds_up_no_other() {
+    let points = ["/net/gone", "/net", "/"].map(PathBuf::from);
+    let film = |path: &str| (String::new(), path.to_owned());
+    let films = ["/net/gone/a", "/films/b", "/net/gone/c", "/net/d"].map(film).to_vec();
+    let start = Instant::now();
+    let answers = ask(films, &points, Duration::from_millis(300), |(_, path)| {
+        if path.starts_with("/net/gone") {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        path != "/net/d"
+    });
+    assert_eq!(answers, [None, Some(true), None, Some(false)]);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(mounts().contains(&PathBuf::from("/")));
 }

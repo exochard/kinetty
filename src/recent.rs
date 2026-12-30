@@ -90,7 +90,7 @@ pub fn choose(words: &str, settings: &Settings) -> anyhow::Result<Result<Film, E
 
 /// A line for each film: a name that plays it, a tab, and how far it was seen.
 pub fn complete() -> anyhow::Result<()> {
-    let films = crate::watch::recent()?;
+    let films = crate::watch::recorded()?;
     // A number stands for a row, and what begins with a dash for an option.
     let typed = |name: &str| !name.is_empty() && !name.starts_with('-') && row(name).is_none();
     let lines = labels(&films, typed).into_iter().zip(&films);
@@ -202,6 +202,9 @@ impl Look {
 /// How far it was seen, in words. `at` is the room for the time, so that the
 /// lengths start below each other.
 fn left(film: &Recent, at: usize) -> String {
+    if film.silent {
+        return format!("{:>1$} answer from its disk", "no", at.max(2));
+    }
     let length = film.film.duration.map(clock);
     match (film.position.map(clock), length) {
         (Some(now), Some(length)) => format!("{now:>at$} of {length}"),
@@ -358,6 +361,7 @@ mod tests {
                 typed: true,
             },
             position,
+            silent: false,
             when: SystemTime::now() - Duration::from_secs(days * 86400),
         }
     }

@@ -152,7 +152,7 @@ bash (with the bash-completion package) and fish look in `~/.local/share` by the
 
 Open a local file again to continue where you left off. When you reach the end, the next play starts from the beginning. Letter marks survive both quitting and finishing. Use `--start 0` to start at the beginning without losing your marks.
 
-Run `kinetty -r` for a table of the films you played, the latest first, with how far you got in each. Add its number to play one on, as in `kinetty -r 2`, or any part of its title or file name, as in `kinetty -r steel`. When several fit, the table shows those, with the same numbers. Two films with one title go by their file names. A terminal gets as many rows as it has room for; `kinetty -r | less` has them all, with their whole names. Films that were moved, changed or deleted are left out.
+Run `kinetty -r` for a table of the films you played, the latest first, with how far you got in each. Add its number to play one on, as in `kinetty -r 2`, or any part of its title or file name, as in `kinetty -r steel`. When several fit, the table shows those, with the same numbers. Two films with one title go by their file names. A terminal gets as many rows as it has room for; `kinetty -r | less` has them all, with their whole names. Films that were moved, changed or deleted are left out. A disk that does not answer within half a second keeps its films in the table, marked so. Tab completion does not look at the films at all, so it may still offer one that is gone.
 
 Run `kinetty --resume` to reopen the last local queue with your edits. Missing files are skipped. If the current file is gone, playback starts with the next available item or the last remaining one.
 
