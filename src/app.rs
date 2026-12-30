@@ -606,6 +606,7 @@ pub fn run(
     for (k, v) in &settings.engine.options {
         options.push((k.clone(), v.clone()));
     }
+    options.extend(crate::engine::owned_options());
     for (name, value) in player_options(&settings) {
         options.extend(value.map(|value| (name.into(), value)));
     }

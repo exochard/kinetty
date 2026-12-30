@@ -678,7 +678,11 @@ pub fn engine_option_conflict(name: &str) -> Option<&'static str> {
         "config",
         "config-dir",
         "include",
-        "load-scripts",
+        "use-filedir-conf",
+        "reset-on-next-file",
+        // Files beside a film are read as nothing but captions and sound.
+        "sub-demuxer",
+        "audio-demuxer",
         "script",
         "scripts",
         "osc",
@@ -691,12 +695,14 @@ pub fn engine_option_conflict(name: &str) -> Option<&'static str> {
         "really-quiet",
         "msg-level",
         "player-operation-mode",
+        "force-window",
         // It would open the next item before the player has seen it.
         "prefetch-playlist",
         // Without that thread a server that stops answering stops the player.
         "demuxer-thread",
     ];
-    if owned.contains(&name) || name.starts_with("input-") || name.starts_with("vo-") {
+    let families = ["input-", "vo-", "load-", "osd-"];
+    if owned.contains(&name) || families.iter().any(|family| name.starts_with(family)) {
         Some("is owned by the player")
     } else {
         None
@@ -752,28 +758,43 @@ pub fn saved(s: &Settings, key: &str) -> Option<toml_edit::Value> {
 /// keeping the rest of the file as the viewer wrote it. A missing file is
 /// created; a symlink is followed to its target.
 pub fn save(file: Option<&Path>, key: &str, value: Option<toml_edit::Value>) -> Result<(), String> {
+    // Whoever saves the file in an editor meanwhile keeps what they wrote.
+    while !save_once(file, key, value.clone(), || ())? {}
+    Ok(())
+}
+
+/// False when somebody else changed the file after it was read. `between` runs
+/// just before that is looked at.
+fn save_once(
+    file: Option<&Path>,
+    key: &str,
+    value: Option<toml_edit::Value>,
+    between: impl FnOnce(),
+) -> Result<bool, String> {
     use std::os::unix::fs::PermissionsExt;
 
     let (section, name) = key.split_once('.').expect("a section.key setting");
     let path = file_path(file);
-    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let named = path.clone();
+    let fail = |e: std::io::Error| format!("{}: {e}", named.display());
     let (path, text, mode) = match std::fs::canonicalize(&path) {
         Ok(real) => {
             let text = std::fs::read_to_string(&real).map_err(fail)?;
-            let mode = std::fs::metadata(&real).map_err(fail)?.permissions().mode() & 0o7777;
+            let mode = std::fs::metadata(&real).map_err(fail)?.permissions().mode() & 0o777;
             if mode & 0o200 == 0 {
                 return Err(format!("{} is read-only", path.display()));
             }
             (real, text, mode)
         }
-        Err(_) if std::fs::symlink_metadata(&path).is_ok() => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.is_symlink() => {
             return Err(format!("{} links to a missing file", path.display()));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(dir) = path.parent() {
+            if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir).map_err(fail)?;
             }
-            (path.clone(), String::new(), 0o644)
+            // An mpv option may hold a password.
+            (path.clone(), String::new(), 0o600)
         }
         Err(e) => return Err(fail(e)),
     };
@@ -782,7 +803,7 @@ pub fn save(file: Option<&Path>, key: &str, value: Option<toml_edit::Value>) -> 
         format!("{}: {first}", path.display())
     })?;
     match (doc.get(section), &value) {
-        (None, None) => return Ok(()),
+        (None, None) => return Ok(true),
         (None, Some(_)) => {
             // Comments after the last table stay above the new one.
             let mut table = toml_edit::Table::new();
@@ -809,7 +830,16 @@ pub fn save(file: Option<&Path>, key: &str, value: Option<toml_edit::Value>) -> 
             table.remove(name);
         }
     }
-    crate::session::write_file(&path, doc.to_string().as_bytes(), mode).map_err(fail)
+    between();
+    let now = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        now => now.map_err(fail)?,
+    };
+    if now != text {
+        return Ok(false);
+    }
+    crate::session::write_file(&path, doc.to_string().as_bytes(), mode).map_err(fail)?;
+    Ok(true)
 }
 
 /// What became of one [`Saver::set`]. Values it replaced on the way are not
@@ -1203,12 +1233,27 @@ mod tests {
 
     #[test]
     fn engine_options_cannot_take_the_screen() {
-        for own in ["vo = \"gpu\"", "prefetch-playlist = \"yes\"", "demuxer-thread = \"no\""] {
+        for own in [
+            "vo = \"gpu\"",
+            "prefetch-playlist = \"yes\"",
+            "demuxer-thread = \"no\"",
+            "use-filedir-conf = \"yes\"",
+            "sub-demuxer = \"auto\"",
+            "audio-demuxer = \"auto\"",
+            "load-console = \"yes\"",
+            "osd-level = \"1\"",
+            "osd-msg1 = \"x\"",
+        ] {
             let file = format!("[engine.options]\n{own}\n");
             let err = resolve(&[layer("c", &file)], None, &no_themes()).unwrap_err();
             assert!(err.contains("owned by the player"), "{err}");
         }
-        let s = resolve(&[layer("c", "[engine.options]\nhwdec = \"no\"\n")], None, &no_themes()).unwrap();
+        let s = resolve(
+            &[layer("c", "[engine.options]\nhwdec = \"no\"\nprofile = \"fast\"\n")],
+            None,
+            &no_themes(),
+        )
+        .unwrap();
         assert_eq!(s.engine.options["hwdec"], "no");
     }
 
@@ -1373,6 +1418,24 @@ mod tests {
         save(Some(&shared), "ui.glyphs", Some("ascii".into())).unwrap();
         let mode = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o664, "the file keeps its mode");
+
+        // One the player makes may hold what others should not read, and a
+        // plain name stands for a file right here.
+        let own = PathBuf::from(format!("kinetty-test-{}.toml", std::process::id()));
+        let saved = save(Some(&own), "ui.glyphs", Some("ascii".into()));
+        let mode = std::fs::metadata(&own).map(|m| m.permissions().mode() & 0o777);
+        let _ = std::fs::remove_file(&own);
+        assert_eq!((saved, mode.unwrap()), (Ok(()), 0o600));
+
+        // What an editor saves in between stays.
+        let edited = || std::fs::write(&shared, "# mine\n[ui]\n").unwrap();
+        assert_eq!(
+            save_once(Some(&shared), "ui.glyphs", Some("ascii".into()), edited),
+            Ok(false)
+        );
+        save(Some(&shared), "ui.glyphs", Some("ascii".into())).unwrap();
+        let text = std::fs::read_to_string(&shared).unwrap();
+        assert!(text.contains("# mine") && text.contains("ascii"), "{text}");
 
         let broken = dir.join("broken.toml");
         std::fs::write(&broken, "[ui]\nglyphs = \n").unwrap();

@@ -345,6 +345,9 @@ fn translate(which: Watched, value: PropValue) -> Option<Prop> {
 pub fn base_options() -> Vec<(String, String)> {
     [
         ("config", "no"),
+        ("use-filedir-conf", "no"),
+        ("player-operation-mode", "cplayer"),
+        ("force-window", "no"),
         ("load-scripts", "no"),
         ("load-auto-profiles", "no"),
         ("load-commands", "no"),
@@ -382,6 +385,13 @@ pub fn base_options() -> Vec<(String, String)> {
     .iter()
     .map(|(a, b)| (a.to_string(), b.to_string()))
     .collect()
+}
+
+/// Those among them that no profile of mpv may change. They are set once more
+/// after the viewer's own.
+pub fn owned_options() -> impl Iterator<Item = (String, String)> {
+    let owned = |name: &str| crate::config::engine_option_conflict(name).is_some();
+    base_options().into_iter().filter(move |(name, _)| owned(name))
 }
 
 pub struct Engine {
@@ -616,6 +626,17 @@ fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, mut gate: Gate, st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_profile_of_mpv_takes_what_the_player_owns() {
+        let mut options = base_options();
+        options.push(("profile".into(), "pseudo-gui".into()));
+        options.extend(owned_options());
+        let mpv = Mpv::new(&options).unwrap();
+        for (name, value) in owned_options() {
+            assert_eq!(mpv.property(&name).as_deref(), Some(&*value), "{name}");
+        }
+    }
 
     #[test]
     fn unload_does_not_clear_the_session_clock() {

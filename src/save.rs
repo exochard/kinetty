@@ -227,8 +227,13 @@ impl Saving {
             std::thread::Builder::new().name("save".into()).spawn(move || {
                 let saved = make(&part, &order).and_then(|()| {
                     order.wanted()?;
-                    let size = fs::metadata(&part).map_err(|e| said(&e))?.len();
+                    // A name must not outlive what it stands for when the power goes.
+                    let whole = fs::File::open(&part).and_then(|f| f.sync_all().and_then(|()| f.metadata()));
+                    let size = whole.map_err(|e| said(&e))?.len();
                     place(&part, &file, over).map_err(|e| said(&e))?;
+                    let folder = file.parent().filter(|f| !f.as_os_str().is_empty());
+                    // Not every file system can, and the file is there.
+                    let _ = fs::File::open(folder.unwrap_or(Path::new("."))).and_then(|f| f.sync_all());
                     Ok(size)
                 });
                 if saved.is_err() {
@@ -298,8 +303,17 @@ fn place(part: &Path, file: &Path, over: bool) -> std::io::Result<()> {
             Err(ErrorKind::AlreadyExists.into())
         }
         // Not every file system has second names.
-        Err(_) => fs::rename(part, file),
+        Err(_) => claimed(part, file),
     }
+}
+
+/// Take the name with an empty file, which fails when there is one, and put
+/// the finished file in its place.
+fn claimed(part: &Path, file: &Path) -> std::io::Result<()> {
+    drop(fs::OpenOptions::new().write(true).create_new(true).open(file)?);
+    fs::rename(part, file).inspect_err(|_| {
+        let _ = fs::remove_file(file);
+    })
 }
 
 /// Rename unless there is a file of that name. False where the file system has
@@ -316,9 +330,9 @@ fn renamed(part: &Path, file: &Path) -> std::io::Result<bool> {
         return Ok(true);
     }
     let e = std::io::Error::last_os_error();
-    match e.kind() {
-        ErrorKind::AlreadyExists => Err(e),
-        _ => Ok(false),
+    match e.raw_os_error() {
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => Ok(false),
+        _ => Err(e),
     }
 }
 
@@ -370,6 +384,27 @@ mod tests {
         assert!(shown(Path::new("x.png"), 400).ends_with("/x.png"));
         let long = shown(&Path::new("/tmp").join("folder/".repeat(9)).join("x.png"), 40);
         assert!(long.starts_with('…') && long.ends_with("/folder/x.png"), "{long}");
+    }
+
+    #[test]
+    fn a_name_that_is_taken_stays_whatever_the_file_system_can_do() {
+        let dir = std::env::temp_dir().join(format!("kinetty-taken-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (part, file) = (dir.join("part"), dir.join("file"));
+        for put in [claimed, |part: &Path, file: &Path| place(part, file, false)] {
+            fs::write(&part, "new").unwrap();
+            fs::write(&file, "old").unwrap();
+            assert_eq!(put(&part, &file).unwrap_err().kind(), ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+            fs::remove_file(&file).unwrap();
+            put(&part, &file).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+            assert!(!part.exists());
+            // No empty file stays when there is nothing to put there.
+            fs::remove_file(&file).unwrap();
+            assert!(put(&part, &file).is_err() && !file.exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
