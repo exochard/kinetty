@@ -345,10 +345,11 @@ fn encode(job: &Job, part: &Path, order: &Order, news: &mut impl FnMut()) -> Res
             return Err(e);
         }
     };
+    let length = job.ends[1] - job.ends[0];
     match playing_time(part) {
-        // A server that goes away looks like the end of the film, but for what
-        // its reader says.
-        Ok(Some(time)) if broken && time < job.ends[1] - job.ends[0] - 1.0 => Err("the server broke off".into()),
+        // A server that goes away looks like the end of the film. A film may
+        // have few pictures too, so a short clip alone says nothing.
+        Ok(Some(shortest)) if broken && shortest < length - 1.0 => Err("the server broke off".into()),
         Ok(Some(_)) => Ok(Sound::Written),
         Ok(None) => Err(why.unwrap_or("the encoder wrote no picture".into())),
         Err(e) => Err(e.to_string()),
@@ -377,6 +378,8 @@ fn run(mpv: &Mpv, job: &Job, order: &Order, news: &mut impl FnMut()) -> Result<O
     mpv.command(&["loadfile", &job.source]).map_err(failed)?;
     let mut why: Option<String> = None;
     let mut broken = false;
+    // How far the film was read, in seconds and as a share of its bytes.
+    let mut read = [None::<f64>; 2];
     // When it last came further, once the film is open.
     let mut moved: Option<(Instant, [Option<String>; 2])> = None;
     loop {
@@ -405,13 +408,26 @@ fn run(mpv: &Mpv, job: &Job, order: &Order, news: &mut impl FnMut()) -> Result<O
                 broken |= far && READERS.contains(&prefix.as_str());
                 why.get_or_insert_with(|| text.trim_end().trim_end_matches('.').to_owned());
             }
-            Event::EndFile(EndReason::Eof, _) => return Ok(Some((why, broken))),
+            Event::EndFile(EndReason::Eof, _) => {
+                // Not every FFmpeg says that the server went away. The index a
+                // film may end with is far less than a tenth of it.
+                let early = matches!(read, [Some(time), Some(share)] if time < job.ends[1] - 1.0 && share < 0.9);
+                return Ok(Some((why, broken || far && early)));
+            }
             Event::EndFile(EndReason::Redirect, _) => {}
             Event::EndFile(EndReason::Error(e) | EndReason::NotOpened(e), _) => return Err(why.unwrap_or(e)),
             Event::EndFile(..) | Event::Shutdown => return Err(why.unwrap_or("mpv stopped".into())),
             _ => {}
         }
         let now = ["time-pos", "demuxer-cache-time"].map(|name| mpv.property(name));
+        if far {
+            let number = |name| mpv.property(name).and_then(|n| n.parse::<f64>().ok());
+            let share = number("stream-pos")
+                .zip(number("file-size"))
+                .map(|(at, size)| at / size);
+            let time = now[1].as_ref().and_then(|t| t.parse().ok());
+            read = [time.or(read[0]), share.or(read[1])];
+        }
         let at = now[0].as_ref().and_then(|t| t.parse::<f64>().ok());
         if let Some((since, last)) = &mut moved {
             if *last != now {

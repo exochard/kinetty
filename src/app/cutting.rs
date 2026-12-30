@@ -305,13 +305,19 @@ impl App {
             .map(|(name, value)| (name, self.option_or_default(name, value)))
             .collect();
         for name in ["sub-delay", "secondary-sub-delay"] {
-            now.extend(read(name).map(|value| (name, value)));
+            let asked = self.asked("sub-delay").map(|v| format!("{v:.3}"));
+            now.extend(asked.or_else(|| read(name)).map(|value| (name, value)));
         }
         let mut files = Vec::new();
         for slot in [Slot::Audio, Slot::Subtitles, Slot::Second] {
             let name = slot.property();
             let shown = clip.captions || slot == Slot::Audio;
-            let id = read(name).filter(|id| shown && id.parse::<i64>().is_ok());
+            // What a key has just asked for, mpv may not have taken yet.
+            let id = match self.asked(name) {
+                Some(id) => Some((id as i64).to_string()).filter(|id| id != "0"),
+                None => read(name).filter(|id| id.parse::<i64>().is_ok()),
+            };
+            let id = id.filter(|_| shown);
             // What yt-dlp names has another address each time.
             let page = rules.again.as_ref().is_some_and(|again| again.page);
             if let Some(file) = id.as_ref().filter(|_| !page).and_then(|id| self.track_file(slot, id)) {
