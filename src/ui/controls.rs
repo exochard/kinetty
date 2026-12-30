@@ -177,6 +177,16 @@ fn differs(app: &App, g: &Glyph) -> Vec<(String, Role, Option<Hit>)> {
         let text = own(g, format!("loop {}–{end}", clock(start)));
         out.push((text, Role::Accent, Some(Hit::Button(ActionId::Loop))));
     }
+    if let Some(text) = app.saving_badge() {
+        out.push((text, Role::Accent, None));
+    }
+    if app.subtitles_hidden() && app.clip_slot().is_some() {
+        out.push((
+            "subs hidden".into(),
+            Role::Accent,
+            Some(Hit::Button(ActionId::HideSubs)),
+        ));
+    }
     if app.media.mute {
         out.push(("muted".into(), Role::Accent, Some(Hit::Button(ActionId::Mute))));
     } else if (app.volume() - 100.0).abs() > 0.5 {
@@ -462,7 +472,7 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, c: Plac
                 let some = !names.is_empty() && room > more + 6;
                 let left = if some { room - more } else { room };
                 hint.push((fit(&own(g, text), left, g.ell), Role::Muted));
-                hint.extend(tab.into_iter().filter(|_| some));
+                hint.extend(tab.iter().filter(|_| some).cloned());
             }
             Err(e) => {
                 let found = crate::command::complete(&ed.text);

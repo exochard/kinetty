@@ -101,6 +101,8 @@ pub struct Media {
     pub mute: bool,
     pub speed: f64,
     pub sub_delay: f64,
+    /// Subtitles are kept off the picture, whichever are chosen.
+    pub subs_hidden: bool,
     pub chapter: Option<usize>,
     pub chapters: Vec<Chapter>,
     pub tracks: Vec<Track>,
@@ -394,8 +396,6 @@ pub struct App {
     /// Pictures and clips on their way to a file, and what was last said of it.
     saving: Vec<Saving>,
     saving_said: Option<String>,
-    /// One is done and others are not: their message comes back.
-    saving_next: bool,
     /// The player ends once they are there, or at once.
     /// Has whether the film stood still before.
     leaving: Option<bool>,
@@ -563,7 +563,6 @@ impl App {
             captions_asked: Vec::new(),
             saving: Vec::new(),
             saving_said: None,
-            saving_next: false,
             leaving: None,
             likely: RefCell::default(),
             hurried: false,
@@ -742,7 +741,7 @@ impl App {
             }
             if let Some((how, _)) = &self.end {
                 let cut = matches!(how, EndKind::Error | EndKind::Cancelled);
-                if cut || self.hurried || self.saving.is_empty() {
+                if cut || self.hurried || self.wanted_files().next().is_none() {
                     break;
                 }
                 self.wait_for_files();
@@ -779,7 +778,7 @@ impl App {
         while let Some(i) = self.saving.iter().position(Saving::done) {
             ended = true;
             let picture = self.saving.remove(i);
-            let name = picture.name.clone();
+            let (name, stopped) = (picture.name.clone(), picture.given_up());
             match picture.end() {
                 Ok(size) => {
                     self.say(Tone::Info, format!("Saved {name}  {:.1} MB", size as f64 / 1e6));
@@ -788,6 +787,7 @@ impl App {
                         m.until = now + Duration::from_secs(ERROR_SECS);
                     }
                 }
+                Err(_) if stopped => self.say(Tone::Info, format!("Stopped saving {name}")),
                 Err(e) => self.say(Tone::Error, format!("Not saved: {name}: {e}")),
             }
             dirty = true;
@@ -796,18 +796,7 @@ impl App {
         if ended {
             *self.likely.borrow_mut() = None;
         }
-        // The rest of them are still to come.
-        if ended && !self.saving.is_empty() {
-            self.saving_next = true;
-        }
-        if self.saving_next && (self.leaving.is_some() || self.ui.message.is_none()) {
-            self.saving_next = false;
-            if !self.saving.is_empty() {
-                self.say_saving();
-                dirty = true;
-            }
-        }
-        dirty |= self.follow_saving();
+        dirty |= self.follow_saving(ended);
         let long = Duration::from_secs(1);
         let still = self.media.seeking.is_none();
         // Of two seeks that mpv made one of, the second hears of no landing.
@@ -958,7 +947,7 @@ impl App {
                 outcome: self.outcome(),
                 store: self.ctx.store.clone().map(|store| (store, self.nav.marks.clone())),
                 news: Vec::new(),
-                unsaved: self.saving.iter().map(|p| p.whole.clone()).collect(),
+                unsaved: self.wanted_files().map(|p| p.whole.clone()).collect(),
                 parts: self.saving.iter().map(|p| p.part.clone()).collect(),
             };
             *self.last.lock().unwrap_or_else(|e| e.into_inner()) = last;

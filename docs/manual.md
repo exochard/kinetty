@@ -25,9 +25,11 @@ Every key, command and setting. The [README](../README.md) covers building from 
 | ' then a–z | jump to a saved mark |
 | v | set loop start, set end, clear loop |
 | c | [cut a clip](#cut-a-clip) and save it as MP4 |
+| w | save the picture as PNG, as `:w` does |
 | , . | step one frame backward or forward |
 | e | playlist or episode list |
 | a s S | next audio track, next subtitles, next second subtitles |
+| V | hide the subtitles, or show them again |
 | z x | subtitle delay |
 | u | undo a subtitle delay change |
 | [ ] | previous or next chapter |
@@ -90,7 +92,11 @@ A sign moves relative to the playhead. A clock time or percentage picks a positi
 
 `:sub2` shows a second track of subtitles at the top of the picture. It takes the same words as `:sub`: a language, a track number, `next` or `off`. A language can be written with two letters or three, so `ja` and `jpn` pick the same track. The track panel has a row for it. A track shows in one place at a time, so picking it with `:sub` frees the top.
 
+`V` takes both off the picture and leaves them chosen: `D`, `/` and `r` still know the lines, and `subs hidden` stands at the end of the row under the timeline. Another `V` brings them back, and so does picking a track.
+
 `:w` saves the frame as a PNG at the size of the film, with the subtitles that are on it. Without a name, the file goes to the folder you started in and is called after the film and the time, as in `film-00.12.34.567.png`. A folder with a `/` at the end gets the same name. A file that exists stays as it is unless you write `:w!`. Quitting waits for a picture or a clip on its way: the film stands still, a second `q` leaves without the file, and Esc goes back to the film.
+
+The key for it, `w`, is called `screenshot` in `[keys.playback]`.
 
 Use `:ls` to browse files in playback order, including directories and playlists
 opened by mpv. Press `j` or `k` to select an item and Enter to play it. Move
@@ -115,13 +121,14 @@ Press `c` and the film gives way to the first and last pictures of a clip, side 
 | Tab, Shift-Tab, j k, ↓ ↑ | choose the other end |
 | Space | play the clip, or stop |
 | s | subtitles in the clip or not |
+| y, Y | copy the time of the chosen end, or both times |
 | Enter | save |
 | ! | save, and replace a file of that name |
 | Esc | back to the film, where it was |
 
 A click on a picture chooses that end, and the strip takes a click or a drag. The clip begins as the loop you set with `v`. Without a loop it is the line being spoken, and in a silence the next five seconds. The first frame is in the clip; the time of the end is where the film would go on, so a clip from 1:00 to 1:05 lasts five seconds.
 
-Enter saves an MP4 with H.264 video at the film's own size and AAC sound, in the audio track you hear and with the subtitles you see, first and second, drawn into the picture. A sound delay you have set is kept. The film goes on meanwhile and the row under the timeline counts up. The file is named after the film and both times, as in `film-00.03.28.750-00.03.34.667.mp4`, in the folder you started in. `:clip NAME` opens the view with a name or a folder of your own, and `:clip! NAME` may replace a file, as `!` does in the view. Quitting waits for a clip on its way; a second `q` leaves without it, and no half of it stays behind.
+Enter saves an MP4 with H.264 video at the film's own size and AAC sound, in the audio track you hear and with the subtitles you see, first and second, drawn into the picture. A sound delay you have set is kept. The film goes on meanwhile and the row under the timeline counts up. When something else has to be said there, `saving 40%` stands at its end until the count is back. `:cancel` stops the file you began last and leaves nothing of it. The file is named after the film and both times, as in `film-00.03.28.750-00.03.34.667.mp4`, in the folder you started in. `:clip NAME` opens the view with a name or a folder of your own, and `:clip! NAME` may replace a file, as `!` does in the view. Quitting waits for a clip on its way; a second `q` leaves without it, and no half of it stays behind.
 
 A clip needs a film with a length that can seek, and a window of at least 40 columns and 12 rows. Music with a cover has no film to cut. An HDR film is saved as 10-bit H.264 in its own colours, which only an HDR player shows right.
 

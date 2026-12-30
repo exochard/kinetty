@@ -128,6 +128,8 @@ pub enum Command {
     Write(String, bool),
     /// Cut a clip: where it goes, and whether over a file.
     Clip(String, bool),
+    /// Stop saving what was begun last.
+    Cancel,
     Quit,
 }
 
@@ -296,6 +298,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         help: "Cut a clip and save it as MP4",
     },
     CommandSpec {
+        name: "cancel",
+        short: "can",
+        usage: "cancel",
+        help: "Stop saving a clip or a picture",
+    },
+    CommandSpec {
         name: "quit",
         short: "q",
         usage: "q",
@@ -447,6 +455,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "profile" => Ok(Command::Profile(need()?.to_string())),
         "write" => Ok(Command::Write(arg.to_string(), over)),
         "clip" => Ok(Command::Clip(arg.to_string(), over)),
+        "cancel" => want_none(Command::Cancel),
         "quit" | "q" => want_none(Command::Quit),
         other => Err(format!("command not found: {other}")),
     }

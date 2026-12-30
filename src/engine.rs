@@ -28,6 +28,7 @@ enum Watched {
     Mute,
     Speed,
     SubDelay,
+    SubsShown,
     AudioDelay,
     Chapter,
     Chapters,
@@ -43,7 +44,7 @@ enum Watched {
     Path,
 }
 
-const WATCHED: [(Watched, &str, PropKind); 23] = [
+const WATCHED: [(Watched, &str, PropKind); 24] = [
     (Watched::Pause, "pause", PropKind::Flag),
     (Watched::TimePos, "time-pos", PropKind::Double),
     (Watched::Duration, "duration", PropKind::Double),
@@ -54,6 +55,7 @@ const WATCHED: [(Watched, &str, PropKind); 23] = [
     (Watched::Mute, "mute", PropKind::Flag),
     (Watched::Speed, "speed", PropKind::Double),
     (Watched::SubDelay, "sub-delay", PropKind::Double),
+    (Watched::SubsShown, "sub-visibility", PropKind::Flag),
     (Watched::AudioDelay, "audio-delay", PropKind::Double),
     (Watched::Chapter, "chapter", PropKind::Double),
     (Watched::Chapters, "chapter-list", PropKind::Text),
@@ -258,6 +260,7 @@ pub enum Prop {
     Mute(bool),
     Speed(f64),
     SubDelay(f64),
+    SubsShown(bool),
     AudioDelay(f64),
     Chapter(Option<usize>),
     Chapters(Vec<Chapter>),
@@ -319,6 +322,7 @@ fn translate(which: Watched, value: PropValue) -> Option<Prop> {
         Watched::Mute => Prop::Mute(flag(&value)),
         Watched::Speed => Prop::Speed(double(&value)?),
         Watched::SubDelay => Prop::SubDelay(double(&value).unwrap_or(0.0)),
+        Watched::SubsShown => Prop::SubsShown(flag(&value)),
         Watched::AudioDelay => Prop::AudioDelay(double(&value).unwrap_or(0.0)),
         Watched::Chapter => Prop::Chapter(double(&value).filter(|c| *c >= 0.0).map(|c| c as usize)),
         Watched::Chapters => {

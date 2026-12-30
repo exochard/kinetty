@@ -7,6 +7,7 @@ use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
 use super::keys::key_name;
 use super::run::player_options;
+use super::tracks::CAPTIONS;
 use super::{App, AppEvent, Io, Tone};
 use crate::actions::ActionId;
 use crate::clip::{Before, Clip, Drawn, Job, Window};
@@ -18,9 +19,6 @@ use crate::save::{Kind, Saving};
 use crate::thumbs::{Ask, Thumb, Thumbnailer, What};
 use crate::timeline::Motion;
 use crate::ui::{self, Hit};
-
-/// What shows captions, and those at the top.
-const CAPTIONS: [&str; 2] = ["sub-visibility", "secondary-sub-visibility"];
 
 impl App {
     /// Cut the loop that is set, the line that is spoken, or a few seconds
@@ -53,12 +51,15 @@ impl App {
             time: here,
             at: time,
             moved: false,
-            captions: CAPTIONS.map(|name| read(name).unwrap_or_else(|| "yes".into())),
+            captions: CAPTIONS.map(|name| match self.asked(name) {
+                Some(shown) => if shown == 0.0 { "no" } else { "yes" }.into(),
+                None => read(name).unwrap_or_else(|| "yes".into()),
+            }),
         };
         let mut clip = Clip::new(ends, frame, film, before);
         clip.typed = (typed, over);
         clip.chosen = looped.is_some();
-        clip.captions = self.clip_slot().is_some();
+        clip.captions = self.clip_slot().is_some() && !self.subtitles_hidden();
         self.ui.clip = Some(clip);
         self.set_prop("pause", "yes".into());
         // The lines under the pictures come when they are read.
@@ -223,6 +224,18 @@ impl App {
             "space" => self.play_clip(!playing),
             "s" if self.clip_slot().is_none() => self.say(Tone::Info, "No subtitles selected"),
             "s" => self.cut(|c| c.captions = !c.captions),
+            "y" | "Y" => {
+                use crate::timeline::timestamp;
+                let ends = self.ui.clip.as_ref().map(|c| (c.ends.map(timestamp), c.end));
+                if let Some((times, end)) = ends {
+                    let value = if name == "y" {
+                        times[end].clone()
+                    } else {
+                        times.join(" ")
+                    };
+                    self.copy(&value, io);
+                }
+            }
             "enter" | "!" => {
                 let over = self.ui.clip.as_ref().is_some_and(|clip| clip.typed.1);
                 if let Some(clip) = self.ui.clip.as_mut().filter(|_| name == "!") {
@@ -528,47 +541,6 @@ impl App {
             }
             _ => return false,
         }
-        true
-    }
-
-    /// What is on its way to a file, and how far it is.
-    fn saving_text(&self) -> String {
-        let names = self.saving.iter().map(|saving| match saving.percent() {
-            Some(percent) => format!("{percent}%  {}", saving.file_name()),
-            None => saving.file_name().into(),
-        });
-        let names = names.collect::<Vec<_>>().join(", ");
-        let leave = match self.leaving {
-            None => "",
-            Some(_) if self.can_stay() => "; q leaves without it, Esc stays",
-            Some(_) => "; q leaves without it",
-        };
-        format!("Saving {names}{leave}")
-    }
-
-    pub(super) fn say_saving(&mut self) {
-        let text = self.saving_text();
-        self.say_on(text.clone());
-        self.saving_said = Some(text);
-    }
-
-    /// Bring the message up to date, unless another took its place.
-    pub(super) fn follow_saving(&mut self) -> bool {
-        let Some(said) = self.saving_said.as_ref().filter(|_| !self.saving.is_empty()) else {
-            return false;
-        };
-        let Some(message) = self.ui.message.as_mut().filter(|m| m.text == *said) else {
-            return false;
-        };
-        let text = message.text.clone();
-        let now = self.saving_text();
-        if text == now {
-            return false;
-        }
-        if let Some(message) = &mut self.ui.message {
-            message.text = now.clone();
-        }
-        self.saving_said = Some(now);
         true
     }
 }

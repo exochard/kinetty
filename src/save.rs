@@ -15,6 +15,9 @@ use crate::text::{clean, clock_name, fit_end, from_home, to_path};
 
 const CLOSED: &str = "the player was closed";
 
+/// Why nobody waits for a file any more.
+const STOPPED: &str = "stopped";
+
 /// What is written, each in one format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -145,7 +148,7 @@ pub struct Order {
 impl Order {
     pub fn wanted(&self) -> Result<(), String> {
         match self.given_up.load(Ordering::SeqCst) {
-            true => Err(CLOSED.to_owned()),
+            true => Err(STOPPED.to_owned()),
             false => Ok(()),
         }
     }
@@ -274,11 +277,15 @@ impl Saving {
         self.order.given_up.store(true, Ordering::SeqCst);
     }
 
+    pub fn given_up(&self) -> bool {
+        self.order.wanted().is_err()
+    }
+
     /// Wait for the end of it: how many bytes the file has, or why there is
     /// none. One given up before it came to its file is over at once.
     pub fn end(self) -> Result<u64, String> {
         if self.order.wanted().is_err() && !self.order.writes.load(Ordering::SeqCst) {
-            return Err(CLOSED.into());
+            return Err(STOPPED.into());
         }
         self.thread.join().unwrap_or_else(|_| Err("internal error".into()))
     }
@@ -432,7 +439,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(saving.end()));
         let ended = rx.recv_timeout(std::time::Duration::from_secs(5));
-        assert_eq!(ended, Ok(Err(CLOSED.into())));
+        assert_eq!(ended, Ok(Err(STOPPED.into())));
     }
 
     #[test]

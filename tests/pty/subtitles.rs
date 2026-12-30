@@ -574,3 +574,74 @@ fn rapid_subtitle_corrections_survive_immediate_quit() {
     let out: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
     assert_eq!(out["sub_delay"], -1.5);
 }
+
+#[test]
+fn hidden_subtitles_stay_chosen() {
+    let dir = scratch("hidden-subs");
+    let film = dir.join("film.mkv");
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:size=320x180:rate=25:duration=30",
+            "-c:v",
+            "ffv1",
+        ],
+        &film,
+    );
+    for (lang, said) in [("de", "IIIIIIIIIIII"), ("en", "MMMMMMMMMMMM")] {
+        let cue = format!("1\n00:00:00,000 --> 00:00:29,000\n{said}\n");
+        std::fs::write(dir.join(format!("film.{lang}.srt")), cue).unwrap();
+    }
+    let mut t = paused("hidden-subs-tty", &["--start", "5", film.to_str().unwrap()], 160, 45);
+    // How much of a saved picture is white.
+    let white = |t: &mut Term, name: &str| {
+        let file = dir.join(name);
+        let saved = std::fs::read_to_string(&t.trace).unwrap().matches("say Saved").count();
+        t.send(format!(":w {}\r", file.display()).as_bytes());
+        wait_for_trace(&t.trace, "say Saved", saved + 1);
+        let raw = dir.join("raw");
+        ffmpeg(
+            &["-i", file.to_str().unwrap(), "-vf", "format=gray", "-f", "rawvideo"],
+            &raw,
+        );
+        std::fs::read(raw).unwrap().iter().filter(|p| **p > 120).count()
+    };
+    let shows = |t: &Term, what: &str, there: bool| {
+        t.see(what, |s| s.iter().any(|r| r.contains(what)) == there);
+    };
+    t.send(b":sub off\rV");
+    t.sees("No subtitles selected");
+    t.send(b":sub en\r:sub2 de\r");
+    shows(&t, "subs en+de", true);
+    let both = white(&mut t, "both.png");
+    assert!(both > 50, "{both}");
+    t.send(b"V");
+    t.sees("Subtitles hidden");
+    shows(&t, "subs hidden", true);
+    shows(&t, "subs en+de", true);
+    assert_eq!(white(&mut t, "none.png"), 0);
+    // What is said there is still known, and a clip starts without it.
+    t.send(b"c");
+    t.see("the clip without them", |s| {
+        s.iter().any(|r| r.contains("Esc back") && r.contains("subs off"))
+    });
+    t.escape();
+    t.sees("PAUSE");
+    // Twice at once is as before.
+    t.send(b"VV");
+    assert_eq!(white(&mut t, "twice.png"), 0);
+    t.send(b"V");
+    shows(&t, "subs hidden", false);
+    let again = white(&mut t, "again.png");
+    assert!(again.abs_diff(both) < both / 5, "{again} {both}");
+    // Whoever picks subtitles wants to see them.
+    t.send(b"V");
+    shows(&t, "subs hidden", true);
+    t.send(b":sub de\r");
+    shows(&t, "subs hidden", false);
+    assert!(white(&mut t, "picked.png") > 20);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+}

@@ -23,6 +23,7 @@ pub enum ActionId {
     CycleAudio,
     CycleSub,
     CycleSecond,
+    HideSubs,
     Replay,
     SubDelayDown,
     SubDelayUp,
@@ -51,6 +52,7 @@ pub enum ActionId {
     Jump,
     Loop,
     Clip,
+    Screenshot,
     Frame,
     BackFrame,
     Episodes,
@@ -212,6 +214,12 @@ pub const ACTIONS: &[Spec] = &[
         keys: &["S"],
     },
     Spec {
+        id: ActionId::HideSubs,
+        name: "hide-subs",
+        help: "Hide or show subtitles",
+        keys: &["V"],
+    },
+    Spec {
         id: ActionId::SubDelayDown,
         name: "sub-delay-down",
         help: "Subtitles earlier",
@@ -282,6 +290,12 @@ pub const ACTIONS: &[Spec] = &[
         name: "clip",
         help: "Cut a clip",
         keys: &["c"],
+    },
+    Spec {
+        id: ActionId::Screenshot,
+        name: "screenshot",
+        help: "Save the picture",
+        keys: &["w"],
     },
     Spec {
         id: ActionId::CopyTime,
@@ -396,10 +410,10 @@ impl ActionId {
             | SeekBackLong | SeekForwardLong | Frame | BackFrame | Precision | SpeedDown | SpeedUp | SpeedReset => {
                 "Playback"
             }
-            VolumeUp | VolumeDown | Mute | CycleAudio | CycleSub | CycleSecond | SubDelayDown | SubDelayUp
-            | UndoDelay => "Sound and subtitles",
+            VolumeUp | VolumeDown | Mute | CycleAudio | CycleSub | CycleSecond | HideSubs | SubDelayDown
+            | SubDelayUp | UndoDelay => "Sound and subtitles",
             Dialogue | Search | MatchNext | MatchPrev | Replay => "Dialogue",
-            Mark | Jump | Loop | Clip | CopyTime | CopyRange => "Marks and loops",
+            Mark | Jump | Loop | Clip | Screenshot | CopyTime | CopyRange => "Marks and loops",
             ChapterPrev | ChapterNext | Previous | Next | Skip | Episodes => "Chapters and playlist",
             Tracks | Settings | Stats | Help | Command | Repeat | FullTerminal | Back | Quit => "Panels and window",
         }

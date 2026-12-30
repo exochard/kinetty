@@ -3,7 +3,9 @@
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use super::harness::{PATIENCE, Term, args, brightness, clip, ffmpeg, mp4s, paused, scratch, termios, wait_for_trace};
+use super::harness::{
+    PATIENCE, SHELL_JOB, Term, args, brightness, clip, ffmpeg, mp4s, paused, scratch, termios, wait_for_trace,
+};
 
 #[test]
 fn the_picture_on_the_screen_is_saved_and_replaced_only_when_asked() {
@@ -210,6 +212,124 @@ fn a_picture_is_saved_once_its_folder_is_there() {
     t.send(save.as_bytes());
     wait_for_trace(&t.trace, "say Saved", 1);
     assert!(dir.join("later/one.png").exists());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+}
+
+/// A film that takes long to cut, played with a folder to save in.
+fn long_film(dir: &std::path::Path) -> std::path::PathBuf {
+    let (film, part) = (dir.join("long.mkv"), dir.join("part.mkv"));
+    let noise = "testsrc2=size=1280x720:rate=25:duration=40";
+    ffmpeg(&["-f", "lavfi", "-i", noise, "-c:v", "mpeg4", "-q:v", "3"], &part);
+    let whole = ["-stream_loop", "7", "-i", part.to_str().unwrap(), "-c", "copy"];
+    ffmpeg(&whole, &film);
+    std::fs::remove_file(part).unwrap();
+    film
+}
+
+#[test]
+fn a_clip_on_its_way_stays_in_sight_until_it_is_cancelled() {
+    let dir = scratch("clip-cancel");
+    let film = long_film(&dir);
+    let trace = dir.join("trace");
+    let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
+    let mut t = Term::spawn("cancel", true, &args(&[film.to_str().unwrap()]), Stdio::null(), &env);
+    assert!(t.playing());
+    t.send(b":cancel\r");
+    wait_for_trace(&trace, "say nothing is being saved", 1);
+    t.send(b" :0\rv:319\rv");
+    for name in ["one", "two"] {
+        t.send(format!(":clip {}/{name}\r\r", dir.display()).as_bytes());
+    }
+    let foot = |t: &Term, what: &str, wants: &dyn Fn(&str) -> bool| {
+        t.see(what, |s| s.iter().any(|r| wants(r)));
+    };
+    foot(&t, "how to stop it", &|r| {
+        r.contains("one.mp4") && r.contains("two.mp4") && r.contains(":cancel stops it")
+    });
+    // Another message takes its place, and it comes back after that.
+    t.send(b"y");
+    foot(&t, "both", &|r| r.contains("Copy requested") && r.contains("saving "));
+    foot(&t, "the message again", &|r| {
+        r.contains("Saving ") && r.contains("one.mp4")
+    });
+    // The view of the next clip keeps its keys, with the badge beside them.
+    t.send(b"c");
+    foot(&t, "the keys and the badge", &|r| {
+        r.contains("Esc back") && r.contains("saving ")
+    });
+    t.escape();
+    // The one begun last goes first, and says so beforehand.
+    t.send(b":cancel");
+    foot(&t, "which one", &|r| r.contains("stop saving two.mp4"));
+    t.send(b"\r");
+    wait_for_trace(&trace, "say Stopped saving", 1);
+    foot(&t, "the other one", &|r| {
+        r.contains("Saving ") && r.contains("one.mp4") && !r.contains("two.mp4")
+    });
+    t.send(b":cancel\r");
+    wait_for_trace(&trace, "say Stopped saving", 2);
+    let left = || {
+        std::fs::read_dir(&*dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+    };
+    assert!(
+        !left().any(|n| n.ends_with(".mp4") || n.ends_with(".part")),
+        "{:?}",
+        left().collect::<Vec<_>>()
+    );
+    // Nothing is left to wait for, or to complain of.
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+    assert_eq!(t.stderr(), "");
+}
+
+#[test]
+fn leaving_right_after_a_cancel_waits_for_nothing() {
+    let dir = scratch("cancel-leave");
+    let film = long_film(&dir);
+    let trace = dir.join("trace");
+    let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
+    let mut t = Term::spawn("cancel-q", true, &args(&[film.to_str().unwrap()]), Stdio::null(), &env);
+    assert!(t.playing());
+    t.send(format!(" :0\rv:319\rv:clip {}/one\r\r", dir.display()).as_bytes());
+    wait_for_trace(&trace, "say Saving", 1);
+    t.send(b":cancel\rq");
+    assert_eq!(t.wait_exit(), Some(0));
+    assert_eq!(t.stderr(), "");
+    assert!(mp4s(&dir).is_empty());
+}
+
+#[test]
+fn a_key_saves_the_picture() {
+    let dir = scratch("key-save");
+    let config = dir.join("keys.toml");
+    std::fs::write(&config, "[keys.playback]\nf5 = \"screenshot\"\n").unwrap();
+    let here = dir.join("here");
+    std::fs::create_dir(&here).unwrap();
+    // It goes where the player was started.
+    let shell = format!("cd '{}' && exec \"$0\" \"$@\"", here.display());
+    let all = args(&["--config", config.to_str().unwrap(), "--start", "10"]);
+    let all = [all, vec![Box::leak(clip(30).into_boxed_str())]].concat();
+    let mut t = Term::spawn("key-save-tty", true, &all, Stdio::null(), &[(SHELL_JOB, &shell)]);
+    assert!(t.playing());
+    t.send(b" ");
+    t.sees("PAUSE");
+    t.send(b"w");
+    wait_for_trace(&t.trace, "say Saved", 1);
+    t.send(b"w");
+    wait_for_trace(&t.trace, "say Not saved: ", 1);
+    t.send(b"l");
+    t.sees("PAUSE  0:15");
+    t.send(b"\x1b[15~");
+    wait_for_trace(&t.trace, "say Saved", 2);
+    let names = std::fs::read_dir(&here).unwrap().map(|e| e.unwrap().path());
+    let names: Vec<_> = names.collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    for name in names {
+        assert_eq!(&std::fs::read(&name).unwrap()[1..4], b"PNG", "{name:?}");
+    }
     t.send(b"q");
     assert_eq!(t.wait_exit(), Some(0));
 }

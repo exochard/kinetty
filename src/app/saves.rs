@@ -76,6 +76,88 @@ impl App {
         Ok(())
     }
 
+    /// Files on their way that nobody has stopped.
+    pub(super) fn wanted_files(&self) -> impl DoubleEndedIterator<Item = &Saving> {
+        self.saving.iter().filter(|saving| !saving.given_up())
+    }
+
+    /// The one `:cancel` stops: the last that was begun.
+    pub(super) fn to_cancel(&self) -> Option<&Saving> {
+        self.wanted_files().next_back()
+    }
+
+    /// Give up the file begun last. `tick` tells when nothing of it is left.
+    pub(super) fn cancel_saving(&mut self) {
+        if let Some(file) = self.to_cancel() {
+            file.give_up();
+            let text = format!("Stopping {}", file.file_name());
+            self.say_on(text);
+        }
+    }
+
+    /// How far the files are, in a word, unless the message says it.
+    pub fn saving_badge(&self) -> Option<String> {
+        let message = self.ui.message.as_ref().map(|m| &m.text);
+        if message.is_some() && message == self.saving_said.as_ref() {
+            return None;
+        }
+        // The one that has furthest to go.
+        let least = self.wanted_files().map(|f| f.percent().unwrap_or(0)).min()?;
+        Some(format!("saving {least}%"))
+    }
+
+    /// What is on its way to a file, and how far it is.
+    fn saving_text(&self) -> String {
+        let names = self.wanted_files().map(|saving| match saving.percent() {
+            Some(percent) => format!("{percent}%  {}", saving.file_name()),
+            None => saving.file_name().into(),
+        });
+        let names = names.collect::<Vec<_>>().join(", ");
+        // A picture is there before anybody could stop it.
+        let slow = self.wanted_files().any(|saving| saving.percent().is_some());
+        let leave = match self.leaving {
+            None if slow => "  :cancel stops it",
+            None => "",
+            Some(_) if self.can_stay() => "; q leaves without it, Esc stays",
+            Some(_) => "; q leaves without it",
+        };
+        format!("Saving {names}{leave}")
+    }
+
+    pub(super) fn say_saving(&mut self) {
+        let text = self.saving_text();
+        self.say_on(text.clone());
+        self.saving_said = Some(text);
+    }
+
+    /// Keep the message of the files up to date, and bring it back once another
+    /// that took its place is over. `ended` says that one of them is done.
+    pub(super) fn follow_saving(&mut self, ended: bool) -> bool {
+        if self.wanted_files().next().is_none() {
+            return false;
+        }
+        let ours = |m: &super::Message| Some(&m.text) == self.saving_said.as_ref();
+        let shown = self.ui.message.as_ref().is_some_and(ours);
+        if !shown {
+            // A row that shows keys keeps them; the badge is beside those.
+            let keys = self.ui.clip.is_some() || self.ui.precision.is_some() || self.ui.prompt.is_some();
+            let back = self.leaving.is_some() && ended || self.ui.message.is_none() && !keys;
+            if back {
+                self.say_saving();
+            }
+            return back;
+        }
+        let now = self.saving_text();
+        if self.saving_said.as_ref() == Some(&now) {
+            return false;
+        }
+        if let Some(message) = &mut self.ui.message {
+            message.text = now.clone();
+        }
+        self.saving_said = Some(now);
+        true
+    }
+
     /// Asked to leave with something still on its way.
     pub(super) fn wait_for_files(&mut self) {
         if self.leaving.is_none() {

@@ -49,10 +49,12 @@ In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip wi
 | `D` | list the dialogue |
 | `r` | hear the line again |
 | `S` | second subtitles, at the top |
+| `V` | hide or show subtitles |
 | `y` | copy the playback time |
 | `Ma` `'a` | set mark `a` (capital M), return to it |
 | `v` | loop a section |
 | `c` | cut a clip |
+| `w` | save the picture |
 | `e` | playlist |
 | `Ctrl-Z` | back to the shell; `fg` returns |
 | `?` | everything else |
@@ -87,7 +89,7 @@ This needs text subtitles: a local SRT, VTT or ASS file, or a track inside a loc
 
 <img src="docs/images/clip.webp" width="960" alt="The clip view with a scene from Sprite Fright: the first picture of the clip on the left and the last one on the right, each with its time and the line being spoken. Below them a strip of small pictures, bright inside the clip and dark outside, with the length of 3.750 seconds, and the keys.">
 
-`c` cuts a clip. It starts with the line being spoken, or with your loop, and shows the first and last frame side by side. Move an end by a frame with `h` and `l`, change to the other with `Tab`, and play the result with `Space`. Enter saves an MP4 with the subtitles in the picture; `s` leaves them out. The film goes on while the clip is written.
+`c` cuts a clip. It starts with the line being spoken, or with your loop, and shows the first and last frame side by side. Move an end by a frame with `h` and `l`, change to the other with `Tab`, and play the result with `Space`. Enter saves an MP4 with the subtitles in the picture; `s` leaves them out. The film goes on while the clip is written, and `:cancel` stops it.
 
 ## Pick up where you stopped
 

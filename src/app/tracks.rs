@@ -5,6 +5,9 @@ use crate::command::TrackPick;
 use crate::engine::{Slot, Track};
 use crate::text::language;
 
+/// What shows captions, and those at the top.
+pub(super) const CAPTIONS: [&str; 2] = ["sub-visibility", "secondary-sub-visibility"];
+
 impl App {
     /// The track in a slot, or the one asked for that mpv has yet to confirm.
     pub(super) fn chosen(&self, slot: Slot) -> Option<i64> {
@@ -51,7 +54,7 @@ impl App {
             .iter()
             .find(|t| t.kind == slot.kind() && Some(t.id) == next);
         let label = label.map_or("off".into(), Track::label);
-        self.set_track(slot, next);
+        self.choose_track(slot, next);
         self.say(Tone::Info, format!("{} {label}", slot.name()));
     }
 
@@ -86,8 +89,39 @@ impl App {
             return Ok(());
         }
         let id = self.find_track(slot, pick)?.map(|t| t.id);
-        self.set_track(slot, id);
+        self.choose_track(slot, id);
         Ok(())
+    }
+
+    /// The viewer picked a track. Whoever picks subtitles wants to see them.
+    fn choose_track(&mut self, slot: Slot, id: Option<i64>) {
+        self.set_track(slot, id);
+        if slot != Slot::Audio && id.is_some() && self.subtitles_hidden() {
+            self.show_subtitles(true);
+        }
+    }
+
+    /// Whether chosen subtitles are kept off the picture.
+    pub fn subtitles_hidden(&self) -> bool {
+        self.asked(CAPTIONS[0])
+            .map_or(self.media.subs_hidden, |shown| shown == 0.0)
+    }
+
+    fn show_subtitles(&mut self, show: bool) {
+        for name in CAPTIONS {
+            self.ask(name, f64::from(u8::from(show)), if show { "yes" } else { "no" });
+        }
+    }
+
+    /// Take the subtitles off the picture, or bring them back. The tracks stay
+    /// chosen, so the dialogue and the lines to play again stay as well.
+    pub(super) fn hide_subtitles(&mut self) {
+        if self.clip_slot().is_none() {
+            return self.say(Tone::Info, "No subtitles selected");
+        }
+        let hidden = self.subtitles_hidden();
+        self.show_subtitles(hidden);
+        self.say(Tone::Info, if hidden { "Subtitles shown" } else { "Subtitles hidden" });
     }
 
     pub fn subtitle_delay(&self) -> f64 {

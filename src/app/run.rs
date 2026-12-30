@@ -334,10 +334,13 @@ pub fn run(
     // slow that is.
     let (queue, setting) = ("the queue", "the last change of a setting");
     let pictures = std::mem::take(&mut app.saving);
+    // Nobody wants to hear of those they stopped themselves.
+    let stopped: Vec<bool> = pictures.iter().map(Saving::given_up).collect();
     pictures.iter().for_each(Saving::give_up);
     let mut unsaved: Vec<String> = app.ctx.store.iter().map(|_| queue.into()).collect();
     unsaved.extend((!app.unconfirmed.is_empty()).then(|| setting.into()));
-    unsaved.extend(pictures.iter().map(|p| p.whole.clone()));
+    let wanted = pictures.iter().zip(&stopped).filter(|(_, stopped)| !**stopped);
+    unsaved.extend(wanted.map(|(p, _)| p.whole.clone()));
     *last.lock().unwrap_or_else(|e| e.into_inner()) = Last {
         outcome: outcome.clone(),
         store: None,
@@ -377,9 +380,10 @@ pub fn run(
     }
     renderer.shutdown();
     // One that waited for the renderer has its answer now.
-    for picture in pictures {
+    for (picture, stopped) in pictures.into_iter().zip(stopped) {
         let name = picture.whole.clone();
-        settled(&name, picture.end().err().map(|_| format!("not saved: {name}")));
+        let lost = picture.end().err().filter(|_| !stopped);
+        settled(&name, lost.map(|_| format!("not saved: {name}")));
     }
     // The answers still to come are the player's, not the shell's.
     writer.settle(&tty);

@@ -248,6 +248,7 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
         "Tab other end",
         play,
         "s subtitles",
+        "y Y copy",
         "Enter save",
         "Esc back",
     ];
@@ -272,6 +273,10 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
     }
     let x = push(&mut l.items, r.x, r.y, hint_spans(&keys.join("  ")), None, true);
     let mut facts: Spans = Vec::new();
+    if let Some(text) = app.saving_badge() {
+        let gap = if chosen.is_some() { "   " } else { "" };
+        facts.push((format!("{text}{gap}"), Role::Accent));
+    }
     if let Some(track) = chosen {
         let name = if clip.captions {
             short_lang(track.id, &track.lang, &track.title, g.ell)

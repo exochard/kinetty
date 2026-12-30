@@ -29,6 +29,7 @@ impl App {
                 | ActionId::CycleAudio
                 | ActionId::CycleSub
                 | ActionId::CycleSecond
+                | ActionId::HideSubs
                 | ActionId::Replay
                 | ActionId::Frame
                 | ActionId::BackFrame
@@ -77,6 +78,7 @@ impl App {
             ActionId::CycleAudio => self.cycle_track(Slot::Audio, true),
             ActionId::CycleSub => self.cycle_track(Slot::Subtitles, true),
             ActionId::CycleSecond => self.cycle_track(Slot::Second, true),
+            ActionId::HideSubs => self.hide_subtitles(),
             ActionId::Replay => self.replay(steps as usize),
             ActionId::SubDelayDown => self.set_sub_delay(self.subtitle_delay() - p.sub_delay_step * steps),
             ActionId::SubDelayUp => self.set_sub_delay(self.subtitle_delay() + p.sub_delay_step * steps),
@@ -127,7 +129,6 @@ impl App {
             }
             ActionId::CopyTime | ActionId::CopyRange => {
                 use crate::timeline::timestamp;
-                use base64::Engine as _;
                 let value = if id == ActionId::CopyTime {
                     self.ui.precision.map(|p| p.cursor).or(self.shown_time()).map(timestamp)
                 } else {
@@ -137,15 +138,7 @@ impl App {
                         .map(|(a, b)| format!("{} {}", timestamp(a), timestamp(b)))
                 };
                 if let Some(value) = value {
-                    let data = base64::engine::general_purpose::STANDARD.encode(&value);
-                    if io
-                        .writer
-                        .sender()
-                        .send(Out::Text(format!("\x1b]52;c;{data}\x07").into_bytes()))
-                        .is_ok()
-                    {
-                        self.say(Tone::Info, format!("Copy requested · {value}"));
-                    }
+                    self.copy(&value, io);
                 } else {
                     self.say(Tone::Info, "No timestamp or loop available");
                 }
@@ -156,6 +149,11 @@ impl App {
                     let mut e = e;
                     e[..1].make_ascii_uppercase();
                     self.say(Tone::Info, e);
+                }
+            }
+            ActionId::Screenshot => {
+                if let Err(e) = self.save_picture("", false, io.renderer) {
+                    self.say(Tone::Error, format!("Not saved: {e}"));
                 }
             }
             ActionId::Dialogue => {
@@ -193,6 +191,17 @@ impl App {
             ActionId::Quit => self.quit(),
         }
         self.reveal();
+    }
+
+    /// Ask the terminal to put `value` on the clipboard. It may refuse, and
+    /// does not say so.
+    pub(super) fn copy(&mut self, value: &str, io: &Io<'_>) {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(value);
+        let request = Out::Text(format!("\x1b]52;c;{data}\x07").into_bytes());
+        if io.writer.sender().send(request).is_ok() {
+            self.say(Tone::Info, format!("Copy requested · {value}"));
+        }
     }
 
     /// What the typed command would do, for the live preview.
@@ -289,6 +298,10 @@ impl App {
             Command::Open(p) => (format!("open {p:?}").to_lowercase(), None),
             Command::FullTerminal => ("fill or fit".into(), None),
             Command::Reload => ("read settings again".into(), None),
+            Command::Cancel => match self.to_cancel() {
+                Some(file) => (format!("stop saving {}", file.file_name()), None),
+                None => return Err("nothing is being saved".into()),
+            },
             Command::Quit => ("leave playback".into(), None),
         })
     }
@@ -371,6 +384,10 @@ impl App {
             Command::Track(slot, pick) => self.pick_track(slot, &pick),
             Command::Write(name, over) => self.save_picture(&name, over, io.renderer),
             Command::Clip(name, over) => self.open_clip(name, over, io),
+            Command::Cancel => {
+                self.cancel_saving();
+                Ok(())
+            }
             Command::Mute => {
                 self.run_action(ActionId::Mute, io);
                 Ok(())

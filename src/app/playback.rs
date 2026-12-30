@@ -127,6 +127,7 @@ impl App {
                     Prop::Mute(v) => m.mute = v,
                     Prop::Speed(v) => m.speed = v,
                     Prop::SubDelay(v) => m.sub_delay = v,
+                    Prop::SubsShown(v) => m.subs_hidden = !v,
                     Prop::AudioDelay(_) => {}
                     Prop::Chapter(v) => m.chapter = v,
                     Prop::Chapters(v) => m.chapters = v,
@@ -512,6 +513,8 @@ impl App {
             "sub-delay" => return self.media.sub_delay = v,
             "volume" => return self.media.volume = v,
             "speed" => return self.media.speed = v,
+            "sub-visibility" => return self.media.subs_hidden = v == 0.0,
+            "secondary-sub-visibility" => return,
             "aid" => Slot::Audio,
             "sid" => Slot::Subtitles,
             _ => Slot::Second,
