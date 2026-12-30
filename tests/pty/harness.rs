@@ -467,8 +467,9 @@ impl Term {
                     for _ in 0..if answers { probes } else { 0 } {
                         if kitty {
                             for (id, known) in [(1, true), (2, shared), (3, hints), (4, link.is_some())] {
+                                // Some terminals say more than they were asked.
                                 if known {
-                                    ok(&mut answer, 2_000_000 + id);
+                                    write!(answer, "\x1b_Gi={},I=0;OK\x1b\\", 2_000_000 + id).unwrap();
                                 }
                             }
                             answer.extend_from_slice(colours);

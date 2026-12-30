@@ -137,17 +137,12 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<(An
     if !text.contains("\x1b[?") {
         return Err(ProbeError::NoAnswer);
     }
-    let reply = |id: u32| -> Option<String> {
-        let start = text.find(&format!("\x1b_Gi={id};"))? + format!("\x1b_Gi={id};").len();
-        let end = text[start..].find('\x1b')? + start;
-        Some(text[start..end].to_string())
-    };
-    match reply(PROBE_DIRECT) {
-        Some(ok) if ok == "OK" => {}
-        Some(err) => return Err(ProbeError::Refused(err)),
+    match graphics_reply(&text, PROBE_DIRECT) {
+        Some("OK") => {}
+        Some(err) => return Err(ProbeError::Refused(err.into())),
         None => return Err(ProbeError::Refused("no graphics reply".into())),
     }
-    let accepted = |id| reply(id).is_some_and(|r| r == "OK");
+    let accepted = |id| graphics_reply(&text, id) == Some("OK");
     let answers = Answers {
         transport: if accepted(PROBE_SHM) {
             Transport::SharedMemory
@@ -160,6 +155,14 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<(An
         paper: colour_reply(&text, 11),
     };
     Ok((answers, answer))
+}
+
+/// What the terminal says about the image `id`, in `ESC _ G i=ID,... ; OK ESC \`.
+fn graphics_reply(text: &str, id: u32) -> Option<&str> {
+    text.split("\x1b_G").skip(1).find_map(|reply| {
+        let (keys, said) = reply[..reply.find('\x1b')?].split_once(';')?;
+        (crate::input::answered(keys) == Some(id)).then_some(said)
+    })
 }
 
 /// The answer to a colour query, `ESC ] 11 ; rgb:RRRR/GGGG/BBBB`, with one to
@@ -715,6 +718,19 @@ pub fn make_opaque(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_may_hold_keys_nobody_asked_for() {
+        let text = "x\x1b_Gi=1;OK\x1b\\\x1b_Gi=2,I=7,p=1;OK\x1b\\\x1b_GI=3,i=30;ENOTSUP:no; none\x1b\\\x1b[?62c";
+        assert_eq!(graphics_reply(text, 1), Some("OK"));
+        assert_eq!(graphics_reply(text, 2), Some("OK"));
+        assert_eq!(graphics_reply(text, 30), Some("ENOTSUP:no; none"));
+        // Neither a part of an id nor another key counts, nor an answer cut short.
+        assert_eq!(graphics_reply(text, 3), None);
+        assert_eq!(graphics_reply(text, 7), None);
+        assert_eq!(graphics_reply("\x1b_Gi=1;O", 1), None);
+        assert_eq!(graphics_reply("\x1b_Gi=1\x1b\\", 1), None);
+    }
 
     #[test]
     fn colour_replies_read_in_every_width_and_refuse_nonsense() {

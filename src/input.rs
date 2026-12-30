@@ -422,7 +422,12 @@ fn csi(b: &[u8]) -> Step {
 fn answer(body: &[u8]) -> Option<u32> {
     let body = body.strip_suffix(b"\x1b\\").unwrap_or(body);
     let keys = body.strip_prefix(b"G")?.split(|&c| c == b';').next()?;
-    let keys = std::str::from_utf8(keys).ok()?;
+    answered(std::str::from_utf8(keys).ok()?)
+}
+
+/// The image id among the keys of a graphics answer. Terminals may add keys of
+/// their own, in any order.
+pub fn answered(keys: &str) -> Option<u32> {
     keys.split(',').find_map(|k| k.strip_prefix("i="))?.parse().ok()
 }
 
