@@ -343,12 +343,15 @@ fn shm_path(name: &str) -> std::path::PathBuf {
 /// The buffers that wait for a picture, and those the terminal was given,
 /// oldest first, with the name each went out under.
 struct Pool {
-    free: Vec<Buffer>,
+    /// Each with the number of pictures there had been when it was last used.
+    free: Vec<(u64, Buffer)>,
+    pictures: u64,
     given: VecDeque<(String, Buffer)>,
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool {
     free: Vec::new(),
+    pictures: 0,
     given: VecDeque::new(),
 });
 
@@ -365,11 +368,23 @@ impl Pool {
         for (name, buffer) in self.given.drain(..reached.unwrap_or(0)) {
             // One the terminal passed over still has its name.
             unlink_name(&name);
-            self.free.push(buffer);
+            self.free.push((self.pictures, buffer));
         }
-        self.free.retain(|b| b.len == len);
-        self.free.truncate(SPARE + 1);
-        self.free.pop()
+        self.pictures += 1;
+        // Pictures of several sizes can take turns, as those of a clip do. A
+        // size nobody asks for any more goes after a while.
+        let now = self.pictures;
+        let mut fitting = 0;
+        self.free.retain(|(used, buffer)| {
+            fitting += usize::from(buffer.len == len);
+            now - used <= STALE && (buffer.len != len || fitting <= SPARE + 1)
+        });
+        let at = self.free.iter().rposition(|(_, buffer)| buffer.len == len)?;
+        Some(self.free.remove(at).1)
+    }
+
+    fn put_back(&mut self, buffer: Buffer) {
+        self.free.push((self.pictures, buffer));
     }
 
     /// Note a picture the terminal was given, and take back the oldest name
@@ -389,6 +404,9 @@ impl Pool {
 const UNREAD: usize = 8;
 /// Idle buffers worth keeping.
 const SPARE: usize = 1;
+/// How many pictures later a buffer of another size is given up. A film goes
+/// through them in a second or two.
+const STALE: u64 = 60;
 
 /// One picture in shared memory, under a name the terminal may remove.
 pub struct SharedFrame {
@@ -427,7 +445,7 @@ impl Drop for SharedFrame {
         // Never sent: the terminal does not know the name.
         if let Some(buffer) = self.buffer.take() {
             unlink_name(&self.name);
-            pool().free.push(buffer);
+            pool().put_back(buffer);
         }
     }
 }
@@ -796,8 +814,13 @@ mod tests {
         drop(frame);
         assert!(!shm_path(&name).exists(), "unsent frame survived drop");
         assert_eq!(SharedFrame::create(6000).unwrap().buffer.as_ref().unwrap().name, own);
-        // Another size after a resize leaves none of the old one behind.
+        // Two sizes can take turns.
         drop(SharedFrame::create(7000).unwrap());
+        assert_eq!(SharedFrame::create(6000).unwrap().buffer.as_ref().unwrap().name, own);
+        // Another size after a resize leaves none of the old one behind for long.
+        for _ in 0..STALE + 2 {
+            drop(SharedFrame::create(7000).unwrap());
+        }
         assert!(!shm_path(&own).exists());
     }
 

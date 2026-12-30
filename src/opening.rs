@@ -560,7 +560,9 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
     let beside = file.clone().and_then(folder);
     let mut folders: Vec<PathBuf> = sound.iter().filter_map(|s| folder(local(s)?)).collect();
     let known = searched(mpv, beside.as_deref()).map(|f| folders.extend(f)).is_some();
-    let pipes = !known || folders.iter().any(|f| holds_pipes(f));
+    let named = endings(mpv, &["sub-auto-exts", "audio-exts"]);
+    let held: Vec<Contents> = folders.iter().map(|f| contents(f, &named)).collect();
+    let pipes = !known || held.iter().any(|h| h.pipes);
 
     let pairs = !pipes && sound.iter().map(String::as_str).chain([path]).all(own_pair);
 
@@ -583,7 +585,7 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
         Some(file) if is_list(file) => put(mpv, "demuxer", "playlist")?,
         // Linked chapters lie in other films of the same folder. What lies
         // beside the film opens at the same time and could reach as far.
-        Some(file) if is_matroska(file) && !pipes && !folders.iter().any(|f| holds_folders(mpv, f)) => {
+        Some(file) if is_matroska(file) && !pipes && !held.iter().any(|h| h.folders) => {
             put(mpv, "demuxer", "mkv")?;
         }
         _ => {
@@ -851,31 +853,58 @@ fn leads_away(path: &Path) -> bool {
     true
 }
 
-/// Whether a pipe or a device lies in a folder, by link or by itself. mpv looks
-/// for no name without an ending.
-fn holds_pipes(folder: &Path) -> bool {
+/// What of a folder mpv would open beside a film.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Contents {
+    /// A pipe or a device, by link or by itself.
+    pipes: bool,
+    /// A folder with the name of captions or of sound. mpv opens one for the
+    /// other, and looks for a disc in it.
+    folders: bool,
+}
+
+/// Look through a folder once. `endings` are those of captions and sound, in
+/// small letters. mpv looks for no name without an ending.
+fn contents(folder: &Path, endings: &HashSet<String>) -> Contents {
+    let mut found = Contents::default();
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries.flatten(),
         // Its files may open all the same, by name.
-        Err(e) => return e.kind() == std::io::ErrorKind::PermissionDenied,
+        Err(e) => {
+            found.pipes = e.kind() == std::io::ErrorKind::PermissionDenied;
+            return found;
+        }
     };
-    entries
-        .filter(|e| match e.file_type() {
-            Ok(t) if t.is_symlink() => leads_away(&e.path()),
-            Ok(t) => is_pipe(t),
-            Err(_) => false,
-        })
-        .any(|e| e.path().extension().is_some())
+    for entry in entries {
+        // Nearly every entry is a plain file, and that is known without asking
+        // the disk again.
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().is_none() {
+            continue;
+        }
+        found.pipes |= if kind.is_symlink() {
+            leads_away(&path)
+        } else {
+            is_pipe(kind)
+        };
+        if found.pipes {
+            break;
+        }
+        found.folders |= endings.contains(&ending(&path)) && path.is_dir();
+    }
+    found
 }
 
-/// Whether a folder has the name of captions or of sound. mpv opens one for
-/// the other, and looks for a disc in it.
-fn holds_folders(mpv: &Mpv, folder: &Path) -> bool {
-    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    entries.map(|e| e.path()).any(|path| {
-        let ending = ending(&path);
-        !ending.is_empty() && listed(mpv, &["sub-auto-exts", "audio-exts"], &ending) && path.is_dir()
-    })
+/// The endings in mpv's lists.
+fn endings(mpv: &Mpv, lists: &[&str]) -> HashSet<String> {
+    let lists = lists.iter().map(|list| option(mpv, list).to_ascii_lowercase());
+    lists
+        .flat_map(|list| list.split(',').map(str::to_owned).collect::<Vec<_>>())
+        .collect()
 }
 
 /// Folders of a disc, and the file that tells mpv of one in it or beside it.
@@ -1096,9 +1125,13 @@ mod tests {
         std::os::unix::fs::symlink("film.mkv", dir.join("same.mkv")).unwrap();
         // Nothing is looked for under a name without an ending.
         std::os::unix::fs::symlink("/dev/null", dir.join("control")).unwrap();
-        assert!(!holds_pipes(&dir));
+        let named = HashSet::from(["srt".to_owned()]);
+        let found = || contents(&dir, &named);
+        assert_eq!(found(), Contents::default());
+        std::fs::create_dir(dir.join("Film.SRT")).unwrap();
+        assert!(found().folders && !found().pipes);
         std::os::unix::fs::symlink("/dev/null", dir.join("film.srt")).unwrap();
-        assert!(holds_pipes(&dir));
+        assert!(found().pipes);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
