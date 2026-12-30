@@ -255,7 +255,11 @@ pub fn redact(text: &str) -> String {
         // What follows the colon is no port, so the password goes on behind
         // the space or the quote in it.
         // An address inside this one has a password of its own.
-        let inner = rest[..end].rfind("://").map_or(0, |at| at + 3);
+        let nested = |at: &usize| {
+            let scheme = rest[..*at].trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "+.-".contains(c));
+            crate::opening::network(&rest[scheme.len()..*at + 3])
+        };
+        let inner = rest[..end].rfind("://").filter(nested).map_or(0, |at| at + 3);
         let head = &rest[inner..rest[inner..end].find('/').map_or(end, |at| inner + at)];
         let start = text.len() - rest.len() + inner;
         let at = user(start + head.rfind('@').map_or(0, |at| at + 1)) - start + inner;
@@ -278,12 +282,14 @@ pub fn redact(text: &str) -> String {
     // A name cut from an address keeps the query without the scheme, and a
     // query with spaces goes on in the next words.
     let mut query = text.contains("://");
-    out.split_inclusive(char::is_whitespace)
+    without_logins(&out)
+        .split_inclusive(char::is_whitespace)
         .map(|word| {
             let word = &*disguised(word);
             let starts = |c: char| c == '?' || query && c == '&';
+            let open = |at: usize| query && word[..at].contains('/') && !word[at..].starts_with("?…");
             match word.find(starts) {
-                Some(at) if word[at..].contains('=') || file_query(word, at) => {
+                Some(at) if word[at..].contains('=') || file_query(word, at) || open(at) => {
                     query = true;
                     format!("{}?…{}", &word[..at], &word[word.trim_end().len()..])
                 }
@@ -292,6 +298,52 @@ pub fn redact(text: &str) -> String {
         })
         .collect::<String>()
         .replace(|c| raw(c).is_some(), "\u{fffd}")
+}
+
+/// A message without what looks like a user and a password, wherever it stands:
+/// an address somebody mistyped shows them in places where none has any.
+fn without_logins(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut user = ahead(text, "@");
+    let mut from = 0;
+    while from < text.len() {
+        let rest = &text[from..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        if let Some((start, colon)) = login(word) {
+            let same = word[colon..].rfind('@').map(|at| from + colon + at);
+            // The password may go on behind a space.
+            let address = ["//", ":/", "\\\\"].iter().any(|s| word.contains(s));
+            let later = || Some(user(from + end)).filter(|at| address && *at < text.len());
+            if let Some(at) = same.or_else(later) {
+                out.push_str(&word[..start]);
+                out.push('…');
+                from = at + 1;
+                continue;
+            }
+        }
+        let space = rest[end..].chars().next().map_or(0, char::len_utf8);
+        out.push_str(&rest[..end + space]);
+        from += end + space;
+    }
+    out
+}
+
+/// Where a user may begin in a word, and the first colon that is not the one of
+/// a scheme or a port.
+fn login(word: &str) -> Option<(usize, usize)> {
+    let word = word.trim_end_matches([':', '.', ',', ';', ')', '\'', '"']);
+    let start = word.find("://").map_or(0, |at| at + 3);
+    let host = &word[start..];
+    let v6 = host.strip_prefix('[').and_then(|h| h.split_once(']'));
+    let v6 = v6.filter(|(host, _)| host.parse::<std::net::Ipv6Addr>().is_ok());
+    let skip = start + v6.map_or(0, |(host, _)| host.len() + 2);
+    let beside = |(at, _): (usize, &str)| {
+        let after = word[skip + at + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
+        (!after.is_empty() && !after.starts_with(['/', '?', '#'])).then_some(skip + at)
+    };
+    let colon = word[skip..].match_indices(':').find_map(beside)?;
+    Some((start, colon))
 }
 
 /// Whether the question mark at `at` ends the name of a file, as in `a.mkv?key`.
@@ -488,6 +540,7 @@ pub fn address_name(address: &str) -> String {
     redact_address(rest, &mut shown);
     // Where host and password cannot be told apart, what follows both can.
     let after = rest.rsplit('@').next().unwrap_or(rest);
+    let after = &after[..after.find(['?', '#']).unwrap_or(after.len())];
     let rest = match shown.strip_suffix('…') {
         Some(known) if !known.ends_with('?') => {
             let query = rest[..rest.len() - after.len()].contains(['?', '#']);
@@ -695,11 +748,39 @@ mod tests {
                 "{address} is named {name}"
             );
         }
+        for address in [
+            "smb://DOMAIN/me:ZZ@nas/share/film.mkv",
+            "smb://DOMAIN/me:ZZ ZZ@nas/share/film.mkv",
+            "smb://John Smith:ZZ/ZZ@nas/film.mkv",
+            "smb://me:ZZ://ZZ ZZ@h/film.mkv",
+            "http:/me:ZZ@h/film.mkv",
+            "http:/me:ZZ ZZ@h/film.mkv",
+            "http:/me:ZZ?a=ZZ@h/film.mkv",
+            "https//me:ZZ@h/film.mkv",
+            "https:\\\\me:ZZ@h/film.mkv",
+            "http:/ /me:ZZ@h/film.mkv",
+            "http:///me:ZZ@h/film.mkv",
+            "me:ZZ@h/film.mkv",
+            "me:123@h/film.mkv",
+            "http://h/My Films/a?ZZ",
+        ] {
+            for text in [address.to_owned(), format!("kinetty: {address}: no such file")] {
+                let shown = redact(&text);
+                assert!(
+                    !shown.contains("ZZ") && !shown.contains("123"),
+                    "{text} shows as {shown}"
+                );
+            }
+        }
+        assert!(!address_name("http://127.0.0.1:8000/@me?d=/&k=ZZ&e=.mp4").contains("ZZ"));
         for text in [
             "av://lavfi:testsrc failed",
             "http://[::1]:80/a@b",
             "really?yes",
             "https://h:80/a b@c",
+            "https://h/@me/a:b",
+            "Again from 1:02:03",
+            "/films/Talk 12:30.mkv: no such file",
         ] {
             assert_eq!(redact(text), text);
         }
