@@ -523,7 +523,7 @@ fn captions_in_a_legacy_encoding_read_as_mpv_shows_them() {
     assert!(t.playing());
     wait_for_trace(&trace, "file loaded", 1);
     t.send(b" D");
-    // Before 0.42 mpv, with API 2.6, keeps to itself what it read.
+    // Before API 2.6, of mpv 0.42, mpv keeps to itself what it read.
     let report = Command::new(BIN).arg("--report").output().unwrap();
     let report = String::from_utf8(report.stdout).unwrap();
     let minor = report
@@ -540,6 +540,19 @@ fn captions_in_a_legacy_encoding_read_as_mpv_shows_them() {
         "{}",
         t.output().rsplit("Reading").next().unwrap_or("")
     );
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+}
+
+#[test]
+fn a_line_in_a_legacy_encoding_is_heard_again() {
+    let (_dir, video) = captioned("latin-again", b"1\n00:00:01,000 --> 00:00:02,000\nCaf\xe9 au lait\n");
+    let given = ["--set", "engine.options.sub-codepage=cp1252", "--start", "1.5", &video];
+    let mut t = Term::spawn("latin-again-tty", true, &args(&given), Stdio::null(), &[]);
+    assert!(t.playing());
+    std::thread::sleep(Duration::from_millis(1500));
+    t.send(b"r");
+    wait_for_trace(&t.trace, "say Again from 0:01", 1);
     t.send(b"q");
     assert_eq!(t.wait_exit(), Some(0));
 }

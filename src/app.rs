@@ -847,6 +847,12 @@ impl App {
                         }
                     }
                     Err(_) if matches!(job.then, Then::Clip(_)) => {}
+                    // What the player cannot read, mpv may still show.
+                    Err(_) if self.lines_unlisted(job.then.slot()) && matches!(job.then, Then::Replay { .. }) => {
+                        if let Then::Replay { slot, lines, now } = job.then {
+                            self.replay_unseen(slot, lines, now);
+                        }
+                    }
                     Err(e) => self.say(Tone::Error, e),
                 }
             }

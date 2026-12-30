@@ -11,6 +11,14 @@ use crate::timeline::Motion;
 /// A track may hold more lines than mpv has seen.
 pub(super) const UNREAD: &str = "No earlier line read yet";
 
+/// Where mpv lists the lines of a slot.
+fn lines_of(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Second => "secondary-sub-lines",
+        _ => "sub-lines",
+    }
+}
+
 impl App {
     pub(super) fn dialogue(&mut self, then: Then) {
         self.dialogue = None;
@@ -145,11 +153,7 @@ impl App {
         let known = if own {
             &self.nav.transcript
         } else {
-            let name = match slot {
-                Slot::Second => "secondary-sub-lines",
-                _ => "sub-lines",
-            };
-            let Some(text) = self.engine.property(name) else {
+            let Some(text) = self.engine.property(lines_of(slot)) else {
                 // Before 0.42 mpv lists no lines. Those that are text can be read.
                 let text = self.media.track(slot).is_some_and(|t| !t.pictures());
                 return match Source::of(&self.engine, slot).filter(|_| text) {
@@ -180,8 +184,13 @@ impl App {
         }
     }
 
+    /// Whether mpv keeps its lines to itself, as it did before 0.42.
+    pub(super) fn lines_unlisted(&self, slot: Slot) -> bool {
+        self.engine.property(lines_of(slot)).is_none()
+    }
+
     /// The same for lines that are pictures. mpv alone knows their times.
-    fn replay_unseen(&mut self, slot: Slot, lines: usize, now: f64) {
+    pub(super) fn replay_unseen(&mut self, slot: Slot, lines: usize, now: f64) {
         let (name, start) = match slot {
             Slot::Second => ("secondary", "secondary-sub-start"),
             _ => ("primary", "sub-start"),
