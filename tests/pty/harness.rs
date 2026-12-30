@@ -163,6 +163,73 @@ pub(super) const TAKEN: &str = "\x1b[?1049h";
 /// that must not happen waits this long.
 pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 
+/// The rows of a terminal after these drawing commands.
+fn replayed(bytes: &str) -> Vec<Vec<Cell>> {
+    let mut rows = vec![vec![Cell::default(); 240]; 80];
+    let (mut row, mut col) = (0usize, 0usize);
+    let (mut kept, mut look) = ((0, 0), Look::default());
+    let mut chars = bytes.chars();
+    // What is joined to a picture, or colours its skin, takes no cell.
+    let mut joined = false;
+    while let Some(c) = chars.next() {
+        let part = std::mem::replace(&mut joined, c == '\u{200d}') || ('\u{1f3fb}'..='\u{1f3ff}').contains(&c);
+        if part && c != '\x1b' {
+            continue;
+        }
+        if c != '\x1b' {
+            let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            if w > 0 && row < rows.len() && col + w <= rows[row].len() {
+                let look = look.clone();
+                rows[row][col + 1..col + w].fill(Cell {
+                    text: None,
+                    look: look.clone(),
+                });
+                rows[row][col] = Cell { text: Some(c), look };
+                col += w;
+            }
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                let mut params = String::new();
+                let last = chars.by_ref().find(|c| {
+                    let end = ('@'..='~').contains(c);
+                    if !end {
+                        params.push(*c);
+                    }
+                    end
+                });
+                let mut n = params.split(';').map(|p| p.parse::<usize>().unwrap_or(1).max(1) - 1);
+                match last {
+                    Some('H') => (row, col) = (n.next().unwrap_or(0), n.next().unwrap_or(0)),
+                    Some('B') => row += n.next().unwrap_or(0) + 1,
+                    Some('J') => rows.iter_mut().for_each(|r| r.fill(Cell::default())),
+                    Some('K') => rows[row].fill(Cell::default()),
+                    Some('m') => look.change(&params),
+                    _ => {}
+                }
+            }
+            Some('7') => kept = (row, col),
+            Some('8') => (row, col) = kept,
+            // Graphics and clipboard strings run to their terminator.
+            Some('_' | ']') => while chars.next().is_some_and(|c| c != '\\' && c != '\x07') {},
+            _ => {}
+        }
+    }
+    rows
+}
+
+#[test]
+fn a_joined_picture_takes_two_cells_of_the_replay() {
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    for name in [family, "\u{1f44d}\u{1f3fd}"] {
+        // Drawn over later, in the cells it has and no others.
+        let rows = replayed(&format!("\x1b[1;1H{name}{name}|\x1b[1;1HPLAY"));
+        let text: String = rows[0].iter().filter_map(|cell| cell.text).collect();
+        assert_eq!(text.trim_end(), "PLAY|", "{name}");
+    }
+}
+
 pub(super) struct Term {
     pub(super) master: std::fs::File,
     pub(super) slave: OwnedFd,
@@ -542,52 +609,7 @@ impl Term {
 
     /// The screen, replayed from the drawing commands.
     pub(super) fn cells(&self) -> Vec<Vec<Cell>> {
-        let bytes = self.output();
-        let mut rows = vec![vec![Cell::default(); 240]; 80];
-        let (mut row, mut col) = (0usize, 0usize);
-        let (mut kept, mut look) = ((0, 0), Look::default());
-        let mut chars = bytes.chars();
-        while let Some(c) = chars.next() {
-            if c != '\x1b' {
-                let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-                if w > 0 && row < rows.len() && col + w <= rows[row].len() {
-                    let look = look.clone();
-                    rows[row][col + 1..col + w].fill(Cell {
-                        text: None,
-                        look: look.clone(),
-                    });
-                    rows[row][col] = Cell { text: Some(c), look };
-                    col += w;
-                }
-                continue;
-            }
-            match chars.next() {
-                Some('[') => {
-                    let mut params = String::new();
-                    let last = chars.by_ref().find(|c| {
-                        let end = ('@'..='~').contains(c);
-                        if !end {
-                            params.push(*c);
-                        }
-                        end
-                    });
-                    let mut n = params.split(';').map(|p| p.parse::<usize>().unwrap_or(1).max(1) - 1);
-                    match last {
-                        Some('H') => (row, col) = (n.next().unwrap_or(0), n.next().unwrap_or(0)),
-                        Some('B') => row += n.next().unwrap_or(0) + 1,
-                        Some('J') => rows.iter_mut().for_each(|r| r.fill(Cell::default())),
-                        Some('K') => rows[row].fill(Cell::default()),
-                        Some('m') => look.change(&params),
-                        _ => {}
-                    }
-                }
-                Some('7') => kept = (row, col),
-                Some('8') => (row, col) = kept,
-                // Graphics and clipboard strings run to their terminator.
-                Some('_' | ']') => while chars.next().is_some_and(|c| c != '\\' && c != '\x07') {},
-                _ => {}
-            }
-        }
+        let mut rows = replayed(&self.output());
         // SAFETY: the slave is open and the call fills a winsize we own.
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         assert_eq!(

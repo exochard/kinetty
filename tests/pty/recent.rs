@@ -508,6 +508,8 @@ fn typed_into(shell: &str, setup: &str, keys: &[&str]) -> Option<Vec<String>> {
         { printf '<%s>' \"$@\"; echo; } >> ran\n";
     std::fs::write(&program, fake).unwrap();
     std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+    // The prompt tells how many lines have run.
+    std::fs::write(dir.join("ran"), "").unwrap();
     let mut run = Command::new("script")
         .args(["-qfec", setup, "/dev/null"])
         .current_dir(&*dir)
@@ -518,6 +520,7 @@ fn typed_into(shell: &str, setup: &str, keys: &[&str]) -> Option<Vec<String>> {
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("TERM", "xterm")
+        .env("READY", PROMPT)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -525,8 +528,26 @@ fn typed_into(shell: &str, setup: &str, keys: &[&str]) -> Option<Vec<String>> {
         .expect("script, from util-linux, gives the shell a terminal");
     let ran = || std::fs::read_to_string(dir.join("ran")).unwrap_or_default();
     let mut to = run.stdin.take().unwrap();
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mut from, all) = (run.stdout.take().unwrap(), shown.clone());
+    let reader = std::thread::spawn(move || {
+        let mut some = [0; 4096];
+        while let Ok(n @ 1..) = std::io::Read::read(&mut from, &mut some) {
+            all.lock().unwrap().extend_from_slice(&some[..n]);
+        }
+    });
     let start = std::time::Instant::now();
     for (i, line) in keys.iter().enumerate() {
+        // A shell that still starts throws away what is typed.
+        let prompt = format!("ready {i}> ");
+        loop {
+            let screen = String::from_utf8_lossy(&shown.lock().unwrap()).into_owned();
+            if screen.contains(&prompt) {
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "{shell} gave no {prompt:?}: {screen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         to.write_all(line.as_bytes()).unwrap();
         // The shell reads the next line once this one has run.
         while ran().lines().count() <= i {
@@ -537,9 +558,13 @@ fn typed_into(shell: &str, setup: &str, keys: &[&str]) -> Option<Vec<String>> {
     to.write_all(b"exit\n").unwrap();
     drop(to);
     run.wait_with_output().unwrap();
+    reader.join().unwrap();
     assert!(!dir.join("owned").exists(), "{shell} ran what a title says");
     Some(ran().lines().map(str::to_owned).collect())
 }
+
+/// How many lines have run, for bash and zsh.
+const PROMPT: &str = "ready $(grep -c '' ran)> ";
 
 /// What has to come of each line in every shell.
 const TYPED: [(&str, &str); 3] = [
@@ -556,16 +581,21 @@ fn completes(shell: &str, setup: &str) {
 
 #[test]
 fn bash_completes_what_somebody_types() {
-    completes("bash", "bash --rcfile \"$COMPLETIONS/kinetty.bash\" -i");
+    let setup = "source $COMPLETIONS/kinetty.bash; PS1=$READY";
+    completes("bash", &format!("echo '{setup}' > rc; bash --rcfile rc -i"));
 }
 
 #[test]
 fn zsh_completes_what_somebody_types() {
-    let setup = "fpath=($COMPLETIONS $fpath); autoload -U compinit; compinit -u -D";
+    let setup = "fpath=($COMPLETIONS $fpath); autoload -U compinit; compinit -u -D; setopt prompt_subst; PS1=$READY";
     completes("zsh", &format!("echo '{setup}' > .zshrc; zsh -i"));
 }
 
 #[test]
 fn fish_completes_what_somebody_types() {
-    completes("fish", "fish --no-config -C 'source $COMPLETIONS/kinetty.fish'");
+    completes(
+        "fish",
+        "fish --no-config -C 'source $COMPLETIONS/kinetty.fish; \
+         function fish_prompt; echo -n \"ready \"(count < ran)\"> \"; end'",
+    );
 }
