@@ -100,6 +100,8 @@ Use `:b 3` to play the third item directly.
 
 With an episode list, `:ls` opens it and `:b 3` plays episode 3. Use `:n` for the next episode and `:N` for the previous one. Within an episode, `:ch 3` goes to chapter 3.
 
+Most commands have a short form, which `:h` lists: `:cl` is `:clip`, `:pro` is `:profile`. `:profile cinema` changes to the settings under `[profiles.cinema]` while the film plays, and `--profile cinema` starts with them.
+
 `:set` opens settings. To change one value during playback, use `:set vol=80` or `:set sub=eng`. Choose a theme with `:colo`, open help with `:h` and quit with `:q`. Long commands such as `:seek +30` and `:speed 1` still work.
 
 ## Cut a clip
@@ -110,7 +112,7 @@ Press `c` and the film gives way to the first and last pictures of a clip, side 
 | --- | --- |
 | h l, ← → | move the chosen end one frame |
 | H L | move it one second |
-| Tab, j k | choose the other end |
+| Tab, Shift-Tab, j k, ↓ ↑ | choose the other end |
 | Space | play the clip, or stop |
 | s | subtitles in the clip or not |
 | Enter | save |
@@ -146,7 +148,7 @@ The archive also holds a completion file for bash, zsh and fish under `completio
 | zsh | `share/zsh/site-functions/_kinetty` |
 | fish | `share/fish/vendor_completions.d/kinetty.fish` |
 
-bash (with the bash-completion package) and fish look in `~/.local/share` by themselves. zsh needs `fpath=(~/.local/share/zsh/site-functions $fpath)` before `compinit` in `.zshrc`. After `kinetty -r`, Tab completes the names of the films you played.
+bash (with the bash-completion package) and fish look in `~/.local/share` by themselves. zsh needs `fpath=(~/.local/share/zsh/site-functions $fpath)` before `compinit` in `.zshrc`. After `kinetty -r`, Tab completes the names of the films you played. A title needs no quotes: `kinetty -r night tr` and Tab give the rest of Night Train.
 
 ## Resume local playback
 
@@ -180,6 +182,8 @@ On Linux, try `KINETTY_ANIME=1 kinetty episode.mkv` for slightly crisper lines. 
 
 With a GPU renderer, decoded frames stay on the GPU when mpv supports it. Set `hwdec` under `[engine.options]` to choose another way; a video filter (`vf`) needs the copy in main memory and gets it.
 
+Without a GPU renderer mpv scales in software, which softens the picture. `sharpen = 0.45` under `[engine]`, from 0 to 1, takes some of that back. It does nothing when the GPU draws.
+
 Software decoding uses four threads below 4K. UHD and tracks with unknown dimensions use mpv’s automatic thread selection. Set `vd-lavc-threads` under `[engine.options]` to override this per-file choice.
 
 Playback fits the entire picture by default, keeping its aspect ratio as you resize. The controls use the space a wide film leaves free. Where there is none they cover its lowest rows and never change its size. With `NO_COLOR` set, three rows below and one above are kept free of the picture. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
@@ -209,6 +213,8 @@ The default look stands on the terminal's own background, takes its text colour 
 | SSH | Pictures use the shell connection, see below. The terminal has to read PNG, as kitty does; without it they go whole and uncompressed, about 90 MB/s for 1280×720 at 24 frames a second. |
 | A multiplexer or another terminal | Run the check inside the pane. Graphics replies and pixel dimensions must reach the player, which refuses to start without them. tmux, Zellij and GNU Screen keep the pictures to themselves, so play outside them. Clipboard requests depend on OSC 52 support. |
 | A script without a controlling terminal | Use `--capabilities` or `--list-marks FILE`. Playback requires a terminal. |
+
+`kinetty --report` prints the versions of the player, the session contract and libmpv, whether the settings are valid and what the terminal answers. It names no film and no folder, so it can go into a bug report.
 
 `kinetty --list-marks FILE` reads local history without opening the player. Its JSON has the shape `{"contract":1,"marks":{"a":3.0}}`. Times are seconds. A file without saved marks returns an empty marks object. A caller can check for `list-marks` in the features array from `--capabilities`.
 

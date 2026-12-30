@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use super::harness::{BIN, SHELL_JOB, Term, args, clip, scratch, wait_for_trace};
+use super::harness::{BIN, PATIENCE, SHELL_JOB, Term, args, clip, scratch, wait_for_trace};
 
 #[test]
 fn standalone_restores_queue_marks_and_clock() {
@@ -361,11 +361,14 @@ fn every_option_can_be_completed() {
     ];
     let fake = format!("cat <<'END'\n{}\tseen\nEND", names.join("\tseen\n"));
     std::fs::write(dir.join("kinetty"), format!("#!/bin/sh\n{fake}\n")).unwrap();
-    let script = "compopt() { :; }; . \"$1\"; text=$2; COMP_LINE=$3; COMP_POINT=$4; shift 4; COMP_WORDS=(\"$@\"); COMP_CWORD=$(($# - 1))
+    let script = "set -u; compopt() { :; }; . \"$1\"; text=$2; COMP_LINE=$3; COMP_POINT=$4; shift 4; COMP_WORDS=(\"$@\"); COMP_CWORD=$(($# - 1))
         _kinetty \"$1\" \"$text\"; printf '%s\\n' \"${COMPREPLY[@]}\"";
     // The words as bash splits them, and the end of them that it replaces.
     let press = |words: &[&str], text: &str, after: usize| {
-        let line = format!("./complete {}", words.concat());
+        let line = match words {
+            ["-r", film @ ..] => format!("./complete -r {}", film.concat()),
+            _ => format!("./complete {}", words.join(" ")),
+        };
         let cursor = (line.chars().count() - after).to_string();
         let mut bash = Command::new("bash");
         bash.args(["--norc", "-c", script, "bash"]);
@@ -422,6 +425,8 @@ fn every_option_can_be_completed() {
     assert_eq!(press(&["-r", "Me", "@", "Home"], "@Ho", 2), "");
     assert_eq!(complete(&[":"], ""), "");
     assert_eq!(complete(&["--rec"], "--rec"), "--recent");
+    // Behind a lone -- there are files alone.
+    assert_eq!(complete(&["--", "--rec"], "--rec"), "");
     assert!(!dir.join("owned").exists());
 }
 
@@ -482,4 +487,85 @@ fn eof_forgets_the_clock_and_keeps_marks() {
     assert!(data["position"].is_null(), "{data}");
     assert!(data["marks"]["a"].as_f64().unwrap() >= 4.0);
     assert!(state.join("queue.json").is_file());
+}
+
+/// Type `keys` into a real shell and give what the player was started with, a
+/// line for each time. None when the shell is not here, which `CI` does not
+/// accept.
+fn typed_into(shell: &str, setup: &str, keys: &[&str]) -> Option<Vec<String>> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    if Command::new(shell).arg("--version").output().is_err() {
+        assert!(std::env::var_os("CI").is_none(), "{shell} is missing");
+        eprintln!("no {shell} here: its completion was not tried");
+        return None;
+    }
+    let dir = scratch(&format!("live-{shell}"));
+    let program = dir.join("kinetty");
+    let names = "Show 2: $(touch owned)\t0:10\nNight Train Two\tseen\nOcean's 11\tseen\nNight Bus\tseen\n";
+    std::fs::write(dir.join("names"), names).unwrap();
+    let fake = "#!/bin/sh\ncd \"${0%/*}\"\n[ \"$1\" = --complete-recent ] && exec cat names\n\
+        { printf '<%s>' \"$@\"; echo; } >> ran\n";
+    std::fs::write(&program, fake).unwrap();
+    std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+    let mut run = Command::new("script")
+        .args(["-qfec", setup, "/dev/null"])
+        .current_dir(&*dir)
+        .env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()))
+        .env("COMPLETIONS", Path::new(env!("CARGO_MANIFEST_DIR")).join("completions"))
+        .env("HOME", &*dir)
+        .env("ZDOTDIR", &*dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("TERM", "xterm")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("script, from util-linux, gives the shell a terminal");
+    let ran = || std::fs::read_to_string(dir.join("ran")).unwrap_or_default();
+    let mut to = run.stdin.take().unwrap();
+    let start = std::time::Instant::now();
+    for (i, line) in keys.iter().enumerate() {
+        to.write_all(line.as_bytes()).unwrap();
+        // The shell reads the next line once this one has run.
+        while ran().lines().count() <= i {
+            assert!(start.elapsed() < PATIENCE, "{shell} never ran {line:?}, only {}", ran());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    to.write_all(b"exit\n").unwrap();
+    drop(to);
+    run.wait_with_output().unwrap();
+    assert!(!dir.join("owned").exists(), "{shell} ran what a title says");
+    Some(ran().lines().map(str::to_owned).collect())
+}
+
+/// What has to come of each line in every shell.
+const TYPED: [(&str, &str); 3] = [
+    ("kinetty -r sho\t\n", "<-r><Show 2: $(touch owned)>"),
+    ("kinetty -r night tr\t\n", "<-r><night><Train Two>"),
+    ("kinetty --rece\t oce\t\n", "<--recent><Ocean's 11>"),
+];
+
+fn completes(shell: &str, setup: &str) {
+    if let Some(ran) = typed_into(shell, setup, &TYPED.map(|(keys, _)| keys)) {
+        assert_eq!(ran, TYPED.map(|(_, want)| want), "{shell}");
+    }
+}
+
+#[test]
+fn bash_completes_what_somebody_types() {
+    completes("bash", "bash --rcfile \"$COMPLETIONS/kinetty.bash\" -i");
+}
+
+#[test]
+fn zsh_completes_what_somebody_types() {
+    let setup = "fpath=($COMPLETIONS $fpath); autoload -U compinit; compinit -u -D";
+    completes("zsh", &format!("echo '{setup}' > .zshrc; zsh -i"));
+}
+
+#[test]
+fn fish_completes_what_somebody_types() {
+    completes("fish", "fish --no-config -C 'source $COMPLETIONS/kinetty.fish'");
 }

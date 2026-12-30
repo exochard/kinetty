@@ -54,21 +54,32 @@ _kinetty_recent() {
     done
 }
 
+# What was typed after -r, or nothing when another option or a lone -- came
+# since. A title can be typed without quotes, in several words.
+_kinetty_film() {
+    local line=${COMP_LINE:0:COMP_POINT} words='(^|[^\])[[:space:]]--?[a-z]'
+    [[ $line =~ [[:space:]](-r|--recent)[[:space:]]+(.*)$ ]] || return
+    line=${BASH_REMATCH[2]}
+    [[ $line != [\"\']* && " $line" =~ $words ]] && return 1
+    printf -v "$1" %s "$line"
+}
+
 _kinetty() {
-    local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} at=$COMP_CWORD typed
-    # Bash splits a title at : and = and @. The parts still make one word.
-    while typed=${COMP_WORDS[at]}$typed; ((at > 1)) && [[ ${COMP_WORDS[at]} == +([:=@]) || ${COMP_WORDS[at-1]} == +([:=@]) ]]; do
-        ((at--))
-    done
+    local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} typed= word
     COMPREPLY=()
-    if [[ ${COMP_WORDS[at-1]} == @(-r|--recent) ]]; then
+    # Behind a lone -- everything is a file.
+    for word in "${COMP_WORDS[@]:1:COMP_CWORD-1}"; do
+        [[ $word == -- ]] && return
+    done
+    if _kinetty_film typed; then
         compopt +o bashdefault +o default
         _kinetty_recent "$1" "$typed" "$2"
     elif [[ $prev == @(--profile|--set|--start|--title) ]]; then
         compopt +o bashdefault +o default
     elif [[ $cur == -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -W '--recent --resume --no-history --session --capabilities --list-marks
-            --profile --config --set --print-config --sample-config --check --report --start --title --help --version' -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W '-r --recent --resume --no-history --session --capabilities --list-marks
+            --profile --config --set --print-config --sample-config --check --report --start --title -h --help
+            -V --version' -- "$cur")
     fi
 }
 

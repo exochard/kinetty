@@ -2,28 +2,32 @@
 
 _kinetty_recent() {
     local -a names shown
-    local name left
+    local name left typed=
+    # A title can be typed without quotes, in several words.
+    (( CURRENT > 1 )) && typed="${(j: :)${(Q)words[1,CURRENT-1]}} "
     while IFS=$'\t' read -r name left; do
-        names+=("$name") shown+=("${(mr:32:)name}  $left")
-    done < <(${(Q)words[1]} --complete-recent 2>/dev/null)
+        [[ ${(L)name[1,$#typed]} == "${(L)typed}" ]] || continue
+        shown+=("${(mr:32:)name}  $left") names+=("${name[$#typed+1,-1]}")
+    done < <($kinetty --complete-recent 2>/dev/null)
     # Any part of a name, whatever its case. The film played last leads.
     compadd -V films -M 'm:{[:lower:][:upper:]}={[:upper:][:lower:]} l:|=* r:|=*' -l -d shown -a -- names
 }
 
-_arguments -s \
-    '(-r --recent)'{-r,--recent}'[list the films played before, or play one]:film:_kinetty_recent' \
-    '--resume[reopen the last local queue]' \
-    '--no-history[play without local history]' \
-    '--session[play the session of a manifest]:manifest:_files' \
+local kinetty=${(Q)words[1]}
+_arguments -s -S \
+    '(-r --recent --resume --no-history --session *)'{-r,--recent}'[list the films played before, or play one]:*::film:_kinetty_recent' \
+    '(-r --recent --no-history --session *)--resume[reopen the last local queue]' \
+    '(-r --recent --resume --session)--no-history[play without local history]' \
+    '(-r --recent --resume --no-history *)--session[play the session of a manifest]:manifest:_files' \
     '--capabilities[print the caller contract as JSON]' \
-    '--list-marks[print the saved marks of a file as JSON]:file:_files' \
+    '(- *)--list-marks[print the saved marks of a file as JSON]:file:_files' \
     '--profile[settings profile]:profile:' \
     '--config[settings file]:file:_files' \
     '*--set[override a setting]:key=value:' \
     '--print-config[print the effective settings]' \
     '--sample-config[print a sample settings file]' \
     '--check[check the terminal and the engine]' \
-    '--report[print checks that can be shared]' \
+    '(- *)--report[print checks that can be shared]' \
     '--start[start position]:time:' \
     '--title[title to show]:title:' \
     '(- *)'{-h,--help}'[print the options]' \

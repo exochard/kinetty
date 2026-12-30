@@ -1,9 +1,30 @@
 # fish completion for kinetty
 
-complete -c kinetty -s r -l recent -x -a '(kinetty --complete-recent 2>/dev/null)' -d 'List the films played before, or play one'
-complete -c kinetty -l resume -d 'Reopen the last local queue'
-complete -c kinetty -l no-history -d 'Play without local history'
-complete -c kinetty -l session -r -d 'Play the session of a manifest'
+# The films played before that go on as typed. A title can be typed without
+# quotes, in several words.
+function __kinetty_recent
+    set -l words (commandline -opc)
+    set -l at (contains -i -- -r $words; or contains -i -- --recent $words)
+    set -l typed
+    if test -n "$at" -a "$at" -lt (count $words)
+        set typed (string join ' ' -- $words[(math $at + 1)..-1])' '
+    end
+    set -l length (string length -- "$typed")
+    for film in ($words[1] --complete-recent 2>/dev/null)
+        if test (string lower -- "$(string sub -l $length -- $film)") = (string lower -- "$typed")
+            string sub -s (math $length + 1) -- $film
+        end
+    end
+end
+
+set -l recent '__fish_seen_argument -s r -l recent'
+set -l plain 'not __fish_seen_argument -s r -l recent -l resume -l session'
+
+complete -c kinetty -n $plain -s r -l recent -x -k -a '(__kinetty_recent)' -d 'List the films played before, or play one'
+complete -c kinetty -n $recent -f -k -a '(__kinetty_recent)'
+complete -c kinetty -n $plain -l resume -d 'Reopen the last local queue'
+complete -c kinetty -n $plain -l no-history -d 'Play without local history'
+complete -c kinetty -n $plain -l session -r -d 'Play the session of a manifest'
 complete -c kinetty -l capabilities -d 'Print the caller contract as JSON'
 complete -c kinetty -l list-marks -r -d 'Print the saved marks of a file as JSON'
 complete -c kinetty -l profile -x -d 'Settings profile'
