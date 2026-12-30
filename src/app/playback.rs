@@ -376,6 +376,7 @@ impl App {
         self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
         self.ui.kept_filter = None;
         self.ui.prompt_target = None;
+        self.ui.choices = None;
         self.ui.before_paste = None;
         self.close_precision(io);
         self.drop_clip(io);
@@ -525,6 +526,10 @@ impl App {
             } else if track.slot == Some(slot) {
                 track.slot = None;
             }
+        }
+        if slot != Slot::Audio {
+            self.read_clip_lines();
+            self.clip_reads();
         }
     }
 

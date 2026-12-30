@@ -587,6 +587,7 @@ fn tab_completes_what_a_command_takes() {
     let none = "";
     tab(":sub \t", ":sub", "de  en  next  off");
     tab("sub e\t", ":sub en", "en");
+    tab("sub 1\t", ":sub 1", "de");
     tab("sub2 \t", ":sub2", "next  off");
     tab("au x\t", ":au x", "no match");
     tab("ch \t", ":ch", "next  prev  1 Opening  2 Part A");

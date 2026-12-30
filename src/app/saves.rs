@@ -81,16 +81,17 @@ impl App {
         self.saving.iter().filter(|saving| !saving.given_up())
     }
 
-    /// The one `:cancel` stops: the last that was begun.
+    /// The one `:cancel` stops: the last that was begun when it was typed.
     pub(super) fn to_cancel(&self) -> Option<&Saving> {
-        self.wanted_files().next_back()
+        let named = |file: &&Saving| self.ui.cancels.as_ref().is_none_or(|part| *part == file.part);
+        self.wanted_files().rev().find(named)
     }
 
     /// Give up the file begun last. `tick` tells when nothing of it is left.
     pub(super) fn cancel_saving(&mut self) {
         if let Some(file) = self.to_cancel() {
-            file.give_up();
-            let text = format!("Stopping {}", file.file_name());
+            let what = if file.give_up() { "Stopping" } else { "Too late to stop" };
+            let text = format!("{what} {}", file.file_name());
             self.say_on(text);
         }
     }
@@ -121,13 +122,14 @@ impl App {
         let names = names.collect::<Vec<_>>().join(", ");
         // A picture is there before anybody could stop it.
         let slow = self.wanted_files().any(|saving| saving.percent().is_some());
-        let leave = match self.leaving {
-            None if slow => "  :cancel stops it",
-            None => "",
-            Some(_) if self.can_stay() => "   q leaves without it  Esc stays",
-            Some(_) => "   q leaves without it",
+        let [leave, short] = match self.leaving {
+            None if slow => ["  :cancel stops it"; 2],
+            None => [""; 2],
+            Some(_) if self.can_stay() => ["   q leaves without it  Esc stays", "  q loses it  Esc stays"],
+            Some(_) => ["   q leaves without it", "  q loses it"],
         };
-        [names, self.furthest_to_go().trim_start().into()].map(|what| format!("Saving {what}{leave}"))
+        let far = self.furthest_to_go();
+        [format!("Saving {names}{leave}"), format!("Saving{far}{short}")]
     }
 
     pub(super) fn say_saving(&mut self) {
@@ -191,6 +193,11 @@ impl App {
 
     /// Go on with the film after all.
     pub(super) fn stay(&mut self) {
+        // The film still plays when both keys came at once.
+        if self.leaving.is_none() && self.wanted_files().next().is_some() {
+            self.end = None;
+            (self.quality_pick, self.episode_pick) = (None, None);
+        }
         if let Some(paused) = self.leaving.take() {
             self.end = None;
             // What a caller was to play next goes with it.

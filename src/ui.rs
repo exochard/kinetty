@@ -429,7 +429,25 @@ pub fn layout(app: &App, now: Instant) -> Layout {
     } else if let Some(note) = note {
         // Over a playing picture only the words take cells.
         l.controls_top = Some(u32::from(c.y + 1) * s.cell_h());
-        let text = format!(" {} ", fit(&note.text, usize::from(c.w).saturating_sub(2), g.ell));
+        let mut whole = usize::from(c.w).saturating_sub(2);
+        if let Some(text) = app.saving_badge() {
+            let w = width(&text) + 2;
+            whole = whole.saturating_sub(w + 1);
+            let x = c.right().saturating_sub(w as u16);
+            push(
+                &mut l.items,
+                x,
+                c.y + 1,
+                vec![(format!(" {text} "), Role::Accent)],
+                None,
+                true,
+            );
+        }
+        let text = match note.short {
+            Some(short) if width(&note.text) > whole => short,
+            _ => note.text,
+        };
+        let text = format!(" {} ", fit(&text, whole, g.ell));
         push(&mut l.items, c.x, c.y + 1, vec![(text, note.role)], None, true);
     }
     if let (Some(menu), Some(pane)) = (app.ui.menus.last(), pane) {

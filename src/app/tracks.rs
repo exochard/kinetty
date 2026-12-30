@@ -98,6 +98,9 @@ impl App {
         self.set_track(slot, id);
         if slot != Slot::Audio && id.is_some() && self.subtitles_hidden() {
             self.show_subtitles(true);
+        } else if slot == Slot::Second && id.is_some() {
+            // mpv's own option may hide this one alone.
+            self.show_captions(CAPTIONS[1], true);
         }
     }
 

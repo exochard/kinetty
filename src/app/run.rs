@@ -336,7 +336,9 @@ pub fn run(
     let pictures = std::mem::take(&mut app.saving);
     // Nobody wants to hear of those they stopped themselves.
     let stopped: Vec<bool> = pictures.iter().map(Saving::given_up).collect();
-    pictures.iter().for_each(Saving::give_up);
+    for picture in &pictures {
+        picture.give_up();
+    }
     let mut unsaved: Vec<String> = app.ctx.store.iter().map(|_| queue.into()).collect();
     unsaved.extend((!app.unconfirmed.is_empty()).then(|| setting.into()));
     let wanted = pictures.iter().zip(&stopped).filter(|(_, stopped)| !**stopped);

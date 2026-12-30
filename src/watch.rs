@@ -391,7 +391,10 @@ impl Store {
             let kept = names.iter().enumerate().map(|(i, s)| keep(s).filter(|_| !served(i)));
             let kept: Vec<Option<String>> = kept.collect();
             let typed = |i: &usize| rules.origin(engine, &i.to_string(), &names[*i]) == Origin::Typed;
-            let typed = (0..names.len()).filter(typed).filter_map(|i| kept[i].clone()).collect();
+            // A file that is there twice counts as what may do less.
+            let (typed, listed): (Vec<usize>, Vec<usize>) = (0..names.len()).partition(typed);
+            let named = |of: Vec<usize>| of.into_iter().filter_map(|i| kept[i].clone()).collect::<HashSet<_>>();
+            let typed = named(typed).difference(&named(listed)).cloned().collect();
             // A stream or a deleted file leaves the list; the rest stays.
             kept.get(index)?.as_ref()?;
             let index = kept[..index].iter().flatten().count();

@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -114,6 +114,9 @@ pub fn names_after(kind: Kind, typed: &str) -> Vec<Choice> {
             }
             // Only a link has to be followed to know where it leads.
             let kind_of = entry.file_type().ok()?;
+            if !name.to_lowercase().starts_with(&begun.to_lowercase()) {
+                return None;
+            }
             if kind_of.is_dir() || kind_of.is_symlink() && entry.path().is_dir() {
                 return Some(name + "/");
             }
@@ -174,10 +177,16 @@ fn name(kind: Kind, film: &str, times: &[f64]) -> String {
     format!("{film}-{}.{}", times.join("-"), kind.ending())
 }
 
+const WANTED: u8 = 0;
+const GIVEN_UP: u8 = 1;
+/// It takes its name, and nobody can stop that.
+const PLACED: u8 = 2;
+
 /// Somebody waits for the file, and wants to know how far it is.
 #[derive(Clone, Default)]
 pub struct Order {
-    given_up: Arc<AtomicBool>,
+    /// [`WANTED`], [`GIVEN_UP`] or [`PLACED`], and only the first ever changes.
+    fate: Arc<AtomicU8>,
     /// It has come to its file, unless it was given up before.
     writes: Arc<AtomicBool>,
     percent: Arc<AtomicU32>,
@@ -185,10 +194,16 @@ pub struct Order {
 
 impl Order {
     pub fn wanted(&self) -> Result<(), String> {
-        match self.given_up.load(Ordering::SeqCst) {
-            true => Err(STOPPED.to_owned()),
-            false => Ok(()),
+        match self.fate.load(Ordering::SeqCst) {
+            GIVEN_UP => Err(STOPPED.to_owned()),
+            _ => Ok(()),
         }
+    }
+
+    /// Whether this came first: the file is given up or takes its name, never both.
+    fn settle(&self, fate: u8) -> bool {
+        let order = Ordering::SeqCst;
+        self.fate.compare_exchange(WANTED, fate, order, order).is_ok()
     }
 
     /// From here on whoever gives it up waits until nothing is left behind.
@@ -281,7 +296,9 @@ impl Saving {
                     let whole = fs::File::open(&part).and_then(|f| f.sync_all().and_then(|()| f.metadata()));
                     let size = whole.map_err(|e| said(&e))?.len();
                     // That can take seconds, and somebody may have changed their mind.
-                    order.wanted()?;
+                    if !order.settle(PLACED) {
+                        return Err(STOPPED.to_owned());
+                    }
                     place(&part, &file, over).map_err(|e| said(&e))?;
                     let folder = file.parent().filter(|f| !f.as_os_str().is_empty());
                     // Not every file system can, and the file is there.
@@ -316,9 +333,9 @@ impl Saving {
         self.done.load(Ordering::SeqCst)
     }
 
-    /// Nobody waits for it any more. It may be there already.
-    pub fn give_up(&self) {
-        self.order.given_up.store(true, Ordering::SeqCst);
+    /// Nobody waits for it any more. Whether that came in time to stop it.
+    pub fn give_up(&self) -> bool {
+        self.order.settle(GIVEN_UP)
     }
 
     pub fn given_up(&self) -> bool {
@@ -479,7 +496,7 @@ mod tests {
         let (_keep, picture) = std::sync::mpsc::channel();
         let file = std::env::temp_dir().join("kinetty-never.png");
         let saving = Saving::picture(file, "never".into(), false, 1, picture, || {}).unwrap();
-        saving.give_up();
+        assert!(saving.give_up());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(saving.end()));
         let ended = rx.recv_timeout(std::time::Duration::from_secs(5));
@@ -503,6 +520,15 @@ mod tests {
         let grey = || Ok(vec![9; 4]);
         let size = save(&file, false, grey(), false).unwrap();
         assert_eq!(fs::metadata(&file).unwrap().len(), size);
+        // Once it is there, nobody can stop it any more.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let there = Saving::picture(file.clone(), "shot".into(), true, 1, rx, || {}).unwrap();
+        tx.send(grey()).unwrap();
+        while !there.done() {
+            std::thread::yield_now();
+        }
+        assert!(!there.give_up() && !there.given_up());
+        assert_eq!(there.end(), Ok(size));
         // It came after the question whether it is there.
         fs::write(&file, "mine").unwrap();
         assert_eq!(

@@ -62,8 +62,16 @@ impl App {
         clip.captions = self.clip_slot().is_some() && !self.subtitles_hidden();
         self.ui.clip = Some(clip);
         self.set_prop("pause", "yes".into());
-        // The lines under the pictures come when they are read.
-        if let Some(slot) = self.clip_slot()
+        self.read_clip_lines();
+        Ok(())
+    }
+
+    /// Read the lines under the pictures of a clip, unless they are at hand. Of
+    /// a track mpv has yet to take they are read once it has.
+    pub(super) fn read_clip_lines(&mut self) {
+        if self.ui.clip.is_some()
+            && let Some(slot) = self.clip_slot()
+            && self.asked(slot.property()).is_none()
             && let Some(source) = Source::of(&self.engine, slot)
             && self.nav.track.as_ref() != Some(&source)
         {
@@ -71,7 +79,6 @@ impl App {
             let wake = move || drop(tx.send(AppEvent::DialogueRead));
             self.dialogue = crate::dialogue::Load::start(source, Then::Clip(slot), wake).ok();
         }
-        Ok(())
     }
 
     /// Where the captions of a clip come from: the usual place, or the one at
@@ -84,7 +91,9 @@ impl App {
 
     /// Whether the lines at hand are those of the captions in the clip.
     pub fn clip_has_lines(&self) -> bool {
-        self.clip_slot().is_some_and(|slot| self.has_read(slot))
+        // mpv still names the old track until it has taken the new one.
+        let taken = |slot: &Slot| self.asked(slot.property()).is_none();
+        self.clip_slot().filter(taken).is_some_and(|slot| self.has_read(slot))
     }
 
     /// From where to where the line goes that is spoken at `time`. mpv knows of
@@ -98,7 +107,8 @@ impl App {
             return Some([start + delay, end + delay]);
         }
         let number = |name: &str| self.engine.property(name)?.parse::<f64>().ok();
-        let [start, end] = match self.clip_slot()? {
+        let slot = self.clip_slot().filter(|slot| self.asked(slot.property()).is_none())?;
+        let [start, end] = match slot {
             Slot::Second => ["secondary-sub-start", "secondary-sub-end"],
             _ => ["sub-start", "sub-end"],
         };

@@ -228,6 +228,15 @@ impl App {
         self.ui.before_paste = None;
         // Of what the disk or the film had when Tab asked.
         self.ui.choices = None;
+        // Enter stops the file that was named, or none if that is done.
+        match k.code {
+            KeyCode::Enter => {}
+            KeyCode::Esc => self.ui.cancels = None,
+            _ => {
+                let last = self.wanted_files().next_back().map(|file| file.part.clone());
+                self.ui.cancels = last;
+            }
+        }
         let Some(ed) = self.ui.prompt.as_mut() else { return };
         match k.code {
             KeyCode::Esc => {

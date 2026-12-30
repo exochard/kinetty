@@ -185,6 +185,9 @@ fn whoever_stays_after_all_goes_on_with_the_film() {
     assert!(t.playing());
     t.send(format!(":0\rv:1:58\rv:clip {}/one\r\r", dir.display()).as_bytes());
     wait_for_trace(&trace, "say Saving", 1);
+    // Both at once: the player had no time to ask.
+    t.send(b"q\x1b[27u:vol 88\r");
+    t.sees("vol 88");
     t.send(b"q");
     t.see("the way out and the way back", |s| {
         s.iter()
@@ -267,6 +270,10 @@ fn a_clip_on_its_way_stays_in_sight_until_it_is_cancelled() {
             s.len() == usize::from(rows) && s.iter().any(|r| r.contains("Enter save") && r.contains("saving "))
         });
     }
+    t.send(b"y");
+    foot(&t, "a message in the clip view", &|r| {
+        r.contains("Copy requested") && r.contains("saving ")
+    });
     t.escape();
     // And beside a precise seek, and a message in a narrow window.
     t.send(b"p");
@@ -279,6 +286,19 @@ fn a_clip_on_its_way_stays_in_sight_until_it_is_cancelled() {
     t.send(b"y");
     foot(&t, "a narrow row", &|r| r.contains("Copy req") && r.contains("saving "));
     t.resize(120, 40);
+    // One done while its name stands on the command line takes no other along.
+    t.send(b":0\rv:9\rv");
+    t.send(format!(":clip {}/three\r\r:cancel", dir.display()).as_bytes());
+    let three = dir.join("three.mp4");
+    let start = std::time::Instant::now();
+    while !three.exists() {
+        assert!(start.elapsed().as_secs() < 60, "three.mp4 is not there");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    wait_for_trace(&trace, "say Saved", 1);
+    t.send(b"\r");
+    wait_for_trace(&trace, "say nothing is being saved", 2);
+    std::fs::remove_file(three).unwrap();
     // The one begun last goes first, and says so beforehand.
     t.send(b":cancel");
     foot(&t, "which one", &|r| {

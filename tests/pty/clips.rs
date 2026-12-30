@@ -491,13 +491,13 @@ fn a_clip_takes_the_captions_one_sees_of_a_file_with_several() {
         ],
         &dir.join("film.mks"),
     );
-    let white = |name: &str, given: &[&str], keys: &str| {
+    let white = |name: &str, given: &[&str], keys: &str, inside: &str| {
         let trace = dir.join(format!("trace-{name}"));
         let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
         let given = args(&[given, &[film.to_str().unwrap()]].concat());
         let mut t = Term::spawn(name, true, &given, Stdio::null(), &env);
         assert!(t.playing());
-        t.send(format!(" {keys}:clip {}/{name}\r\r", dir.display()).as_bytes());
+        t.send(format!(" {keys}:clip {}/{name}\r{inside}\r", dir.display()).as_bytes());
         wait_for_trace(&trace, "say Saved", 1);
         t.send(b"q");
         assert_eq!(t.wait_exit(), Some(0));
@@ -518,11 +518,12 @@ fn a_clip_takes_the_captions_one_sees_of_a_file_with_several() {
         );
         std::fs::read(raw).unwrap().iter().filter(|p| **p > 120).count()
     };
-    let (one, other) = (white("one", &[], ""), white("other", &[], "s"));
+    let (one, other) = (white("one", &[], "", ""), white("other", &[], "s", ""));
     assert!(one > 5 && other > one * 2, "{one} {other}");
-    // Hidden over the film, they are still in a clip that says so.
+    // Hidden over the film, they are in a clip only when its own key says so.
     let hidden = ["--set", "engine.options.sub-visibility=\"no\""];
-    assert_eq!(white("hidden", &hidden, "s"), one);
+    assert_eq!(white("hidden", &hidden, "", ""), 0);
+    assert_eq!(white("back", &hidden, "", "s"), one);
 }
 
 #[test]

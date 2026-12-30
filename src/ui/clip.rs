@@ -232,8 +232,21 @@ fn layout_clip_times(clip: &crate::clip::Clip, l: &mut Layout, line: Rect, at: [
 
 /// The keys, and what becomes of the clip. A message takes their place.
 fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect, g: &Glyph) {
-    let whole = usize::from(r.width);
+    let mut whole = usize::from(r.width);
     if let Some(note) = status_note(app, g) {
+        // A file on its way stays in sight beside a message, too.
+        if let Some(text) = app.saving_badge() {
+            let w = width(&text);
+            whole = whole.saturating_sub(w + 2);
+            push(
+                &mut l.items,
+                r.right() - w as u16,
+                r.y,
+                vec![(text, Role::Accent)],
+                None,
+                true,
+            );
+        }
         push(
             &mut l.items,
             r.x,

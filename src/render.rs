@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::gl::{Api, Surface};
 use crate::kitty::{self, Frame, FramePixels, Placement, SharedFrame, Stretch, Transport};
 use crate::link::Plan;
 use crate::mpv::{Mpv, RenderContext};
@@ -237,7 +238,11 @@ fn open_context(
     let wanted = std::env::var("KINETTY_RENDERER").unwrap_or_default();
     if wanted != "software" {
         let open = |s| RenderContext::new_gl(mpv.clone(), s, signal.clone()).map_err(|e| e.to_string());
-        match crate::gl::Surface::new(wanted == "gpu").and_then(open) {
+        let surface = |apis: &[Api]| Surface::new(wanted == "gpu", apis);
+        // mpv may refuse a context the driver gave.
+        let again = |e| surface(&[Api::Es3]).and_then(open).map_err(|_| e);
+        let ctx = surface(&[Api::Desktop, Api::Es3]).and_then(|surface| open(surface).or_else(again));
+        match ctx {
             Ok(ctx) => {
                 stats.gpu.store(true, Ordering::SeqCst);
                 return Ok(ctx);

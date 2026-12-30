@@ -277,7 +277,7 @@ impl Context {
                 .chapters
                 .into_iter()
                 .map(|c| Chapter {
-                    title: c.title,
+                    title: crate::text::redact(&c.title),
                     time: c.time,
                 })
                 .collect(),
@@ -346,6 +346,8 @@ pub struct Ui {
     pub prompt: Option<Editor>,
     /// What Tab found for the command line that reads so.
     pub choices: Option<(String, Vec<Choice>)>,
+    /// The file `:cancel` spoke of when the last key was typed, by its part.
+    cancels: Option<std::path::PathBuf>,
     /// The command line as it was before the paste that arrives.
     before_paste: Option<Editor>,
     pub searching: bool,
@@ -590,6 +592,7 @@ impl App {
                 size,
                 prompt: None,
                 choices: None,
+                cancels: None,
                 before_paste: None,
                 searching: false,
                 last_command: None,
@@ -1045,7 +1048,9 @@ impl App {
                 self.let_go();
                 false
             }
-            AppEvent::DialogueRead | AppEvent::NotSaved | AppEvent::Saved => false,
+            // The badge counts on where the message does not stand.
+            AppEvent::Saved => self.saving_badge().is_some(),
+            AppEvent::DialogueRead | AppEvent::NotSaved => false,
         }
     }
 }

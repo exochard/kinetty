@@ -233,9 +233,11 @@ impl App {
             let track = |track: &Track| {
                 let lang = crate::text::language(&track.lang).to_lowercase();
                 let same = |found: Option<&Track>| found.is_some_and(|found| found.id == track.id);
+                let number = !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit());
                 let lang = Some(lang).filter(|lang| {
                     let pick = command::track(lang);
-                    matches!(pick, Ok(pick @ TrackPick::Lang(_)) if self.find_track(slot, &pick).is_ok_and(same))
+                    !number
+                        && matches!(pick, Ok(pick @ TrackPick::Lang(_)) if self.find_track(slot, &pick).is_ok_and(same))
                 });
                 // A language stands for the first track that has it.
                 // Three letters go on as the file has them.
@@ -413,6 +415,7 @@ impl App {
             }
         };
         self.execute(cmd, target.filter(|(text, _)| *text == ed.text).map(|(_, t)| t), io);
+        self.ui.cancels = None;
     }
 
     pub(super) fn execute(&mut self, cmd: Command, target: Option<f64>, io: &mut Io<'_>) {

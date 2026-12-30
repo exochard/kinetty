@@ -132,7 +132,7 @@ pub unsafe extern "C" fn get_proc_address(_ctx: *mut c_void, name: *const c_char
 /// The kinds of OpenGL mpv draws with, best first. Drivers of small machines
 /// often have only the second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Api {
+pub enum Api {
     Desktop,
     Es3,
 }
@@ -222,8 +222,9 @@ fn egl_failure(what: &str) -> String {
 impl Surface {
     /// An OpenGL context, current on this thread, on the first display that
     /// offers one. OpenGL drawn by the processor is slower than mpv's own
-    /// software renderer, and taken only when `any` will do.
-    pub fn new(any: bool) -> Result<Self, String> {
+    /// software renderer, and taken only when `any` will do. The `apis` are tried
+    /// in their order.
+    pub fn new(any: bool, apis: &[Api]) -> Result<Self, String> {
         let mut why = "no headless EGL display".to_string();
         for display in displays() {
             let (mut major, mut minor) = (0, 0);
@@ -233,7 +234,7 @@ impl Surface {
                 why = format!("no headless EGL display (EGL error {:#x})", unsafe { eglGetError() });
                 continue;
             }
-            match Self::on(display) {
+            match Self::on(display, apis) {
                 Ok(surface) => match surface.software().filter(|_| !any) {
                     Some(name) => why = format!("{name} draws without a GPU"),
                     None => return Ok(surface),
@@ -254,9 +255,9 @@ impl Surface {
     }
 
     /// A context on an initialized display; the display is terminated on failure.
-    fn on(display: EglDisplay) -> Result<Self, String> {
+    fn on(display: EglDisplay, apis: &[Api]) -> Result<Self, String> {
         let mut first = None;
-        for api in [Api::Desktop, Api::Es3] {
+        for &api in apis {
             for ground in [Ground::None, Ground::Pbuffer] {
                 match Self::with(display, api, ground) {
                     Ok(surface) => return Ok(surface),
@@ -289,8 +290,12 @@ impl Surface {
             if eglBindAPI(name) == 0 {
                 return Err(egl_failure("selecting OpenGL"));
             }
-            // A headless display has no window surfaces; ask for offscreen ones.
-            let attribs = [EGL_RENDERABLE_TYPE, bit, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE];
+            // Left out, it would ask for windows, which a headless display has not.
+            let surfaces = match ground {
+                Ground::None => 0,
+                Ground::Pbuffer => EGL_PBUFFER_BIT,
+            };
+            let attribs = [EGL_RENDERABLE_TYPE, bit, EGL_SURFACE_TYPE, surfaces, EGL_NONE];
             let mut config = std::ptr::null_mut();
             let mut count = 0;
             if eglChooseConfig(display, attribs.as_ptr(), &mut config, 1, &mut count) == 0 || count < 1 {
