@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use super::harness::{STATION, Term, args, captioned, clip, ffmpeg, manifest, paused, scratch, wait_for_trace};
+use super::harness::{BIN, STATION, Term, args, captioned, clip, ffmpeg, manifest, paused, scratch, wait_for_trace};
 
 #[test]
 fn dialogue_says_when_there_is_none() {
@@ -523,8 +523,20 @@ fn captions_in_a_legacy_encoding_read_as_mpv_shows_them() {
     assert!(t.playing());
     wait_for_trace(&trace, "file loaded", 1);
     t.send(b" D");
+    // Before 0.42 mpv, with API 2.6, keeps to itself what it read.
+    let report = Command::new(BIN).arg("--report").output().unwrap();
+    let report = String::from_utf8(report.stdout).unwrap();
+    let minor = report
+        .split("client API 2.")
+        .nth(1)
+        .and_then(|r| r.lines().next()?.parse::<u32>().ok());
+    let told = if minor.unwrap() >= 6 {
+        "Caf\u{e9} au lait"
+    } else {
+        "These subtitles are not UTF-8"
+    };
     assert!(
-        t.wait_for("Caf\u{e9} au lait"),
+        t.wait_for(told),
         "{}",
         t.output().rsplit("Reading").next().unwrap_or("")
     );

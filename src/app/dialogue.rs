@@ -150,7 +150,12 @@ impl App {
                 _ => "sub-lines",
             };
             let Some(text) = self.engine.property(name) else {
-                return self.replay_unseen(slot, lines, now);
+                // Before 0.42 mpv lists no lines. Those that are text can be read.
+                let text = self.media.track(slot).is_some_and(|t| !t.pictures());
+                return match Source::of(&self.engine, slot).filter(|_| text) {
+                    Some(source) => self.read_dialogue(source, Then::Replay { slot, lines, now }),
+                    None => self.replay_unseen(slot, lines, now),
+                };
             };
             read = Transcript::from_mpv(&text).unwrap_or_default();
             &read

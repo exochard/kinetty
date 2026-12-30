@@ -532,10 +532,17 @@ fn title(property: impl Fn(&str) -> Option<String>) -> Option<String> {
 fn noted(reason: &mut Option<(bool, String)>, prefix: &str, level: &str, text: &str) -> EngineEvent {
     let text = text.trim_end();
     let site = prefix == "ytdl_hook" && text.starts_with("ERROR: ");
-    let better = |(page, why): &(bool, String)| site && !page && !why.ends_with(" 404");
-    if matches!(level, "error" | "fatal") && reason.as_ref().is_none_or(better) {
+    let better = |(page, why): &(bool, String)| site && !page && !why.contains("HTTP error 404");
+    // What a server refuses is only a warning to FFmpeg before version 9.
+    let refused = prefix == "ffmpeg" && level == "warn" && text.contains("HTTP error ");
+    if (refused || matches!(level, "error" | "fatal")) && reason.as_ref().is_none_or(better) {
         let told = text.strip_prefix("error: ").unwrap_or(text);
         let told = told.strip_prefix("ERROR: ").unwrap_or(told);
+        // Some FFmpegs begin with the protocol and end with what the server calls it.
+        let told = ["http: ", "https: "]
+            .iter()
+            .find_map(|p| told.strip_prefix(p))
+            .unwrap_or(told);
         *reason = Some((prefix == "ytdl_hook", told.trim_end_matches('.').to_owned()));
     }
     EngineEvent::Log(format!("[{prefix}] {level}: {text}"))
@@ -633,8 +640,11 @@ mod tests {
         options.push(("profile".into(), "pseudo-gui".into()));
         options.extend(owned_options());
         let mpv = Mpv::new(&options).unwrap();
+        let plain = Mpv::new(&base_options()).unwrap();
         for (name, value) in owned_options() {
-            assert_eq!(mpv.property(&name).as_deref(), Some(&*value), "{name}");
+            // Some versions do not give every option back.
+            let shown = plain.property(&name).map(|_| value);
+            assert_eq!(mpv.property(&name), shown, "{name}");
         }
     }
 

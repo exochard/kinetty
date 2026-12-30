@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use super::harness::{BIN, SHELL_JOB, Term, args, clip, ffmpeg, manifest, scratch, wait_for_trace};
+use super::harness::{BIN, SHELL_JOB, Term, args, clip, ffmpeg, manifest, private, scratch, wait_for_trace};
 
 #[test]
 fn a_caller_session_never_writes_settings() {
@@ -56,7 +56,7 @@ fn session_selects_primary_captions_without_input() {
         "options": {"ao":"null","hwdec":"no"},
         "sub_files": [{"path":primary,"lang":"eng"}, {"path":alt,"lang":"ita"}]
     });
-    std::fs::write(&path, body.to_string()).unwrap();
+    private(&path, &body.to_string());
     let mut t = Term::spawn(
         "primary",
         true,

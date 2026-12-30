@@ -4,7 +4,9 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use super::harness::{Arrives, SOURCE, TAKEN, Term, args, clip, manifest, paused, scratch, serve_film, wait_for_trace};
+use super::harness::{
+    Arrives, SOURCE, TAKEN, Term, args, clip, manifest, paused, private, scratch, serve_film, wait_for_trace,
+};
 
 #[test]
 fn the_prompt_keeps_q_and_enter_sends_one_seek() {
@@ -91,7 +93,7 @@ fn navigation_keeps_marks_and_requests_an_episode() {
         "options":{"ao":"null","hwdec":"no"},"sub_files":[{"path":sub,"lang":"eng"}],
         "episodes":[["1","First"],["2","Second"]],"episode":"1","marks":{"a":2.0}
     });
-    std::fs::write(&path, body.to_string()).unwrap();
+    private(&path, &body.to_string());
     let trace = dir.join("trace.txt");
     let mut t = Term::spawn(
         "nav-tty",

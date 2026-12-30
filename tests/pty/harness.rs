@@ -756,7 +756,6 @@ pub(super) fn more_pictures(t: &Term, count: usize) {
 }
 
 pub(super) fn manifest(dir: &Path, source: &str, extra: &str, sock: Option<&Path>) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let result = dir.join("result.json");
     let path = dir.join("session.json");
     let body = format!(
@@ -766,9 +765,16 @@ pub(super) fn manifest(dir: &Path, source: &str, extra: &str, sock: Option<&Path
         serde_json::to_string(&sock).unwrap(),
         result.display()
     );
-    std::fs::write(&path, body).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    private(&path, &body);
     (path, result)
+}
+
+/// Write a file that nobody else can read, whatever is usual here. The player
+/// takes no other manifest.
+pub(super) fn private(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 /// Serve a directory over HTTP/1.1 on loopback, one thread per connection.
