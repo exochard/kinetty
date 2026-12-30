@@ -19,28 +19,26 @@ fn the_prompt_keeps_q_and_enter_sends_one_seek() {
         Stdio::null(),
         &[("KINETTY_TRACE", &trace_s)],
     );
-    assert!(t.playing(Duration::from_secs(10)));
+    assert!(t.playing());
     t.send(b" ");
-    std::thread::sleep(Duration::from_millis(400));
+    wait_for_trace(&trace, "cycle pause", 1);
     t.send(b":bogus\r");
-    assert!(t.wait_for("command not found", Duration::from_secs(5)));
+    assert!(t.wait_for("command not found"));
     t.send(b":speed 99\r");
-    assert!(t.wait_for("speed must be", Duration::from_secs(5)));
+    assert!(t.wait_for("speed must be"));
     t.send(b":seek +5q");
-    std::thread::sleep(Duration::from_millis(400));
+    t.sees(":seek +5q");
     assert!(t.child.try_wait().unwrap().is_none(), "q in the prompt quit playback");
-    t.send(b"\x1b");
-    std::thread::sleep(Duration::from_millis(300));
+    t.escape();
     t.send(b":jum\t\r");
-    std::thread::sleep(Duration::from_millis(500));
+    wait_for_trace(&trace, "seek ", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let log = std::fs::read_to_string(&trace).unwrap();
     let seeks: Vec<&str> = log.lines().filter(|l| l.starts_with("seek ")).collect();
     assert_eq!(seeks.len(), 1, "{log}");
     assert!(seeks[0].ends_with(" absolute"), "{log}");
     assert_eq!(log.lines().filter(|l| *l == "cycle pause").count(), 1, "{log}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -55,10 +53,9 @@ fn a_loop_ends_with_its_file() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     wait_for_trace(&trace, "file loaded", 1);
-    assert!(t.wait_for("0:06", wait));
+    assert!(t.wait_for("0:06"));
     t.send(b" :1\rv:2\rv");
     wait_for_trace(&trace, "say Loop 0:01", 1);
     t.send(b">");
@@ -75,8 +72,7 @@ fn a_loop_ends_with_its_file() {
         .unwrap();
     assert!(at.parse::<f64>().unwrap() > 2.2, "still looping at {at}\n{log}");
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -104,22 +100,21 @@ fn navigation_keeps_marks_and_requests_an_episode() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    let wait = Duration::from_secs(5);
     assert!(!t.sees("subs en").is_empty());
     t.send(b" /hello\r");
     assert!(
-        t.wait_for("1/2", wait),
+        t.wait_for("1/2"),
         "{}",
         t.output().chars().rev().take(180).collect::<String>()
     );
     t.send(b"Mb");
-    assert!(t.wait_for("Mark b", wait));
+    assert!(t.wait_for("Mark b"));
     t.send(b"vnvv'a:b 99\r");
-    assert!(t.wait_for("no such episode", wait));
+    assert!(t.wait_for("no such episode"));
     t.send(b":ls\r");
-    assert!(t.wait_for("Second", wait));
+    assert!(t.wait_for("Second"));
     t.send(b":b 2\r");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let r: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
     assert_eq!(r["reason"], "episode");
     assert_eq!(r["episode"], "2");
@@ -135,7 +130,6 @@ fn navigation_keeps_marks_and_requests_an_episode() {
     ] {
         assert!(log.lines().any(|line| line == event), "{event} missing from {log}");
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -149,7 +143,7 @@ fn a_seek_to_what_has_not_arrived_says_that_it_waits() {
         Stdio::null(),
         &[],
     );
-    assert!(t.playing(Duration::from_secs(8)), "{}", t.output());
+    assert!(t.playing(), "{}", t.output());
     let state = |screen: &[String]| {
         let waits = |row: &String| row.contains("WAIT  0:21  seeking") && row.ends_with("0:30");
         screen.iter().any(waits)
@@ -164,7 +158,7 @@ fn a_seek_to_what_has_not_arrived_says_that_it_waits() {
     t.send(b"gg");
     t.see("no controls", |screen| screen.iter().all(|row| !row.contains("0:30")));
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -179,19 +173,19 @@ fn counted_motions_repeat_history_and_custom_keys() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    assert!(t.playing(Duration::from_secs(10)));
+    assert!(t.playing());
     t.send(b" ");
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_trace(&trace, "cycle pause", 1);
     t.send(b"gg2l50%3h7G101%");
-    assert!(t.wait_for("percentage from 0 to 100", Duration::from_secs(5)));
+    assert!(t.wait_for("percentage from 0 to 100"));
     t.send(b":20%\r:bogus\r@:");
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_trace(&trace, "seek ", 7);
     t.send(b":+2\r");
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_trace(&trace, "seek ", 8);
     t.send(b"@:");
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_trace(&trace, "seek ", 9);
     t.send(b":20\x12\rq");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let log = std::fs::read_to_string(&trace).unwrap();
     let seeks: Vec<_> = log.lines().filter_map(|line| line.strip_prefix("seek ")).collect();
     assert_eq!(
@@ -211,7 +205,6 @@ fn counted_motions_repeat_history_and_custom_keys() {
         "{log}"
     );
     assert!(log.lines().any(|line| line == "cycle mute"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -230,31 +223,29 @@ fn standalone_directory_playlist_can_be_edited_and_navigated() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait), "{}", t.output());
+    assert!(t.playing(), "{}", t.output());
     t.send(b" :ls\r");
-    assert!(t.wait_for("charlie.mkv", wait), "{}", t.output());
+    assert!(t.wait_for("charlie.mkv"), "{}", t.output());
     t.send(b"d");
-    assert!(t.wait_for("Keep the playing item", wait), "{}", t.output());
+    assert!(t.wait_for("Keep the playing item"), "{}", t.output());
     // Move bravo below charlie, remove it and play the new second entry.
     t.send(b"jJdh:b 3\r");
     wait_for_trace(&trace, "say no such playlist item", 1);
     t.send(b":b 2\r");
     wait_for_trace(&trace, "file loaded", 2);
     t.send(b"50%");
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_trace(&trace, "seek ", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let log = std::fs::read_to_string(trace).unwrap();
     assert!(log.lines().any(|line| line == "seek 3.000 absolute"), "{log}");
     assert_eq!(std::fs::read_dir(media).unwrap().count(), 3);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn paused_prompt_draws_the_last_key_without_another_event() {
     let mut t = Term::spawn("prompt-latency", true, &args(&[SOURCE]), Stdio::null(), &[]);
-    assert!(t.playing(Duration::from_secs(10)));
+    assert!(t.playing());
     t.send(b" /");
     t.sees("/█");
     // A key right behind another falls between two draws. Without its own
@@ -266,13 +257,12 @@ fn paused_prompt_draws_the_last_key_without_another_event() {
         t.send(first.as_bytes());
         std::thread::sleep(Duration::from_millis(8));
         t.send(second.as_bytes());
-        t.wait_for(second, Duration::from_millis(200))
+        t.wait_for_within(second, Duration::from_millis(200))
     });
     assert!(prompt.count() >= 3);
-    t.send(b"\x1b");
-    std::thread::sleep(Duration::from_millis(300));
+    t.escape();
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -286,7 +276,7 @@ fn jumps_follow_commands_and_percentage_keys() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    assert!(t.playing(Duration::from_secs(5)));
+    assert!(t.playing());
     t.send(b" 20%:15\r");
     wait_for_trace(&trace, "seek 15.000", 1);
     t.send(b"\x1bh");
@@ -294,8 +284,7 @@ fn jumps_follow_commands_and_percentage_keys() {
     t.send(b"\x1bl");
     wait_for_trace(&trace, "seek 15.000", 2);
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -318,8 +307,7 @@ fn quick_steps_add_up_before_mpv_confirms_them() {
         Stdio::null(),
         &[],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     t.send(b" ");
     wait_for_trace(&t.trace, "cycle pause", 1);
     for (keys, last) in [
@@ -334,8 +322,7 @@ fn quick_steps_add_up_before_mpv_confirms_them() {
         wait_for_trace(&t.trace, last, 1);
     }
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -355,7 +342,7 @@ fn times_reach_the_last_frame_and_forward_never_goes_back() {
     t.send(b"G");
     wait_for_trace(&t.trace, "seek 9.500 absolute", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -369,7 +356,7 @@ fn a_drag_lands_where_the_button_is_released() {
     t.send(b"\x1b[<0;12;11M\x1b[<32;22;11M\x1b[<0;12;4m");
     wait_for_trace(&t.trace, "seek 7.297 absolute", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -385,22 +372,20 @@ fn a_film_without_a_picture_shows_its_controls_at_once() {
     let mut t = Term::spawn("sound-tty", true, &args(&[sound.to_str().unwrap()]), Stdio::null(), &[]);
     t.sees("0:20");
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
 fn a_key_before_the_media_opens_says_so() {
     // The pipe stays empty, so the player waits like on a slow connection.
     let mut t = Term::spawn("early", true, &args(&["-"]), Stdio::piped(), &[]);
-    let wait = Duration::from_secs(5);
-    assert!(t.wait_for(TAKEN, wait));
+    assert!(t.wait_for(TAKEN));
     t.send(b"l");
     wait_for_trace(&t.trace, "say Waiting for media", 1);
     t.send(b":15\r");
     wait_for_trace(&t.trace, "say Waiting for media", 2);
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -419,8 +404,7 @@ fn a_film_without_an_end_plays_like_one_of_unknown_length() {
         Stdio::null(),
         &[],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     // Each is drawn before the next one comes.
     t.send(b" p");
     wait_for_trace(&t.trace, "say Preview needs a seekable timeline", 1);
@@ -429,8 +413,7 @@ fn a_film_without_an_end_plays_like_one_of_unknown_length() {
     t.send(b"i");
     t.sees("Playback inspector");
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0), "{}", t.output());
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0), "{}", t.output());
 }
 
 #[test]
@@ -456,11 +439,10 @@ fn a_stream_that_breaks_off_did_not_end() {
     let (session, result) = manifest(&dir, &source, "", None);
     let session = ["--session", session.to_str().unwrap()];
     let mut t = Term::spawn("torn-tty", true, &session, Stdio::null(), &[]);
-    assert_eq!(t.wait_exit(Duration::from_secs(15)), Some(1));
+    assert_eq!(t.wait_exit(), Some(1));
     let ended: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
     assert_eq!(ended["reason"], "error", "{ended}");
     assert!(ended["position"].as_f64().unwrap() > 1.0, "{ended}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -500,11 +482,10 @@ fn preview_and_dialogue_only_seek_on_commit() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     wait_for_trace(&trace, "file loaded", 1);
     t.send(b" D");
-    assert!(t.wait_for("Hello again", wait));
+    assert!(t.wait_for("Hello again"));
     t.send(b"/hello\rj");
     wait_for_trace(&trace, "filter kept ", 1);
     t.send(b"\r");
@@ -512,7 +493,7 @@ fn preview_and_dialogue_only_seek_on_commit() {
     t.send(b"pk.");
     wait_for_trace(&trace, "thumbnail ", 1);
     t.send(b"y");
-    assert!(t.wait_for("\x1b]52;c;", wait));
+    assert!(t.wait_for("\x1b]52;c;"));
     t.send(b"\x1b");
     wait_for_trace(&trace, "raw Esc", 1);
     let log = std::fs::read_to_string(&trace).unwrap();
@@ -528,8 +509,7 @@ fn preview_and_dialogue_only_seek_on_commit() {
             .any(|l| l.starts_with("seek ") && l.ends_with(" absolute+exact"))
     );
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -553,5 +533,5 @@ fn a_paste_that_is_too_long_is_left_out_and_said_so() {
     t.send(b"\r");
     t.sees("vol 55");
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(20)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }

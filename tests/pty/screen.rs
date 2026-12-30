@@ -11,25 +11,24 @@ use super::harness::{
 fn help_shows_jump_keys_over_video() {
     let source = clip(30);
     let mut t = Term::spawn("help", true, &args(&[&source]), Stdio::null(), &[]);
-    let wait = Duration::from_secs(5);
-    assert!(t.wait_for("skip opening", wait));
+    assert!(t.wait_for("skip opening"));
     t.send(b" ?");
-    assert!(t.wait_for("Keys and commands", wait));
+    assert!(t.wait_for("Keys and commands"));
     // The panel stands beside the picture, which keeps its own columns.
     let screen = t.sees("Previous position");
     let line = |r: &String| r.chars().nth(73) == Some('│');
     assert!(screen[1..39].iter().all(line), "{screen:?}");
-    assert!(t.wait_for("Alt-h", wait));
-    assert!(t.wait_for("Alt-l", wait));
+    assert!(t.wait_for("Alt-h"));
+    assert!(t.wait_for("Alt-l"));
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
 fn paused_controls_show_only_contextual_actions() {
     let source = clip(30);
     let mut t = Term::spawn("controls", true, &args(&[&source]), Stdio::null(), &[]);
-    assert!(t.wait_for("skip opening", Duration::from_secs(10)));
+    assert!(t.wait_for("skip opening"));
     t.send(b" ");
     t.sees("PAUSE");
     let output = t.output();
@@ -45,12 +44,12 @@ fn paused_controls_show_only_contextual_actions() {
         "{screen:?}"
     );
     // The test terminal is 1200x800. A 16:9 clip fits in 1200x675.
-    assert!(t.wait_for("s=1200,v=675,", Duration::from_secs(5)));
+    assert!(t.wait_for("s=1200,v=675,"));
     t.send(b"f");
-    assert!(t.wait_for("s=1200,v=800,", Duration::from_secs(5)));
+    assert!(t.wait_for("s=1200,v=800,"));
     t.sees("Fill · crop to terminal");
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 /// The interface stays with the terminal's own colours, greys and one violet;
@@ -60,7 +59,7 @@ fn the_default_look_keeps_to_its_few_colours() {
     let source = clip(30);
     for (name, env) in [("dark-look", &[][..]), ("light-look", &[(LIGHT, "1")][..])] {
         let mut t = Term::spawn(name, true, &args(&[&source]), Stdio::null(), env);
-        assert!(t.playing(Duration::from_secs(5)));
+        assert!(t.playing());
         t.see("the clock", |s| s.iter().any(|r| r.contains("PLAY")));
         let from = t.output().len();
         for keys in [
@@ -77,7 +76,7 @@ fn the_default_look_keeps_to_its_few_colours() {
         }
         let output = t.output();
         t.send(b"q");
-        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
         let mut seen = std::collections::BTreeSet::new();
         for part in output[from..].split("8;2;").skip(1) {
             let mut n = part.split([';', 'm']).map_while(|v| v.parse::<i32>().ok());
@@ -102,8 +101,7 @@ fn the_inspector_distinguishes_the_stream_rate_and_video_clock() {
         Stdio::null(),
         &[],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     t.send(b"i");
     for expected in [
         "Playback inspector",
@@ -115,14 +113,13 @@ fn the_inspector_distinguishes_the_stream_rate_and_video_clock() {
         "Written",
         "Encode + flush",
     ] {
-        assert!(t.wait_for(expected, wait), "missing {expected}");
+        assert!(t.wait_for(expected), "missing {expected}");
     }
     t.send(b"l");
     t.sees("Player RSS");
     t.send(b"h");
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 /// The rows of the controls: over the timeline, the timeline and under it.
@@ -137,7 +134,7 @@ fn the_play_head_carries_the_state_the_time_and_the_chapter() {
         let env = [("NO_COLOR", "1")];
         let (film, env) = (clip(30), if no_color { &env[..] } else { &[] });
         let mut t = Term::spawn(&format!("head-{no_color}"), true, &args(&[&film]), Stdio::null(), env);
-        assert!(t.playing(Duration::from_secs(5)));
+        assert!(t.playing());
         t.send(b" :15\r");
         // The words begin where the cross is, and a gap stands where the second
         // chapter begins.
@@ -175,7 +172,7 @@ fn the_play_head_carries_the_state_the_time_and_the_chapter() {
         t.send(b"\x1b");
         t.sees("PAUSE");
         t.send(b"q");
-        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
     }
 }
 
@@ -220,22 +217,22 @@ fn a_wave_follows_the_pointer_and_sinks_when_it_leaves() {
     t.send(b"\x1b");
     t.see("a line after it", |_| swell(&t).is_none());
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 
     // Without colours a mark on the line is enough.
     let mut t = Term::spawn("no-wave", true, &args(&[&film]), Stdio::null(), &[("NO_COLOR", "1")]);
-    assert!(t.playing(PATIENCE));
+    assert!(t.playing());
     t.send(b" \x1b[<35;60;39M");
     t.sees(" 0:14 ");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(swell(&t), None);
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
 fn a_precise_seek_shows_the_picture_it_looks_at() {
-    let (dir, film) = captioned("precise", STATION.as_bytes());
+    let (_dir, film) = captioned("precise", STATION.as_bytes());
     let mut t = paused("precise-tty", &["--set", "ui.hide_after=60", &film], 160, 45);
     let from = t.output().len();
     t.send(b"p");
@@ -274,8 +271,7 @@ fn a_precise_seek_shows_the_picture_it_looks_at() {
     t.send(b"\x1b");
     t.sees("PAUSE");
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 /// The key that skips an opening shows for a while where one begins, on the
@@ -286,7 +282,7 @@ fn the_key_to_skip_comes_with_the_status_line() {
     let row = |t: &Term| t.screen()[39].clone();
     let options = ["--start", "5", "--set", "ui.hide_after=1", &film];
     let mut t = Term::spawn("skip-line", true, &args(&options), Stdio::null(), &[]);
-    assert!(t.playing(PATIENCE));
+    assert!(t.playing());
     t.see("nothing", |s| s[39].is_empty());
     t.send(b":0\r");
     t.see("the offer", |s| {
@@ -294,7 +290,7 @@ fn the_key_to_skip_comes_with_the_status_line() {
     });
     t.see("nothing again", |s| s[39].is_empty());
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     // Without room for all its words the offer is shorter, and the others stay.
     let mut t = paused("skip-narrow", &[&film], 20, 12);
     t.send(b":0\rm");
@@ -303,11 +299,11 @@ fn the_key_to_skip_comes_with_the_status_line() {
         has("Tab skip") && has("muted") && !has("opening")
     });
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     // Where the controls never show, a message has the same words.
     let options = ["--start", "5", "--set", "ui.controls=hidden", &film];
     let mut t = Term::spawn("skip-words", true, &args(&options), Stdio::null(), &[]);
-    assert!(t.playing(PATIENCE));
+    assert!(t.playing());
     t.send(b":0\r");
     t.see("the offer", |s| s[39].trim() == "Tab skip opening");
     t.see("nothing again", |s| s[39].is_empty());
@@ -321,7 +317,7 @@ fn the_key_to_skip_comes_with_the_status_line() {
     assert!(row(&t).contains("frobnicate"), "{}", row(&t));
     t.sees("Tab skip opening");
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -346,7 +342,7 @@ fn the_status_line_keeps_the_title_as_long_as_it_can() {
         has(s, &["No subtitles"]) && !has(s, &["the-long-way-home"])
     });
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 
     // Of a failure the reason goes first; the playlist has it.
     let notes = dir.join("notes.mp4");
@@ -374,8 +370,7 @@ fn the_status_line_keeps_the_title_as_long_as_it_can() {
     let list = t.see("the list", |s| s.iter().any(|r| r.contains("did not play: ")));
     assert!(!has(&list, &["notes.mp4"]), "{}", list.join("\n"));
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -399,7 +394,7 @@ fn names_in_any_script_fit_the_timeline() {
             // Under the play head, whatever the name before it is made of.
             let film = args(&[film.to_str().unwrap()]);
             let mut t = Term::spawn(&format!("scripts-{i}-{no_color}"), true, &film, Stdio::null(), &env);
-            assert!(t.playing(PATIENCE), "{}", t.stderr());
+            assert!(t.playing(), "{}", t.stderr());
             t.send(b" ");
             for cols in [60, 100, 101] {
                 t.resize(cols, 30);
@@ -414,10 +409,9 @@ fn names_in_any_script_fit_the_timeline() {
                 }
             }
             t.send(b"q");
-            assert_eq!(t.wait_exit(PATIENCE), Some(0), "{}", t.stderr());
+            assert_eq!(t.wait_exit(), Some(0), "{}", t.stderr());
         }
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -436,8 +430,7 @@ fn a_title_in_a_list_keeps_its_secrets() {
     let screen = t.see("the list", |s| s.iter().filter(|r| r.contains("h.io")).count() > 1);
     assert!(!screen.concat().contains("hidden"), "{}", screen.join("\n"));
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -464,7 +457,7 @@ fn the_wheel_reaches_both_ends_of_a_panel() {
         "{back:?}"
     );
     t.send(b"\x1b[<0;20;1Mq");
-    let _ = t.wait_exit(Duration::from_secs(1));
+    let _ = t.wait_exit();
 }
 
 #[test]
@@ -480,10 +473,9 @@ fn narrow_terminals_keep_the_time_and_a_usable_panel() {
     t.sees("Too small");
     t.resize(120, 40);
     t.sees("Style from the file");
-    t.send(b"\x1b");
-    std::thread::sleep(Duration::from_millis(100));
+    t.escape();
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -504,10 +496,9 @@ fn ascii_mode_draws_no_other_interface_characters() {
     plain(b"bv", "Loop start");
     plain(b":speed 2\r", "2.00x");
     plain(b"p", "Enter seek");
-    t.send(b"\x1b");
-    std::thread::sleep(Duration::from_millis(100));
+    t.escape();
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -545,7 +536,7 @@ fn words_beside_the_timeline_are_not_part_of_it() {
     t.send(b"\x1b[<0;70;40M\x1b[<0;70;40m");
     t.see("the film moves", |_| seeks(&t) > before);
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 
     // Without a wave the time under the pointer shares the row of the state.
     let options = ["--set", "ui.glyphs=\"ascii\"", "--set", "ui.hide_after=60", &film];
@@ -560,7 +551,7 @@ fn words_beside_the_timeline_are_not_part_of_it() {
     // A mark shows the place on the line, which stays flat.
     assert_eq!(t.screen()[38].chars().nth(61), Some('o'), "{}", t.screen()[38]);
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -580,7 +571,7 @@ fn a_wave_leaves_the_state_and_the_time_in_sight() {
         !s[36].contains("0:14") && s[37].contains("PAUSE  0:14")
     });
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -592,7 +583,7 @@ fn without_colours_a_low_window_keeps_the_controls_beside_the_picture() {
         Stdio::null(),
         &[("NO_COLOR", "1")],
     );
-    assert!(t.playing(PATIENCE));
+    assert!(t.playing());
     t.send(b" ");
     t.sees("PAUSE");
     for (rows, free) in [(8, 3), (11, 3), (5, 1)] {
@@ -605,5 +596,37 @@ fn without_colours_a_low_window_keeps_the_controls_beside_the_picture() {
         });
     }
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
+}
+
+#[test]
+fn without_colours_the_row_in_focus_still_stands_out() {
+    let mut t = Term::spawn(
+        "plain-panel",
+        true,
+        &args(&[&clip(30)]),
+        Stdio::null(),
+        &[("NO_COLOR", "1")],
+    );
+    assert!(t.playing());
+    t.send(b" o");
+    t.sees("Style from the file");
+    let focus = |t: &Term| {
+        let cells = t.cells();
+        let coloured = cells
+            .iter()
+            .flatten()
+            .find(|c| c.look.text.is_some() || c.look.ground.is_some());
+        assert!(coloured.is_none(), "{coloured:?}");
+        let rows = cells.iter().enumerate();
+        let stand_out = rows.filter(|(_, r)| r.iter().filter(|c| c.look.reversed).count() > 10);
+        stand_out.map(|(at, _)| at).collect::<Vec<_>>()
+    };
+    let first = focus(&t);
+    assert_eq!(first.len(), 1, "{first:?}\n{}", t.screen().join("\n"));
+    t.send(b"j");
+    t.see("the focus one row on", |_| focus(&t).len() == 1 && focus(&t) > first);
+    t.escape();
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
 }

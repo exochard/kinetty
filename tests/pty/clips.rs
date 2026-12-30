@@ -3,11 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::harness::{
-    Arrives, PATIENCE, Term, args, brightness, clip, ffmpeg, last_set, manifest, mp4s, paused, scratch, serve,
-    serve_film, wait_for_trace, ytdlp,
+    Arrives, Term, args, brightness, clip, ffmpeg, last_set, manifest, mp4s, paused, scratch, serve, serve_film,
+    wait_for_trace, ytdlp,
 };
 
 /// A film of 10 seconds, 25 pictures in each, that get brighter from one to
@@ -56,7 +55,6 @@ fn a_clip_has_the_pictures_between_its_ends_and_the_captions_one_sees() {
     let before = brightness(&film);
     let trace = dir.join("trace");
     let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
-    let wait = Duration::from_secs(20);
     let film = film.to_str().unwrap();
     let mut t = Term::spawn(
         "clip",
@@ -65,7 +63,7 @@ fn a_clip_has_the_pictures_between_its_ends_and_the_captions_one_sees() {
         Stdio::null(),
         &env,
     );
-    assert!(t.playing(wait));
+    assert!(t.playing());
     t.send(b" ");
     t.sees("PAUSE");
     // The line that is spoken there, from its first picture to its last.
@@ -129,8 +127,7 @@ fn a_clip_has_the_pictures_between_its_ends_and_the_captions_one_sees() {
     // What was typed is one thing, where the film stands another.
     t.send(b":6\r");
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -139,7 +136,7 @@ fn a_clip_plays_in_its_place_and_the_film_goes_on_where_it_was() {
     let trace = dir.join("trace");
     let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
     let mut t = Term::spawn("clip-play", true, &args(&[&clip(30)]), Stdio::null(), &env);
-    assert!(t.playing(Duration::from_secs(5)));
+    assert!(t.playing());
     // A loop is what the clip begins with.
     t.send(b" :10\rv:12\rv:20\rc");
     t.see("the loop as a clip", |s| {
@@ -180,8 +177,7 @@ fn a_clip_plays_in_its_place_and_the_film_goes_on_where_it_was() {
         );
     }
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 /// Cut from one time to another and save, with keys pressed before that.
@@ -190,13 +186,12 @@ fn cut(dir: &Path, name: &str, film: &Path, settings: &[&str], ends: [&str; 2], 
     let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
     let given = [settings, &[film.to_str().unwrap()]].concat();
     let mut t = Term::spawn(name, true, &args(&given), Stdio::null(), &env);
-    let wait = Duration::from_secs(20);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     t.send(format!(" :{}\rv:{}\rv", ends[0], ends[1]).as_bytes());
     t.send(format!(":clip {}/{name}\r{keys}\r", dir.display()).as_bytes());
     wait_for_trace(&trace, "say Saved", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     dir.join(format!("{name}.mp4"))
 }
 
@@ -230,7 +225,6 @@ fn a_clip_of_one_channel_comes_to_an_end() {
     let clip = cut(&dir, "mono", &film, &[], ["1", "3"], "");
     assert_eq!(brightness(&clip).len(), 50);
     assert!((first_heard(&clip) - 1.0).abs() < 0.05, "{}", first_heard(&clip));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// When each picture of a file is shown, and how long the last one stays.
@@ -265,7 +259,6 @@ fn the_last_slide_of_a_clip_stays_as_long_as_in_the_film() {
         let stays = clip[slides].0 - clip[slides - 1].0;
         assert!((stays - last).abs() < 0.1, "{name}: {clip:?}");
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -278,7 +271,6 @@ fn a_clip_after_the_end_of_a_sound_file_has_its_pictures() {
     let beside = format!("engine.options.audio-files=\"{}\"", sound.display());
     let clip = cut(&dir, "beside-clip", &film, &["--set", &beside], ["6", "8"], "");
     assert_eq!(brightness(&clip).len(), 50);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -295,7 +287,6 @@ fn a_clip_after_the_end_of_the_sound_has_its_pictures() {
     );
     let clip = cut(&dir, "quiet-clip", &film, &[], ["6", "9"], "");
     assert_eq!(brightness(&clip).len(), 75);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -307,7 +298,6 @@ fn a_clip_from_a_server_may_have_few_pictures() {
     let film = serve_film(film.to_str().unwrap(), Arrives::Whole);
     let clip = cut(&dir, "sparse-clip", Path::new(&film), &[], ["1", "11"], "");
     assert!(!brightness(&clip).is_empty());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -339,7 +329,6 @@ fn a_clip_of_a_recording_without_an_index_begins_where_it_says() {
     for (i, (level, _)) in clip.iter().enumerate() {
         assert!(level.abs_diff(before[150 + i].0) <= 3, "picture {i}: {level}");
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -379,7 +368,6 @@ fn a_clip_keeps_the_delay_of_the_sound_and_the_colours() {
         .unwrap();
     let about = String::from_utf8(about.stdout).unwrap();
     assert_eq!(about.trim(), "yuv420p10le,bt2020nc,smpte2084,bt2020");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -388,10 +376,9 @@ fn a_clip_has_captions_that_stand_at_the_top_alone() {
     let film = numbered(&dir);
     let trace = dir.join("trace");
     let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
-    let wait = Duration::from_secs(20);
     let film = film.to_str().unwrap();
     let mut t = Term::spawn("second", true, &args(&[film]), Stdio::null(), &env);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     t.send(b" :sub off\r:sub2 eng\r:5\r");
     wait_for_trace(&trace, "seek ", 1);
     for (name, keys) in [("with", ""), ("without", "s")] {
@@ -404,7 +391,7 @@ fn a_clip_has_captions_that_stand_at_the_top_alone() {
         wait_for_trace(&trace, "say Saved", if name == "with" { 1 } else { 2 });
     }
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     // The film is dark there.
     let white = |name: &str| {
         let raw = dir.join(format!("{name}.raw"));
@@ -422,7 +409,6 @@ fn a_clip_has_captions_that_stand_at_the_top_alone() {
         white("with"),
         white("without")
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -451,12 +437,11 @@ fn music_with_a_cover_is_no_film_to_clip() {
         &music,
     );
     let mut t = Term::spawn("cover", true, &args(&[music.to_str().unwrap()]), Stdio::null(), &[]);
-    assert!(t.playing(Duration::from_secs(10)));
+    assert!(t.playing());
     t.send(b" c");
     t.sees("No film to clip");
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -502,11 +487,11 @@ fn a_clip_takes_the_captions_one_sees_of_a_file_with_several() {
         let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
         let given = args(&[given, &[film.to_str().unwrap()]].concat());
         let mut t = Term::spawn(name, true, &given, Stdio::null(), &env);
-        assert!(t.playing(Duration::from_secs(20)));
+        assert!(t.playing());
         t.send(format!(" {keys}:clip {}/{name}\r\r", dir.display()).as_bytes());
         wait_for_trace(&trace, "say Saved", 1);
         t.send(b"q");
-        assert_eq!(t.wait_exit(Duration::from_secs(10)), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
         let raw = dir.join(format!("{name}.raw"));
         let clip = dir.join(format!("{name}.mp4"));
         ffmpeg(
@@ -529,7 +514,6 @@ fn a_clip_takes_the_captions_one_sees_of_a_file_with_several() {
     // Hidden over the film, they are still in a clip that says so.
     let hidden = ["--set", "engine.options.sub-visibility=\"no\""];
     assert_eq!(white("hidden", &hidden, ""), one);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -546,7 +530,7 @@ fn a_film_that_became_a_pipe_is_not_opened_again() {
         let trace = dir.join(format!("trace-{name}"));
         let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
         let mut t = Term::spawn(name, true, &args(&[source.to_str().unwrap()]), Stdio::null(), &env);
-        assert!(t.playing(Duration::from_secs(20)));
+        assert!(t.playing());
         std::fs::remove_file(&film).unwrap();
         let pipe = std::ffi::CString::new(film.to_str().unwrap()).unwrap();
         // SAFETY: the name is NUL-terminated.
@@ -554,10 +538,9 @@ fn a_film_that_became_a_pipe_is_not_opened_again() {
         t.send(format!(" :clip {}/{name}\r\r", dir.display()).as_bytes());
         t.sees("film.mkv may not be opened");
         t.send(b"q");
-        assert_eq!(t.wait_exit(PATIENCE), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
         assert!(!dir.join(format!("{name}.mp4")).exists());
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -568,18 +551,17 @@ fn a_clip_a_server_breaks_off_is_not_saved() {
     let trace = dir.join("trace");
     let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
     let mut t = Term::spawn("broken", true, &args(&[&film]), Stdio::null(), &env);
-    assert!(t.playing(Duration::from_secs(20)));
+    assert!(t.playing());
     t.send(format!(" :5\rv:25\rv:clip {}/broken\r", dir.display()).as_bytes());
     t.sees("Enter save");
     gone.store(true, std::sync::atomic::Ordering::SeqCst);
     t.send(b"\r");
     t.sees("Not saved: ");
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let files = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name());
     let left: Vec<_> = files.filter(|name| name.to_string_lossy().contains(".")).collect();
     assert!(left.is_empty(), "{left:?}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -593,7 +575,7 @@ fn a_clip_shows_both_ends_and_the_strip_at_once() {
         ["i=4,", "i=5,", "i=6,"].iter().all(|id| out.contains(id))
     });
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -602,14 +584,14 @@ fn a_film_ytdlp_found_in_a_list_can_be_cut() {
     for page in ["watch", "episode"] {
         std::fs::write(dir.join(page), "<html>no media here</html>").unwrap();
     }
-    let (base, _) = serve(dir.clone());
+    let (base, _) = serve(&dir);
     let media = serve_film(&clip(30), Arrives::Whole);
     let (page, episode) = (format!("{base}/watch"), format!("{base}/episode"));
     let list = serde_json::json!({"_type": "playlist", "extractor": "x", "webpage_url": page,
         "entries": [{"_type": "url", "url": episode, "ie_key": "Generic", "title": "One"}]});
     let film = serde_json::json!({"extractor": "x", "webpage_url": episode, "title": "One", "ext": "mkv",
         "protocol": "http", "url": media});
-    let (path, log) = ytdlp("clip-page", None);
+    let (path, log, _bin) = ytdlp("clip-page", None);
     let says =
         format!("#!/bin/sh\ncase \"$*\" in */watch*) echo '{list}';; */episode*) echo '{film}';; *) exit 1;; esac\n");
     std::fs::write(log.with_file_name("yt-dlp"), says).unwrap();
@@ -619,7 +601,7 @@ fn a_film_ytdlp_found_in_a_list_can_be_cut() {
         let env = [("PATH", path.as_str()), ("KINETTY_TRACE", trace.to_str().unwrap())];
         let given = [own, &[page.as_str()]].concat();
         let mut t = Term::spawn(name, true, &args(&given), Stdio::null(), &env);
-        assert!(t.playing(Duration::from_secs(20)), "{}", t.output());
+        assert!(t.playing(), "{}", t.output());
         t.send(format!(" :5\rv:7\rv:clip {}/{name}\r", dir.display()).as_bytes());
         t.see("three pictures", |_| {
             let out = t.output();
@@ -628,9 +610,8 @@ fn a_film_ytdlp_found_in_a_list_can_be_cut() {
         t.send(b"\r");
         wait_for_trace(&trace, "say Saved", 1);
         t.send(b"q");
-        assert_eq!(t.wait_exit(Duration::from_secs(10)), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -644,7 +625,7 @@ fn a_clip_that_plays_is_not_where_the_film_was_left() {
         Stdio::null(),
         &[],
     );
-    assert!(t.playing(Duration::from_secs(10)));
+    assert!(t.playing());
     t.send(b" :10\rv:12\rv:20\rc ");
     t.sees("Space stop");
     // A button that comes up beside everything stops nothing.
@@ -660,11 +641,10 @@ fn a_clip_that_plays_is_not_where_the_film_was_left() {
             .all(|id| out.contains(&format!("a=d,d=I,{id}")))
     });
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let ended: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
     let place = ended["position"].as_f64().unwrap();
     assert!((place - 20.0).abs() < 0.2, "{ended}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -681,9 +661,8 @@ fn a_second_clip_shows_how_far_it_is_when_the_first_is_done() {
     );
     let trace = dir.join("trace");
     let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
-    let wait = Duration::from_secs(20);
     let mut t = Term::spawn("two", true, &args(&[film.to_str().unwrap()]), Stdio::null(), &env);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     let clip = |t: &mut Term, name: &str| t.send(format!(":clip {}/{name}\r\r", dir.display()).as_bytes());
     t.send(b" :0\rv:319\rv");
     clip(&mut t, "long");
@@ -696,8 +675,7 @@ fn a_second_clip_shows_how_far_it_is_when_the_first_is_done() {
         s.iter().any(|r| r.contains("Saving") && r.contains("long.mp4"))
     });
     t.send(b"\x03");
-    assert!(t.wait_exit(wait).is_some());
-    std::fs::remove_dir_all(dir).unwrap();
+    assert!(t.wait_exit().is_some());
 }
 
 #[test]
@@ -720,6 +698,5 @@ fn a_clip_replaces_a_file_only_for_the_key_that_says_so() {
     wait_for_trace(&t.trace, "say Saved", 1);
     assert!(std::fs::metadata(&file).unwrap().len() > 1000);
     t.send(b"q");
-    assert!(t.wait_exit(Duration::from_secs(20)).is_some());
-    std::fs::remove_dir_all(dir).unwrap();
+    assert!(t.wait_exit().is_some());
 }

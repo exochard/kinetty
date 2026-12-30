@@ -46,8 +46,7 @@ fn the_picture_on_the_screen_is_saved_and_replaced_only_when_asked() {
     save(&mut t, &format!(":w {}/loud.PNG", dir.display()), "loud.PNG  ");
     assert_eq!(std::fs::read(dir.join("loud.PNG")).unwrap()[..24], first[..24]);
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -70,7 +69,7 @@ fn a_picture_on_its_way_is_there_when_the_player_ends() {
         t.send(write.as_bytes());
         wait_for_trace(&t.trace, "say Saving", 1);
         t.send(keys.as_bytes());
-        assert_eq!(t.wait_exit(PATIENCE), Some(0), "{keys:?}");
+        assert_eq!(t.wait_exit(), Some(0), "{keys:?}");
         let (file, told) = (std::fs::read(&shot).unwrap(), t.stderr());
         if keys == "q" {
             let size = [3840u32.to_be_bytes(), 2160u32.to_be_bytes()].concat();
@@ -84,7 +83,6 @@ fn a_picture_on_its_way_is_there_when_the_player_ends() {
         }
         assert_eq!(begun(), 0, "{keys:?} left a file behind");
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -96,7 +94,7 @@ fn what_closing_left_unsaved_is_said_on_the_terminal() {
     let args = args(&["--config", config.to_str().unwrap(), &film]);
     let none = Stdio::null;
     let mut t = Term::spawn_with_output("slow-disk-tty", true, &args, none(), none(), true, &[]);
-    assert!(t.playing(PATIENCE));
+    assert!(t.playing());
     // A pipe nobody writes to answers as a disk that is gone: never. The first
     // look at the file is the player's, the next one the saver's.
     std::fs::remove_file(&config).unwrap();
@@ -116,11 +114,10 @@ fn what_closing_left_unsaved_is_said_on_the_terminal() {
     }
     std::thread::sleep(Duration::from_millis(300));
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    let told = t.wait_for("may not be saved: the last change of a setting", PATIENCE);
+    assert_eq!(t.wait_exit(), Some(0));
+    let told = t.wait_for("may not be saved: the last change of a setting");
     assert!(told, "{}", std::fs::read_to_string(&t.trace).unwrap());
     assert_eq!(termios(&t.slave), t.found);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -136,12 +133,11 @@ fn leaving_waits_for_a_clip_and_leaves_nothing_of_one_given_up() {
         &["-stream_loop", "7", "-i", part.to_str().unwrap(), "-c", "copy"],
         &film,
     );
-    let wait = Duration::from_secs(60);
     for (name, leave) in [("whole", &b"q"[..]), ("none", b"q"), ("cut", b"\x03"), ("stay", b"q")] {
         let trace = dir.join(format!("trace-{name}"));
         let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
         let mut t = Term::spawn(name, true, &args(&[film.to_str().unwrap()]), Stdio::null(), &env);
-        assert!(t.playing(wait));
+        assert!(t.playing());
         t.send(b" :0\rv:59\rv");
         t.send(format!(":clip {}/{name}\r\r", dir.display()).as_bytes());
         wait_for_trace(&trace, "say Saving", 1);
@@ -155,11 +151,11 @@ fn leaving_waits_for_a_clip_and_leaves_nothing_of_one_given_up() {
             t.sees("Esc stays");
             // The film stands still, and no key but those two does anything.
             t.send(b" l:0\rq");
-            assert!(t.wait_exit(wait).is_some());
+            assert!(t.wait_exit().is_some());
             let told = std::fs::read_to_string(&trace).unwrap();
             assert_eq!(told.matches("cycle pause").count(), 1, "{told}");
         }
-        assert!(t.wait_exit(wait).is_some());
+        assert!(t.wait_exit().is_some());
         let whole = dir.join(format!("{name}.mp4"));
         assert_eq!(whole.exists(), name == "whole", "{name}");
         if name == "whole" {
@@ -167,7 +163,6 @@ fn leaving_waits_for_a_clip_and_leaves_nothing_of_one_given_up() {
         }
     }
     assert_eq!(mp4s(&dir), ["whole.mp4"]);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -185,7 +180,7 @@ fn whoever_stays_after_all_goes_on_with_the_film() {
         Stdio::null(),
         &env,
     );
-    assert!(t.playing(Duration::from_secs(60)));
+    assert!(t.playing());
     t.send(format!(":0\rv:1:58\rv:clip {}/one\r\r", dir.display()).as_bytes());
     wait_for_trace(&trace, "say Saving", 1);
     t.send(b"q");
@@ -200,9 +195,8 @@ fn whoever_stays_after_all_goes_on_with_the_film() {
     t.send(b":vol 77\r");
     t.sees("vol 77");
     t.send(b"\x03");
-    assert!(t.wait_exit(Duration::from_secs(60)).is_some());
+    assert!(t.wait_exit().is_some());
     assert!(mp4s(&dir).is_empty());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -217,6 +211,5 @@ fn a_picture_is_saved_once_its_folder_is_there() {
     wait_for_trace(&t.trace, "say Saved", 1);
     assert!(dir.join("later/one.png").exists());
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(20)), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }

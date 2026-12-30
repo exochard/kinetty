@@ -10,19 +10,18 @@ use super::harness::{PATIENCE, Term, args, clip, last_set, paused, scratch, wait
 fn theme_picker_previews_cancels_and_applies() {
     let source = clip(30);
     let mut t = Term::spawn("theme", true, &args(&[&source]), Stdio::null(), &[]);
-    let wait = Duration::from_secs(5);
-    assert!(t.wait_for("skip opening", wait));
+    assert!(t.wait_for("skip opening"));
     t.send(b":colo\r");
-    assert!(t.wait_for("tokyo-night", wait));
+    assert!(t.wait_for("tokyo-night"));
     t.send(b"j");
-    assert!(t.wait_for("38;2;136;57;239", wait));
+    assert!(t.wait_for("38;2;136;57;239"));
     t.send(b"h");
     t.send(b":theme\rk");
-    assert!(t.wait_for("38;2;122;162;247", wait));
+    assert!(t.wait_for("38;2;122;162;247"));
     t.send(b"\r?");
-    assert!(t.wait_for("38;2;192;202;245", wait));
+    assert!(t.wait_for("38;2;192;202;245"));
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 
     // The pick is saved, and the next launch opens with it.
     let config = t.dir.join("config");
@@ -36,11 +35,11 @@ fn theme_picker_previews_cancels_and_applies() {
         Stdio::null(),
         &[("XDG_CONFIG_HOME", &home)],
     );
-    assert!(t.wait_for("skip opening", wait));
+    assert!(t.wait_for("skip opening"));
     t.send(b"?");
-    assert!(t.wait_for("38;2;192;202;245", wait));
+    assert!(t.wait_for("38;2;192;202;245"));
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -58,14 +57,13 @@ fn a_refused_save_still_applies_and_the_next_one_replaces_it() {
         Stdio::null(),
         &[],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.wait_for("skip opening", wait));
+    assert!(t.wait_for("skip opening"));
     // tokyo-night is the last row; help shows its text colour.
     t.send(b":theme\rk\r");
-    assert!(t.wait_for("is read-only", wait));
+    assert!(t.wait_for("is read-only"));
     t.send(b"?");
     t.sees("Keys and commands");
-    assert!(t.wait_for("38;2;192;202;245", wait));
+    assert!(t.wait_for("38;2;192;202;245"));
     t.send(b"\x1b");
     t.see("help closed", |s| !s.iter().any(|r| r.contains("Keys and commands")));
     assert_eq!(std::fs::read_to_string(&config).unwrap(), "# mine\n");
@@ -102,8 +100,7 @@ fn a_refused_save_still_applies_and_the_next_one_replaces_it() {
     t.send(b"\x1b");
     t.see("the menu closed", |s| !s.iter().any(|r| r.contains("tokyo-night")));
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -124,8 +121,7 @@ fn an_edit_to_a_file_the_player_cannot_write_is_read_again() {
     let film = clip(30);
     let all = args(&["--config", &file, &film]);
     let mut t = Term::spawn("read-only-tty", true, &all, Stdio::null(), &[]);
-    let wait = Duration::from_secs(8);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     // Saved from here, and taken back in an editor.
     t.send(b"o");
     t.sees("Subtitles");
@@ -133,7 +129,7 @@ fn an_edit_to_a_file_the_player_cannot_write_is_read_again() {
     wait_for_trace(&t.trace, "set sub-scale", 1);
     let start = Instant::now();
     while std::fs::read_to_string(&config).unwrap().contains("= 1.0\n") {
-        assert!(start.elapsed() < wait, "the size was never saved");
+        assert!(start.elapsed() < PATIENCE, "the size was never saved");
         std::thread::sleep(Duration::from_millis(20));
     }
     t.send(b"\x1b");
@@ -162,14 +158,13 @@ fn an_edit_to_a_file_the_player_cannot_write_is_read_again() {
     t.send(b":so\r");
     wait_for_trace(&t.trace, "say No theme named \"by hand\"", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 /// Settings are written beside the interface, so a key returns before the file has changed.
 fn becomes(file: &Path, want: &str) {
     let start = Instant::now();
-    while std::fs::read_to_string(file).unwrap() != want && start.elapsed() < Duration::from_secs(5) {
+    while std::fs::read_to_string(file).unwrap() != want && start.elapsed() < PATIENCE {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(std::fs::read_to_string(file).unwrap(), want);
@@ -188,14 +183,12 @@ fn a_setting_changed_just_before_quitting_is_in_the_file() {
         Stdio::null(),
         &[],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     t.send(b"o");
     t.sees("Subtitles");
     t.send(b"lll\x03");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     assert_eq!(std::fs::read_to_string(&config).unwrap(), "[subtitles]\nscale = 1.3\n");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -210,12 +203,10 @@ fn a_theme_somebody_deleted_does_not_stop_the_player() {
         Stdio::null(),
         &[],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.wait_for("No theme named \"mine\"", wait), "{}", t.output());
-    assert!(t.playing(wait));
+    assert!(t.wait_for("No theme named \"mine\""), "{}", t.output());
+    assert!(t.playing());
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -232,14 +223,12 @@ fn choices_a_profile_controls_last_for_the_run() {
         Stdio::null(),
         &[],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.wait_for("skip opening", wait));
+    assert!(t.wait_for("skip opening"));
     t.send(b":theme\rk\r");
-    assert!(t.wait_for("For this run only: profile night sets theme.name", wait));
+    assert!(t.wait_for("For this run only: profile night sets theme.name"));
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -255,8 +244,7 @@ fn reload_changes_what_is_playing_and_keeps_the_rest() {
         Stdio::null(),
         &[],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     t.send(b" ");
     wait_for_trace(&t.trace, "cycle pause", 1);
     t.send(b"k");
@@ -307,8 +295,7 @@ fn reload_changes_what_is_playing_and_keeps_the_rest() {
         assert!(back.lines().any(|l| l.starts_with(line)), "missing {line}\n{back}");
     }
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -336,5 +323,5 @@ fn every_setting_changes_both_ways() {
     t.send(b"\x1b");
     t.see("the panel closed", |s| !s.iter().any(|r| r.contains("Show controls")));
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }

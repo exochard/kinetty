@@ -14,8 +14,7 @@ use super::harness::{
 fn over_a_slow_link_the_picture_shrinks_until_it_keeps_up() {
     let env = [(LINK, "6 40"), ("SSH_CONNECTION", "1")];
     let mut t = Term::spawn("slow-link", true, &args(&[NOISE]), Stdio::null(), &env);
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     // Whole and uncompressed, each would take half a second.
     more_pictures(&t, 60);
     let output = t.output();
@@ -34,14 +33,14 @@ fn over_a_slow_link_the_picture_shrinks_until_it_keeps_up() {
     t.sees("PAUSE");
     let start = Instant::now();
     while picture(&t).0 <= moving.0 {
-        assert!(start.elapsed() < wait, "still {:?}", picture(&t));
+        assert!(start.elapsed() < PATIENCE, "still {:?}", picture(&t));
         std::thread::sleep(Duration::from_millis(20));
     }
     let count = t.output().matches("a=T,").count();
     std::thread::sleep(Duration::from_millis(700));
     assert_eq!(t.output().matches("a=T,").count(), count, "it is sent once");
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 /// The size of the preview a line of the trace tells of.
@@ -79,7 +78,7 @@ fn a_preview_on_the_screen_follows_a_film_that_changes_its_shape() {
     std::fs::write(&film, parts).unwrap();
     let film = film.to_str().unwrap();
     let mut t = Term::spawn("reshaped", true, &args(&[film]), Stdio::null(), &[]);
-    assert!(t.playing(Duration::from_secs(5)));
+    assert!(t.playing());
     // The pointer comes to rest and stays until the controls hide.
     t.send(b"\x1b[<35;42;39M");
     wait_for_trace(&t.trace, "thumbnail ", 1);
@@ -91,11 +90,11 @@ fn a_preview_on_the_screen_follows_a_film_that_changes_its_shape() {
         if sizes.iter().any(|(w, h)| w < h) {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(8), "{sizes:?}\n{log}");
+        assert!(start.elapsed() < PATIENCE, "{sizes:?}\n{log}");
         std::thread::sleep(Duration::from_millis(20));
     }
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -127,10 +126,9 @@ fn a_film_shot_upright_stands_upright_in_every_renderer() {
         .unwrap();
     assert!(made.success());
     let film = film.to_str().unwrap();
-    let wait = Duration::from_secs(10);
     let run = |name: &str, env: &[(&str, &str)], software: bool| {
         let mut t = Term::spawn(name, true, &args(&[film]), Stdio::null(), env);
-        assert!(t.playing(wait));
+        assert!(t.playing());
         let trace = t.trace.clone();
         let log = || std::fs::read_to_string(&trace).unwrap();
         let start = Instant::now();
@@ -140,7 +138,7 @@ fn a_film_shot_upright_stands_upright_in_every_renderer() {
             w * 16 / h == 9 && (!software || log().contains("turned by a filter"))
         };
         while !settled() {
-            assert!(start.elapsed() < wait, "{name}: {:?}\n{}", picture(&t), log());
+            assert!(start.elapsed() < PATIENCE, "{name}: {:?}\n{}", picture(&t), log());
             std::thread::sleep(Duration::from_millis(20));
         }
         // A preview has the shape of the picture.
@@ -150,7 +148,7 @@ fn a_film_shot_upright_stands_upright_in_every_renderer() {
         let start = Instant::now();
         let upright = || log().lines().filter_map(preview_size).any(|(w, h)| w < h);
         while !upright() {
-            assert!(start.elapsed() < wait, "{name}\n{}", log());
+            assert!(start.elapsed() < PATIENCE, "{name}\n{}", log());
             std::thread::sleep(Duration::from_millis(20));
         }
         // So has a saved one, at the size of the film.
@@ -160,7 +158,7 @@ fn a_film_shot_upright_stands_upright_in_every_renderer() {
         let size = [180u32.to_be_bytes(), 320u32.to_be_bytes()].concat();
         assert_eq!(std::fs::read(&shot).unwrap()[16..24], size, "{name}");
         t.send(b"q");
-        assert_eq!(t.wait_exit(wait), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
     };
     run("turned-default", &[], false);
     run("turned-software", &[("KINETTY_RENDERER", "software")], true);
@@ -178,11 +176,10 @@ fn a_film_shot_upright_stands_upright_in_every_renderer() {
     let second = args(&["--set", "engine.options.vid=\"2\"", both]);
     let env = [("KINETTY_RENDERER", "software")];
     let mut t = Term::spawn("turned-second", true, &second, Stdio::null(), &env);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     wait_for_trace(&t.trace, "turned by a filter", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -190,10 +187,10 @@ fn pictures_are_marked_short_lived_only_where_the_terminal_knows_the_hint() {
     let source = clip(2);
     for (name, env, marked) in [("hints", &[][..], true), ("no-hints", &[(NO_HINTS, "1")][..], false)] {
         let mut t = Term::spawn(name, true, &args(&[&source]), Stdio::null(), env);
-        assert!(t.playing(Duration::from_secs(5)));
-        assert!(t.wait_for("a=T,", Duration::from_secs(5)));
+        assert!(t.playing());
+        assert!(t.wait_for("a=T,"));
         t.send(b"q");
-        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
         let output = t.output();
         let heads: Vec<&str> = output.split("\x1b_G").filter(|h| h.starts_with("a=T,")).collect();
         assert!(!heads.is_empty());
@@ -216,8 +213,7 @@ fn the_picture_goes_on_when_the_gpu_stops_drawing() {
         Stdio::null(),
         &[("KINETTY_FAIL_GPU", "10")],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     let trace = || std::fs::read_to_string(&t.trace).unwrap_or_default();
     if trace().contains("GPU renderer unavailable") {
         eprintln!("no OpenGL here: nothing to fail");
@@ -225,12 +221,12 @@ fn the_picture_goes_on_when_the_gpu_stops_drawing() {
     }
     let start = Instant::now();
     while !trace().contains("GPU rendering failed") {
-        assert!(start.elapsed() < wait, "{}", trace());
+        assert!(start.elapsed() < PATIENCE, "{}", trace());
         std::thread::sleep(Duration::from_millis(20));
     }
     more_pictures(&t, 10);
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 /// Wait for the software renderer; false where there was no OpenGL to fail.
@@ -262,7 +258,6 @@ fn a_silent_film_goes_on_where_it_was_when_the_gpu_stops_drawing() {
         film.to_str().unwrap().to_owned()
     };
     let (film, short, next) = (silent(30), silent(1), clip(6));
-    let wait = Duration::from_secs(8);
     let state = dir.join("state");
     let state = state.to_str().unwrap();
     // Leave the place at the eighth second.
@@ -273,9 +268,9 @@ fn a_silent_film_goes_on_where_it_was_when_the_gpu_stops_drawing() {
         Stdio::null(),
         &[("XDG_STATE_HOME", state)],
     );
-    assert!(t.playing(wait));
+    assert!(t.playing());
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 
     // At the first picture, later, and between two films.
     for (name, media, after, loads) in [
@@ -285,7 +280,7 @@ fn a_silent_film_goes_on_where_it_was_when_the_gpu_stops_drawing() {
     ] {
         let env = [("KINETTY_FAIL_GPU", after), ("XDG_STATE_HOME", state)];
         let mut t = Term::spawn(name, true, &args(&[media[0], media[1]]), Stdio::null(), &env);
-        assert!(t.playing(wait), "{name}");
+        assert!(t.playing(), "{name}");
         if !gpu_failed(&t) {
             return;
         }
@@ -299,7 +294,7 @@ fn a_silent_film_goes_on_where_it_was_when_the_gpu_stops_drawing() {
             rows.iter().any(past)
         });
         t.send(b"q");
-        assert_eq!(t.wait_exit(wait), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
         let log = std::fs::read_to_string(&t.trace).unwrap();
         assert_eq!(log.matches("file loaded").count(), loads, "{name}: {log}");
     }
@@ -324,7 +319,7 @@ fn a_silent_film_goes_on_where_it_was_when_the_gpu_stops_drawing() {
             ("XDG_CONFIG_HOME", paused.to_str().unwrap()),
         ],
     );
-    assert!(t.playing(wait));
+    assert!(t.playing());
     t.send(b"Mb");
     wait_for_trace(&t.trace, "say Mark b", 1);
     t.send(b" ");
@@ -333,11 +328,10 @@ fn a_silent_film_goes_on_where_it_was_when_the_gpu_stops_drawing() {
     assert!(log.find("say Mark b") < log.find("GPU rendering failed"), "{log}");
     std::thread::sleep(Duration::from_millis(500));
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let result: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
     assert_eq!(result["reason"], "quit", "{result}");
     assert!(result["marks"]["b"].is_f64(), "{result}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -350,14 +344,13 @@ fn a_film_on_standard_input_outlives_the_gpu() {
     );
     let env = [(SHELL_JOB, &*script), ("KINETTY_FAIL_GPU", "0")];
     let mut t = Term::spawn("stdin-gpu", true, &args(&["-"]), Stdio::null(), &env);
-    let wait = Duration::from_secs(8);
     if !gpu_failed(&t) {
         return;
     }
     wait_for_trace(&t.trace, "file loaded", 1);
     more_pictures(&t, 10);
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -383,7 +376,6 @@ fn a_live_stream_keeps_its_sound_when_the_gpu_stops_drawing() {
         &["-i", film, "-i", turned, "-map", "0", "-map", "1:v", "-c", "copy"],
         &both,
     );
-    let wait = Duration::from_secs(8);
     // The second picture of the last one lies on its side.
     for (name, media, track) in [("live-flat", film, "1"), ("live-turned", both.to_str().unwrap(), "2")] {
         let log = dir.join(format!("{name}.log"));
@@ -404,7 +396,7 @@ fn a_live_stream_keeps_its_sound_when_the_gpu_stops_drawing() {
         wait_for_trace(&t.trace, &format!("set file-local-options/vid {track}"), 1);
         more_pictures(&t, 10);
         t.send(b"q");
-        assert_eq!(t.wait_exit(wait), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
         let trace = std::fs::read_to_string(&t.trace).unwrap();
         assert_eq!(trace.contains("turned by a filter"), name == "live-turned", "{trace}");
         let said = std::fs::read_to_string(&log).unwrap();
@@ -415,17 +407,15 @@ fn a_live_stream_keeps_its_sound_when_the_gpu_stops_drawing() {
         // Another decoder in the middle of a seek takes it back.
         assert!(!since.contains("name=\"hwdec\""), "{name}: a new decoder");
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn pictures_in_shared_memory_are_all_read_and_none_is_left() {
     let mut t = Term::spawn("shared", true, &args(&[&clip(30)]), Stdio::null(), &[(SHARED, "1")]);
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     let start = Instant::now();
     while t.output().matches(",t=s,").count() < 30 {
-        assert!(start.elapsed() < wait, "{}", t.output().matches(",t=s,").count());
+        assert!(start.elapsed() < PATIENCE, "{}", t.output().matches(",t=s,").count());
         std::thread::sleep(Duration::from_millis(20));
     }
     let ours = format!("kinetty-{}-", t.child.id());
@@ -439,11 +429,11 @@ fn pictures_in_shared_memory_are_all_read_and_none_is_left() {
     // busy machine reads late, and catches up.
     let start = Instant::now();
     while !(1..=5).contains(&held()) {
-        assert!(start.elapsed() < wait, "{} files", held());
+        assert!(start.elapsed() < PATIENCE, "{} files", held());
         std::thread::sleep(Duration::from_millis(5));
     }
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     assert_eq!(held(), 0);
 }
 
@@ -459,7 +449,7 @@ fn separate_hovers_render_both_previews_with_one_decoder() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    assert!(t.playing(Duration::from_secs(10)));
+    assert!(t.playing());
     t.send(b" ");
     t.sees("PAUSE");
     for (count, col) in [(1, 42), (2, 87)] {
@@ -468,16 +458,14 @@ fn separate_hovers_render_both_previews_with_one_decoder() {
         t.send(b"\x1b[<35;65;20M");
     }
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let log = std::fs::read_to_string(&trace).unwrap();
     assert_eq!(log.lines().filter(|l| *l == "thumbnails ready").count(), 1, "{log}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn a_film_that_claims_an_absurd_shape_ends_nothing() {
     let dir = scratch("absurd");
-    let wait = Duration::from_secs(8);
     for (name, size, pixel) in [("wide", "480x2160", "32767/1"), ("tall", "16x4096", "1/32767")] {
         let film = dir.join(format!("{name}.mov"));
         let source = format!("testsrc2=size={size}:rate=10:duration=20,setsar={pixel}");
@@ -503,17 +491,15 @@ fn a_film_that_claims_an_absurd_shape_ends_nothing() {
             side(20)
         );
         t.send(b"q");
-        assert_eq!(t.wait_exit(wait), Some(0), "{name}");
+        assert_eq!(t.wait_exit(), Some(0), "{name}");
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn resizing_a_paused_picture_preserves_graphics_until_replacement() {
     let source = clip(30);
     let mut t = Term::spawn("resize", true, &args(&[&source]), Stdio::null(), &[]);
-    let wait = Duration::from_secs(5);
-    assert!(t.wait_for("s=1200,v=675,", wait));
+    assert!(t.wait_for("s=1200,v=675,"));
     t.send(b" ");
     t.sees("PAUSE");
     let before = t.out.lock().unwrap().len();
@@ -537,12 +523,12 @@ fn resizing_a_paused_picture_preserves_graphics_until_replacement() {
             continue;
         }
         assert!(
-            t.wait_for(&format!("s={width},v={height},"), wait),
+            t.wait_for(&format!("s={width},v={height},")),
             "missing {width}x{height}"
         );
     }
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let trace = t.out.lock().unwrap();
     let resized = String::from_utf8_lossy(&trace[before..]);
     // Only the alternate screen teardown may erase all graphics.
@@ -560,7 +546,7 @@ fn a_preview_goes_along_with_the_pointer() {
     let options = ["--set", "ui.hide_after=60", &film];
     let mut t = paused("along", &options, 120, 40);
     t.send(b"\x1b[<35;60;39M");
-    assert!(t.wait_for("i=3,p=1", PATIENCE), "no preview at the first move");
+    assert!(t.wait_for("i=3,p=1"), "no preview at the first move");
     let (sent, moved) = (t.output().len(), |t: &Term| t.output().matches("a=p,i=3,p=1,").count());
     // One cell on it is the same moment, so nothing but the place changes.
     let before = moved(&t);
@@ -571,5 +557,5 @@ fn a_preview_goes_along_with_the_pointer() {
     t.send(b"\x1b[<35;110;39M");
     t.see("the picture goes", |_| t.output()[sent..].contains("a=d,d=I,i=3"));
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }

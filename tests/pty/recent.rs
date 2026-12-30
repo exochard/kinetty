@@ -15,21 +15,20 @@ fn standalone_restores_queue_marks_and_clock() {
         ("XDG_STATE_HOME", state.to_str().unwrap()),
         ("KINETTY_TRACE", trace.to_str().unwrap()),
     ];
-    let wait = Duration::from_secs(5);
     let first = clip(30);
     let second = clip(10);
     let third = clip(6);
     let mut t = Term::spawn("save", true, &args(&[&first, &second, &third]), Stdio::null(), &env);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     t.send(b" :ls\r");
-    assert!(t.wait_for("fixture-6s", wait));
+    assert!(t.wait_for("fixture-6s"));
     t.send(b"jJdh:b 2\r");
     wait_for_trace(&trace, "file loaded", 2);
     t.send(b"50%Ma");
     wait_for_trace(&trace, "say Mark a", 1);
     std::thread::sleep(Duration::from_millis(400));
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let output = std::process::Command::new(BIN)
         .args(["--list-marks", &third])
         .env("XDG_STATE_HOME", &state)
@@ -41,12 +40,12 @@ fn standalone_restores_queue_marks_and_clock() {
         serde_json::json!({"contract":1,"marks":{"a":3.0}})
     );
     let mut r = Term::spawn("restore", true, &args(&["--resume"]), Stdio::null(), &env);
-    assert!(r.playing(wait), "{}", r.output());
-    assert!(r.wait_for("fixture-6s", wait), "{}", r.output());
+    assert!(r.playing(), "{}", r.output());
+    assert!(r.wait_for("fixture-6s"), "{}", r.output());
     r.send(b" Mb");
     wait_for_trace(&trace, "say Mark b · 0:03", 1);
     r.send(b":ls\r");
-    assert!(r.wait_for("fixture-30s", wait));
+    assert!(r.wait_for("fixture-30s"));
     assert!(!r.output().contains("fixture-10s"));
     r.send(b"hgg'a");
     r.send(b"Mc");
@@ -57,26 +56,25 @@ fn standalone_restores_queue_marks_and_clock() {
     assert_eq!(log.lines().filter(|l| *l == "seek 3.000 absolute").count(), 2);
     assert!(!log.contains("No mark"));
     r.send(b"q");
-    assert_eq!(r.wait_exit(wait), Some(0));
+    assert_eq!(r.wait_exit(), Some(0));
     assert!(std::fs::read_to_string(&trace).unwrap().contains("resume at 3."));
     let queue = state.join("kinetty/queue.json");
     let saved = std::fs::read(&queue).unwrap();
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(&queue).unwrap().permissions().mode() & 0o777, 0o600);
     let mut private = Term::spawn("private", true, &args(&["--no-history", &third]), Stdio::null(), &env);
-    assert!(private.playing(wait));
+    assert!(private.playing());
     private.send(b"'a");
-    assert!(private.wait_for("No mark", wait));
+    assert!(private.wait_for("No mark"));
     private.send(b"q");
-    assert_eq!(private.wait_exit(wait), Some(0));
+    assert_eq!(private.wait_exit(), Some(0));
     assert_eq!(std::fs::read(&queue).unwrap(), saved);
     let mut fresh = Term::spawn("fresh", true, &args(&["--start", "0", &third]), Stdio::null(), &env);
-    assert!(fresh.playing(wait));
+    assert!(fresh.playing());
     fresh.send(b"q");
-    assert_eq!(fresh.wait_exit(wait), Some(0));
+    assert_eq!(fresh.wait_exit(), Some(0));
     let log = std::fs::read_to_string(&trace).unwrap();
     assert_eq!(log.matches("resume at ").count(), 1);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Run the player away from a terminal, with its history in `state`.
@@ -93,13 +91,12 @@ fn the_films_played_before_are_listed_and_play_on() {
     let (state, films) = (dir.join("state"), dir.join("films"));
     std::fs::create_dir(&films).unwrap();
     assert!(told(&state, &["-r"]).1.contains("no films played yet"));
-    let wait = Duration::from_secs(8);
     let env = [("XDG_STATE_HOME", state.to_str().unwrap())];
     let play = |name: &str, what: &[&str], keys: &[u8]| {
         let mut t = Term::spawn(name, true, &args(what), Stdio::null(), &env);
-        assert!(t.playing(wait), "{what:?}: {}", t.output());
+        assert!(t.playing(), "{what:?}: {}", t.output());
         t.send(keys);
-        assert_eq!(t.wait_exit(wait), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
         std::fs::read_to_string(&t.trace).unwrap()
     };
     let titled = |file: &str, seconds: u32, title: &str| {
@@ -182,7 +179,7 @@ fn the_films_played_before_are_listed_and_play_on() {
         s.iter().any(|r| r.contains("PAUSE  live")) && s.concat().contains("raw.h264")
     });
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0), "{}", t.stderr());
+    assert_eq!(t.wait_exit(), Some(0), "{}", t.stderr());
     let (list, _) = told(&state, &["-r"]);
     let first = list.lines().next().unwrap();
     assert!(first.contains(" raw.h264 ") && !first.contains(" of "), "{list}");
@@ -195,7 +192,6 @@ fn the_films_played_before_are_listed_and_play_on() {
     assert!(!told(&state, &["-r"]).0.contains("raw.h264"));
     std::fs::remove_file(&long).unwrap();
     assert_eq!(told(&state, &["-r"]).0.lines().count(), 1);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -208,13 +204,12 @@ fn a_film_out_of_a_folder_keeps_its_limits_in_the_list() {
     // What this names plays only when somebody typed it.
     let parts = dir.join("parts.txt");
     std::fs::write(&parts, "ffconcat version 1.0\nfile films/film.mkv\n").unwrap();
-    let wait = Duration::from_secs(8);
     let env = [("XDG_STATE_HOME", state.to_str().unwrap())];
     let run = |name: &str, what: &[&str]| {
         let mut t = Term::spawn(name, true, &args(what), Stdio::null(), &env);
-        let played = t.playing(wait);
+        let played = t.playing();
         t.send(b" q");
-        t.wait_exit(wait);
+        t.wait_exit();
         played
     };
     assert!(run("reach-folder", &[films.to_str().unwrap()]));
@@ -236,7 +231,6 @@ fn a_film_out_of_a_folder_keeps_its_limits_in_the_list() {
     saved["film"]["typed"] = false.into();
     std::fs::write(path, saved.to_string()).unwrap();
     assert!(!run("reach-listed", &["-r", "parts"]));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -267,8 +261,8 @@ fn the_list_of_films_fits_the_terminal_it_is_printed_to() {
         ];
         env.extend(more);
         let mut t = Term::spawn(name, true, &[], Stdio::null(), &env);
-        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
-        assert!(t.wait_for("more", Duration::from_secs(5)));
+        assert_eq!(t.wait_exit(), Some(0));
+        assert!(t.wait_for("more"));
         t.output()
     };
     let out = print("recent-tty", &[]);
@@ -285,8 +279,8 @@ fn the_list_of_films_fits_the_terminal_it_is_printed_to() {
         (SHELL_JOB, "exec \"$0\" -r film > /dev/tty"),
     ];
     let mut t = Term::spawn("recent-part-tty", true, &[], Stdio::null(), &env);
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
-    assert!(t.wait_for("23 more", Duration::from_secs(5)));
+    assert_eq!(t.wait_exit(), Some(1));
+    assert!(t.wait_for("23 more"));
     assert!(!t.output().contains("less"), "{}", t.output());
     let (list, _) = told(&state, &["-r"]);
     assert_eq!(list.lines().count(), 60);
@@ -295,7 +289,6 @@ fn the_list_of_films_fits_the_terminal_it_is_printed_to() {
     let (names, _) = told(&state, &["--complete-recent"]);
     assert_eq!(names.lines().count(), 60);
     assert!(names.lines().all(|name| !name.starts_with('-')), "{names}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -323,11 +316,10 @@ fn a_cover_is_nothing_to_come_back_to_and_a_song_with_one_is() {
         wait_for_trace(&t.trace, "file loaded", 1);
         t.sees(name);
         t.send(b"q");
-        assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0), "{}", t.output());
+        assert_eq!(t.wait_exit(), Some(0), "{}", t.output());
     }
     let (list, _) = told(&state, &["-r"]);
     assert!(list.starts_with(" 1  song.mka") && list.lines().count() == 1, "{list}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -431,7 +423,6 @@ fn every_option_can_be_completed() {
     assert_eq!(complete(&[":"], ""), "");
     assert_eq!(complete(&["--rec"], "--rec"), "--recent");
     assert!(!dir.join("owned").exists());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -439,7 +430,7 @@ fn unavailable_queue_does_not_open_a_terminal() {
     let dir = scratch("missing");
     let run = || {
         Command::new(BIN)
-            .env("XDG_STATE_HOME", &dir)
+            .env("XDG_STATE_HOME", dir.as_os_str())
             .arg("--resume")
             .output()
             .unwrap()
@@ -455,7 +446,6 @@ fn unavailable_queue_does_not_open_a_terminal() {
     std::fs::write(&queue, "broken").unwrap();
     assert!(!run().status.success());
     assert_eq!(std::fs::read_to_string(queue).unwrap(), "broken");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -469,7 +459,7 @@ fn eof_forgets_the_clock_and_keeps_marks() {
     ];
     let media = clip(6);
     let mut t = Term::spawn("finished", true, &args(&["--start", "4", &media]), Stdio::null(), &env);
-    assert!(t.playing(Duration::from_secs(15)));
+    assert!(t.playing());
     // The first picture can precede the clock a mark needs.
     wait_for_trace(&trace, "file loaded", 1);
     let marked = || std::fs::read_to_string(&trace).unwrap().contains("say Mark a");
@@ -481,7 +471,7 @@ fn eof_forgets_the_clock_and_keeps_marks() {
         }
     }
     assert!(marked(), "no mark was set");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let state = state.join("kinetty");
     let file = std::fs::read_dir(&state)
         .unwrap()
@@ -492,5 +482,4 @@ fn eof_forgets_the_clock_and_keeps_marks() {
     assert!(data["position"].is_null(), "{data}");
     assert!(data["marks"]["a"].as_f64().unwrap() >= 4.0);
     assert!(state.join("queue.json").is_file());
-    std::fs::remove_dir_all(dir).unwrap();
 }

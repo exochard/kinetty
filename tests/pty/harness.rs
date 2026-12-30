@@ -161,14 +161,14 @@ pub(super) const TAKEN: &str = "\x1b[?1049h";
 
 /// How long something that has to happen may take on a busy machine. Nothing
 /// that must not happen waits this long.
-pub(super) const PATIENCE: Duration = Duration::from_secs(30);
+pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 
 pub(super) struct Term {
     pub(super) master: std::fs::File,
     pub(super) slave: OwnedFd,
     pub(super) out: Arc<Mutex<Vec<u8>>>,
     pub(super) child: Child,
-    pub(super) dir: PathBuf,
+    pub(super) dir: Scratch,
     pub(super) trace: PathBuf,
     pub(super) loaded_before: usize,
     /// The terminal's modes before the player started.
@@ -180,14 +180,100 @@ fn loads(trace: &Path) -> usize {
     log.lines().filter(|l| *l == "file loaded").count()
 }
 
+/// How a cell is drawn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Look {
+    pub(super) text: Option<String>,
+    pub(super) ground: Option<String>,
+    pub(super) bold: bool,
+    pub(super) dim: bool,
+    pub(super) underlined: bool,
+    pub(super) reversed: bool,
+}
+
+impl Look {
+    /// Take in the parameters of one `CSI ... m`.
+    fn change(&mut self, params: &str) {
+        let mut codes = params.split(';');
+        while let Some(code) = codes.next() {
+            // `38;2;r;g;b` or `38;5;n`.
+            let mut colour = || match codes.next() {
+                Some("2") => Some(codes.by_ref().take(3).collect::<Vec<_>>().join(";")),
+                _ => codes.next().map(str::to_owned),
+            };
+            match code {
+                "" | "0" => *self = Look::default(),
+                "1" => self.bold = true,
+                "2" => self.dim = true,
+                "4" => self.underlined = true,
+                "7" => self.reversed = true,
+                "22" => (self.bold, self.dim) = (false, false),
+                "24" => self.underlined = false,
+                "27" => self.reversed = false,
+                "38" => self.text = colour(),
+                "48" => self.ground = colour(),
+                "39" => self.text = None,
+                "49" => self.ground = None,
+                "58" => drop(colour()),
+                "59" => {}
+                other => match other.parse() {
+                    Ok(30..=37 | 90..=97) => self.text = Some(other.into()),
+                    Ok(40..=47 | 100..=107) => self.ground = Some(other.into()),
+                    Ok(3 | 5 | 6 | 8 | 9 | 23 | 25 | 28 | 29) => {}
+                    _ => panic!("the fake terminal does not know CSI {params} m"),
+                },
+            }
+        }
+    }
+}
+
+/// One cell of the screen. The second half of a wide letter has no text.
+#[derive(Clone, Debug)]
+pub(super) struct Cell {
+    pub(super) text: Option<char>,
+    pub(super) look: Look,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Cell {
+            text: Some(' '),
+            look: Look::default(),
+        }
+    }
+}
+
+/// A folder for one test. It goes with its owner, also when the test fails.
+pub(super) struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A new folder each time: tests run side by side, and two may choose one name.
-pub(super) fn scratch(name: &str) -> PathBuf {
+pub(super) fn scratch(name: &str) -> Scratch {
     static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}-{made}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("config")).unwrap();
-    dir
+    Scratch(dir)
 }
 
 pub(super) fn termios(fd: &OwnedFd) -> (u32, u32, u32) {
@@ -409,24 +495,27 @@ impl Term {
 
     /// Media is open and on screen. The blank frame drawn before that would
     /// let a test type too early.
-    pub(super) fn playing(&self, limit: Duration) -> bool {
-        let limit = limit.max(PATIENCE);
+    pub(super) fn playing(&mut self) -> bool {
         let start = Instant::now();
         while loads(&self.trace) <= self.loaded_before {
-            if start.elapsed() > limit {
+            if start.elapsed() > PATIENCE || self.child.try_wait().unwrap().is_some() {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        self.wait_for("\x1b_Ga=T", limit)
+        self.wait_for("\x1b_Ga=T")
     }
 
     pub(super) fn output(&self) -> String {
         String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
     }
 
-    pub(super) fn wait_for(&self, needle: &str, limit: Duration) -> bool {
-        let limit = limit.max(PATIENCE);
+    pub(super) fn wait_for(&self, needle: &str) -> bool {
+        self.wait_for_within(needle, PATIENCE)
+    }
+
+    /// For what has to come this soon, on a machine that is not busy.
+    pub(super) fn wait_for_within(&self, needle: &str, limit: Duration) -> bool {
         let start = Instant::now();
         while start.elapsed() < limit {
             let found = self
@@ -443,18 +532,30 @@ impl Term {
         false
     }
 
-    /// The text a person sees, row by row, replayed from the drawing commands.
+    /// The text a person sees, row by row.
     pub(super) fn screen(&self) -> Vec<String> {
+        let text = |row: Vec<Cell>| row.iter().filter_map(|c| c.text).collect::<String>();
+        let rows = self.cells().into_iter().map(text);
+        rows.map(|r| r.trim_end().to_owned()).collect()
+    }
+
+    /// The screen, replayed from the drawing commands.
+    pub(super) fn cells(&self) -> Vec<Vec<Cell>> {
         let bytes = self.output();
-        let mut rows = vec![vec![' '; 240]; 80];
+        let mut rows = vec![vec![Cell::default(); 240]; 80];
         let (mut row, mut col) = (0usize, 0usize);
+        let (mut kept, mut look) = ((0, 0), Look::default());
         let mut chars = bytes.chars();
         while let Some(c) = chars.next() {
             if c != '\x1b' {
                 let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
                 if w > 0 && row < rows.len() && col + w <= rows[row].len() {
-                    rows[row][col] = c;
-                    rows[row][col + 1..col + w].fill('\0');
+                    let look = look.clone();
+                    rows[row][col + 1..col + w].fill(Cell {
+                        text: None,
+                        look: look.clone(),
+                    });
+                    rows[row][col] = Cell { text: Some(c), look };
                     col += w;
                 }
                 continue;
@@ -473,11 +574,14 @@ impl Term {
                     match last {
                         Some('H') => (row, col) = (n.next().unwrap_or(0), n.next().unwrap_or(0)),
                         Some('B') => row += n.next().unwrap_or(0) + 1,
-                        Some('J') => rows.iter_mut().for_each(|r| r.fill(' ')),
-                        Some('K') => rows[row].fill(' '),
+                        Some('J') => rows.iter_mut().for_each(|r| r.fill(Cell::default())),
+                        Some('K') => rows[row].fill(Cell::default()),
+                        Some('m') => look.change(&params),
                         _ => {}
                     }
                 }
+                Some('7') => kept = (row, col),
+                Some('8') => (row, col) = kept,
                 // Graphics and clipboard strings run to their terminator.
                 Some('_' | ']') => while chars.next().is_some_and(|c| c != '\\' && c != '\x07') {},
                 _ => {}
@@ -489,13 +593,9 @@ impl Term {
             unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) },
             0
         );
-        rows.iter()
-            .take(ws.ws_row.into())
-            .map(|r| {
-                let cells = r.iter().take(ws.ws_col.into()).filter(|c| **c != '\0');
-                cells.collect::<String>().trim_end().to_owned()
-            })
-            .collect()
+        rows.truncate(ws.ws_row.into());
+        rows.iter_mut().for_each(|r| r.truncate(ws.ws_col.into()));
+        rows
     }
 
     pub(super) fn see(&self, what: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
@@ -533,10 +633,18 @@ impl Term {
         self.master.write_all(bytes).unwrap();
     }
 
-    pub(super) fn wait_exit(&mut self, limit: Duration) -> Option<i32> {
-        let limit = limit.max(PATIENCE);
+    /// Press Esc, and wait until the player has read it: with a key right
+    /// behind, it would be Alt and that key.
+    pub(super) fn escape(&mut self) {
+        let log = std::fs::read_to_string(&self.trace).unwrap_or_default();
+        let before = log.lines().filter(|l| *l == "raw Esc").count();
+        self.send(b"\x1b");
+        wait_for_trace(&self.trace, "raw Esc", before + 1);
+    }
+
+    pub(super) fn wait_exit(&mut self) -> Option<i32> {
         let start = Instant::now();
-        while start.elapsed() < limit {
+        while start.elapsed() < PATIENCE {
             if let Some(status) = self.child.try_wait().unwrap() {
                 use std::os::unix::process::ExitStatusExt;
                 return status.code().or(status.signal().map(|s| 128 + s));
@@ -563,7 +671,6 @@ impl Drop for Term {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -665,9 +772,10 @@ pub(super) fn manifest(dir: &Path, source: &str, extra: &str, sock: Option<&Path
 }
 
 /// Serve a directory over HTTP/1.1 on loopback, one thread per connection.
-pub(super) fn serve(dir: PathBuf) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+pub(super) fn serve(dir: &Path) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let dir = dir.to_owned();
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = hits.clone();
     std::thread::spawn(move || {
@@ -778,9 +886,9 @@ pub(super) fn serve_film(film: &str, arrives: Arrives) -> String {
 }
 
 /// A yt-dlp of our own. `found` is what it prints for the page `/watch`; it
-/// fails on others. Returns the PATH that finds it and the file it notes its
-/// questions in.
-pub(super) fn ytdlp(name: &str, found: Option<String>) -> (String, PathBuf) {
+/// fails on others. Returns the PATH that finds it, the file it notes its
+/// questions in and the folder of both.
+pub(super) fn ytdlp(name: &str, found: Option<String>) -> (String, PathBuf, Scratch) {
     use std::os::unix::fs::PermissionsExt;
     let dir = scratch(&format!("{name}-bin"));
     let program = dir.join("yt-dlp");
@@ -795,7 +903,11 @@ pub(super) fn ytdlp(name: &str, found: Option<String>) -> (String, PathBuf) {
     )
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    (format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()), log)
+    (
+        format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+        log,
+        dir,
+    )
 }
 
 pub(super) fn ffmpeg(args: &[&str], to: &Path) {
@@ -809,7 +921,7 @@ pub(super) fn ffmpeg(args: &[&str], to: &Path) {
 
 pub(super) fn paused(name: &str, extra: &[&str], cols: u16, rows: u16) -> Term {
     let mut t = Term::spawn(name, true, &args(extra), Stdio::null(), &[]);
-    assert!(t.playing(Duration::from_secs(5)));
+    assert!(t.playing());
     t.send(b" ");
     wait_for_trace(&t.trace, "cycle pause", 1);
     let before = (t.sees("PAUSE").len(), t.output().matches("PAUSE").count());
@@ -823,7 +935,7 @@ pub(super) fn paused(name: &str, extra: &[&str], cols: u16, rows: u16) -> Term {
 }
 
 /// A clip with a caption file beside it, in the encoding given.
-pub(super) fn captioned(name: &str, captions: &[u8]) -> (PathBuf, String) {
+pub(super) fn captioned(name: &str, captions: &[u8]) -> (Scratch, String) {
     let dir = scratch(name);
     let video = dir.join("talk.mkv");
     std::fs::copy(clip(30), &video).unwrap();

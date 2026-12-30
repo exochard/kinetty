@@ -15,7 +15,7 @@ use super::harness::{
 fn refuses_a_terminal_without_graphics_and_restores_it() {
     let mut t = Term::spawn("nographics", false, &args(&[SOURCE]), Stdio::null(), &[]);
     let before = termios(&t.slave);
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
+    assert_eq!(t.wait_exit(), Some(1));
     let err = t.stderr();
     assert!(err.contains("Kitty graphics"), "{err}");
     assert!(err.contains("windowed player"), "recovery hint missing: {err}");
@@ -39,7 +39,6 @@ fn output_into_a_closed_pipe_ends_quietly() {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(out.status.signal(), Some(libc::SIGPIPE), "{flag}: {out:?}");
         assert!(out.stderr.is_empty(), "{flag}: {out:?}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -59,17 +58,16 @@ fn no_answer_of_the_terminal_reaches_the_shell() {
         // Job control needs the shell's stderr on the terminal.
         let media = args(&[NOISE]);
         let mut t = Term::spawn_with_output("answers", true, &media, Stdio::null(), Stdio::piped(), true, &env);
-        let wait = Duration::from_secs(5);
-        assert!(t.playing(wait));
+        assert!(t.playing());
         more_pictures(&t, 6);
         t.send(b"\x1a");
-        assert!(t.wait_for("STOPPED", wait));
+        assert!(t.wait_for("STOPPED"));
         std::thread::sleep(late);
         assert_eq!(unread(&t), "", "{link}: stopped");
         // Back in front, it goes on.
         more_pictures(&t, 6);
         t.send(b"q");
-        assert_eq!(t.wait_exit(wait), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
         std::thread::sleep(late);
         assert_eq!(unread(&t), "", "{link}: closed");
     }
@@ -81,9 +79,9 @@ fn what_is_typed_before_the_terminal_answers_is_heard() {
     let env = [(LINK, "20 700"), ("SSH_CONNECTION", "1")];
     for (key, code) in [("\x03", 130), ("q", 0)] {
         let mut t = Term::spawn("typed-early", true, &args(&[&film]), Stdio::null(), &env);
-        assert!(t.wait_for("\x1b[c", PATIENCE));
+        assert!(t.wait_for("\x1b[c"));
         t.send(key.as_bytes());
-        assert_eq!(t.wait_exit(PATIENCE), Some(code), "{key:?}");
+        assert_eq!(t.wait_exit(), Some(code), "{key:?}");
         std::thread::sleep(Duration::from_millis(900));
         assert_eq!(unread(&t), "", "{key:?}");
     }
@@ -93,13 +91,9 @@ fn what_is_typed_before_the_terminal_answers_is_heard() {
 fn plays_quits_and_leaves_the_terminal_as_found() {
     let mut t = Term::spawn("quit", true, &args(&[SOURCE]), Stdio::null(), &[]);
     let before = termios(&t.slave);
-    assert!(
-        t.wait_for("\x1b_Ga=T,f=24", Duration::from_secs(10)),
-        "no frame: {:?}",
-        t.output().get(..300)
-    );
+    assert!(t.wait_for("\x1b_Ga=T,f=24"), "no frame: {:?}", t.output().get(..300));
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let out = t.output();
     let tail = &out[out.rfind("\x1b_Ga=d").expect("images deleted on exit")..];
     assert!(tail.contains("\x1b[?1003l") && tail.contains("\x1b[?25h") && tail.ends_with("\x1b[?1049l"));
@@ -111,9 +105,9 @@ fn plays_quits_and_leaves_the_terminal_as_found() {
 fn a_signal_ends_playback_and_restores_the_terminal() {
     let mut t = Term::spawn("signal", true, &args(&[SOURCE]), Stdio::null(), &[]);
     let before = termios(&t.slave);
-    assert!(t.playing(Duration::from_secs(10)));
+    assert!(t.playing());
     unsafe { libc::kill(t.child.id() as i32, libc::SIGTERM) };
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(130));
+    assert_eq!(t.wait_exit(), Some(130));
     assert_eq!(termios(&t.slave), before);
     assert!(t.output().ends_with("\x1b[?1049l"));
 }
@@ -125,7 +119,7 @@ fn a_signal_or_ctrl_c_before_the_terminal_answers_restores_it() {
             let tag = format!("probe-{name}-{stop}");
             let mut t = Term::spawn(&tag, true, &args(&[extra]), Stdio::null(), &[(NO_ANSWER, "1")]);
             let before = termios(&t.slave);
-            assert!(t.wait_for("\x1b[c", Duration::from_secs(5)), "{tag}: no probe");
+            assert!(t.wait_for("\x1b[c"), "{tag}: no probe");
             let sent = Instant::now();
             let signal = match stop {
                 "TERM" => libc::SIGTERM,
@@ -138,7 +132,7 @@ fn a_signal_or_ctrl_c_before_the_terminal_answers_restores_it() {
             } else {
                 unsafe { libc::kill(t.child.id() as i32, signal) };
             }
-            assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(130), "{tag}");
+            assert_eq!(t.wait_exit(), Some(130), "{tag}");
             assert!(
                 sent.elapsed() < Duration::from_millis(1200),
                 "{tag} waited for the answer"
@@ -153,7 +147,7 @@ fn a_signal_or_ctrl_c_before_the_terminal_answers_restores_it() {
 fn a_terminal_without_pixel_sizes_is_refused_before_playback() {
     let mut t = Term::spawn("nopixels", true, &args(&[SOURCE]), Stdio::null(), &[(NO_PIXELS, "1")]);
     let before = termios(&t.slave);
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
+    assert_eq!(t.wait_exit(), Some(1));
     let err = t.stderr();
     assert!(err.contains("size in pixels"), "{err}");
     assert_eq!(termios(&t.slave), before);
@@ -162,14 +156,11 @@ fn a_terminal_without_pixel_sizes_is_refused_before_playback() {
 #[test]
 fn ctrl_z_without_a_shell_to_resume_it_keeps_playing() {
     let mut t = Term::spawn("ctrlz", true, &args(&[SOURCE]), Stdio::null(), &[]);
-    assert!(t.playing(Duration::from_secs(10)));
+    assert!(t.playing());
     t.send(b"\x1a");
-    assert!(
-        t.wait_for("\x1b[?1049l", Duration::from_secs(5)),
-        "did not leave the screen"
-    );
+    assert!(t.wait_for("\x1b[?1049l"), "did not leave the screen");
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -179,17 +170,18 @@ fn library_messages_stay_off_the_picture() {
         Term::spawn_with_output(name, true, &media, Stdio::null(), Stdio::piped(), true, &[])
     };
     let mut t = spawn("quiet", SOURCE);
-    assert!(t.playing(Duration::from_secs(10)));
+    assert!(t.playing());
     // Drivers print to the player's stderr, which is this terminal.
     let stderr = std::fs::read_link(format!("/proc/{}/fd/2", t.child.id())).unwrap();
     assert_eq!(stderr, std::path::Path::new("/dev/null"));
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     // The player's own words still arrive, on the shell's own screen.
-    let broken = scratch("quiet-broken").join("film.mkv");
+    let folder = scratch("quiet-broken");
+    let broken = folder.join("film.mkv");
     std::fs::write(&broken, "not a film").unwrap();
     let mut t = spawn("quiet-error", broken.to_str().unwrap());
-    assert_eq!(t.wait_exit(PATIENCE), Some(1));
+    assert_eq!(t.wait_exit(), Some(1));
     let out = t.output();
     assert!(out.contains("kinetty: ") && !out.contains(TAKEN), "{out:?}");
 }
@@ -209,12 +201,11 @@ fn ctrl_z_stops_the_whole_job_and_fg_brings_it_back() {
         true,
         &shell,
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(Duration::from_secs(10)));
+    assert!(t.playing());
     t.send(b" ");
     t.sees("PAUSE");
     t.send(b"\x1a");
-    assert!(t.wait_for("\x1b[?1049l", wait));
+    assert!(t.wait_for("\x1b[?1049l"));
     // Nothing new is decoded while paused, so the picture has to be asked for.
     let start = Instant::now();
     let drawn = |out: &str| {
@@ -223,11 +214,11 @@ fn ctrl_z_stops_the_whole_job_and_fg_brings_it_back() {
         back.contains("\x1b_Ga=T").then_some(())
     };
     while drawn(&t.output()).is_none() {
-        assert!(start.elapsed() < wait, "no picture after fg");
+        assert!(start.elapsed() < PATIENCE, "no picture after fg");
         std::thread::sleep(Duration::from_millis(20));
     }
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     assert_eq!(t.stdout(), "stopped 148\nended 0\n");
 }
 
@@ -236,7 +227,7 @@ fn signed_addresses_stay_out_of_every_output() {
     let dir = scratch("signed");
     std::fs::copy(clip(6), dir.join("part.mkv")).unwrap();
     std::fs::write(dir.join("en.srt"), "1\n00:00:00,000 --> 00:00:05,000\nHello\n").unwrap();
-    let (base, _) = serve(dir.clone());
+    let (base, _) = serve(&dir);
     let host = base.trim_start_matches("http://");
     let captions = format!("engine.options.sub-files={base}/en.srt?ticket=QA_SAMPLE");
     let trace = dir.join("trace.txt");
@@ -249,23 +240,20 @@ fn signed_addresses_stay_out_of_every_output() {
         Stdio::null(),
         &env,
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
-    assert!(t.wait_for("part.mkv", wait), "no name with the controls");
+    assert!(t.playing());
+    assert!(t.wait_for("part.mkv"), "no name with the controls");
     t.send(b" i");
-    assert!(t.wait_for("Playback inspector", wait));
+    assert!(t.wait_for("Playback inspector"));
     for (panel, title) in [
         (b":tracks\r".as_slice(), "Audio and subtitles"),
         (b":episodes\r", "Playlist"),
     ] {
-        t.send(b"\x1b");
-        std::thread::sleep(Duration::from_millis(60));
+        t.escape();
         t.send(panel);
         t.sees(title);
     }
-    std::thread::sleep(Duration::from_millis(200));
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let seen = [t.output(), t.stderr(), std::fs::read_to_string(&trace).unwrap()].concat();
     let lead = seen.split("QA_SAMPLE").next().unwrap();
     let from = lead.char_indices().rev().nth(200).map_or(0, |(i, _)| i);
@@ -273,10 +261,9 @@ fn signed_addresses_stay_out_of_every_output() {
 
     let gone = format!("{base}/missing.mkv?ticket=QA_SAMPLE");
     let mut t = Term::spawn("signed-gone", true, &args(&[&gone]), Stdio::null(), &env);
-    assert_eq!(t.wait_exit(wait), Some(1));
+    assert_eq!(t.wait_exit(), Some(1));
     let seen = [t.output(), t.stderr(), std::fs::read_to_string(&trace).unwrap()].concat();
     assert!(!seen.contains("QA_SAMPLE"), "leaked on failure");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -308,14 +295,13 @@ fn a_player_mpv_holds_still_ends_when_asked_to() {
             // SAFETY: the player this test started.
             unsafe { libc::kill(t.child.id() as i32, libc::SIGTERM) };
         }
-        assert_eq!(t.wait_exit(Duration::from_secs(12)), Some(130), "{how}");
+        assert_eq!(t.wait_exit(), Some(130), "{how}");
         let trace = std::fs::read_to_string(&t.trace).unwrap();
         assert!(trace.contains("leaving without it"), "mpv was not held: {trace}");
         assert_eq!(termios(&t.slave), t.found, "{how}");
     }
     let ended = std::fs::read_to_string(result).unwrap();
     assert!(ended.contains(r#""reason":"cancelled""#), "{ended}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -328,7 +314,7 @@ fn a_multiplexer_is_named_when_it_keeps_the_pictures() {
         Stdio::null(),
         &[("TMUX", "/tmp/x,1,0")],
     );
-    assert_eq!(t.wait_exit(PATIENCE), Some(1));
+    assert_eq!(t.wait_exit(), Some(1));
     let said = t.stderr();
     assert!(said.contains("Run kinetty outside tmux"), "{said}");
 }
@@ -345,13 +331,12 @@ fn report_checks_the_terminal_without_echoing_broken_config() {
         Stdio::null(),
         &[("XDG_CONFIG_HOME", dir.to_str().unwrap())],
     );
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(1));
+    assert_eq!(t.wait_exit(), Some(1));
     let report = t.stdout();
     assert!(report.contains("config: invalid"), "{report}");
     assert!(report.contains("1200x800 px") && report.contains("Direct"), "{report}");
     assert!(!report.contains("private-sentinel"));
     assert!(t.stderr().is_empty());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -366,18 +351,17 @@ fn blocked_output_still_restores_termios_on_quit() {
         &[],
     );
     let before = termios(&t.slave);
-    assert!(t.playing(Duration::from_secs(10)));
+    assert!(t.playing());
     // SAFETY: apply output flow control only to our live PTY slave.
     assert_eq!(unsafe { libc::tcflow(t.slave.as_raw_fd(), libc::TCOOFF) }, 0);
     std::thread::sleep(Duration::from_millis(250));
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     assert_eq!(termios(&t.slave), before);
 }
 
 #[test]
 fn the_shell_keeps_its_screen_until_there_is_a_picture() {
-    let wait = Duration::from_secs(5);
     let start = Instant::now();
     let mut t = Term::spawn("first-picture", true, &args(&["-"]), Stdio::piped(), &[]);
     // The film comes late, though before the player loses patience.
@@ -389,7 +373,7 @@ fn the_shell_keeps_its_screen_until_there_is_a_picture() {
     let mut stdin = t.child.stdin.take().unwrap();
     let film = std::fs::read(clip(30)).unwrap();
     let feed = std::thread::spawn(move || stdin.write_all(&film));
-    assert!(t.wait_for(TAKEN, wait));
+    assert!(t.wait_for(TAKEN));
     // The same write carries the picture, so there is no empty screen between.
     std::thread::sleep(Duration::from_millis(30));
     let out = t.output();
@@ -399,17 +383,17 @@ fn the_shell_keeps_its_screen_until_there_is_a_picture() {
         assert!(after.contains("a=T"), "{after:?}");
     }
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     assert_eq!(t.output().matches("\x1b[?1049l").count(), 1);
     let _ = feed.join();
 
     // Leaving before there was anything to see leaves no trace of the player.
     let mut t = Term::spawn("no-picture", true, &args(&["-"]), Stdio::piped(), &[]);
     let start = Instant::now();
-    assert!(t.wait_for("\x1b[c", wait));
+    assert!(t.wait_for("\x1b[c"));
     std::thread::sleep(Duration::from_millis(100));
     t.send(b"q");
-    let left = t.wait_exit(wait);
+    let left = t.wait_exit();
     if start.elapsed() < Duration::from_millis(450) {
         assert_eq!(left, Some(0));
         assert!(!t.output().contains("\x1b[2J"), "{:?}", t.output());

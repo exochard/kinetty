@@ -4,18 +4,16 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use super::harness::{
-    PATIENCE, STATION, Term, args, captioned, clip, ffmpeg, manifest, paused, scratch, wait_for_trace,
-};
+use super::harness::{STATION, Term, args, captioned, clip, ffmpeg, manifest, paused, scratch, wait_for_trace};
 
 #[test]
 fn dialogue_says_when_there_is_none() {
     let mut t = Term::spawn("no-dialogue", true, &args(&[&clip(30)]), Stdio::null(), &[]);
-    assert!(t.playing(Duration::from_secs(8)));
+    assert!(t.playing());
     t.send(b"D");
     wait_for_trace(&t.trace, "say No subtitles", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -29,7 +27,7 @@ fn a_choice_of_captions_goes_on_to_the_next_episode() {
         }
     }
     let mut t = Term::spawn("season-tty", true, &args(&[dir.to_str().unwrap()]), Stdio::null(), &[]);
-    assert!(t.playing(Duration::from_secs(8)));
+    assert!(t.playing());
     t.send(b":sub it\r");
     let chosen = |rows: &[String]| rows.iter().any(|r| r.contains("subs ita") || r.contains("subs it"));
     t.see("the Italian captions", chosen);
@@ -39,8 +37,7 @@ fn a_choice_of_captions_goes_on_to_the_next_episode() {
     let two = |rows: &[String]| rows.iter().any(|r| r.contains("two")) && chosen(rows);
     t.see("the same choice", two);
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(8)), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -70,15 +67,13 @@ fn two_tracks_of_subtitles_show_at_once() {
     t.send(b"S");
     status(&t, "de");
     t.send(b":sub2 1\r");
-    assert!(t.wait_for("already shown", PATIENCE));
+    assert!(t.wait_for("already shown"));
     // The same choice in the panel, on the row after the tracks.
     t.send(b"tjjjjl");
     status(&t, "de+en");
-    t.send(b"\x1b");
-    std::thread::sleep(Duration::from_millis(300));
+    t.escape();
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 /// The lines of a wide film leave black bars above and below the picture. The
@@ -109,8 +104,7 @@ fn a_second_line_stands_in_the_bar_above_a_wide_film() {
     // A film of 2.35 to 1 has bars of 87 rows.
     assert!(lit.len() > 10 && lit[0] > 20 && *lit.last().unwrap() < 87, "{lit:?}");
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -120,18 +114,14 @@ fn the_spoken_line_is_heard_again() {
     let replay = |name: &str, at: &str, extra: &[&str], keys: &str| {
         let args = args(&[&pause[..], &[at, film.as_str()], extra].concat());
         let mut t = Term::spawn(name, true, &args, Stdio::null(), &[]);
-        assert!(
-            t.playing(PATIENCE),
-            "{name}: {}",
-            std::fs::read_to_string(&t.trace).unwrap()
-        );
+        assert!(t.playing(), "{name}: {}", std::fs::read_to_string(&t.trace).unwrap());
         t.sees("PAUSE");
         t.send(keys.as_bytes());
         t
     };
     let quit = |mut t: Term| {
         t.send(b"q");
-        assert_eq!(t.wait_exit(PATIENCE), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
     };
     // Where from, with what, which keys, and the time it goes on from. The
     // lines start at 3, 8.25 and 15; two rows make the first one.
@@ -204,7 +194,6 @@ fn the_spoken_line_is_heard_again() {
     let t = replay("replay-early", "2", &early, "r");
     wait_for_trace(&t.trace, "say Again from 0:00", 1);
     quit(t);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -228,8 +217,7 @@ fn a_sign_inside_a_film_is_not_heard_again() {
     wait_for_trace(&t.trace, "say Reading dialogue", 1);
     wait_for_trace(&t.trace, "seek 6.000 absolute", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 /// Move the captions beside a film into it.
@@ -268,7 +256,7 @@ fn a_line_that_takes_long_to_find_counts_from_the_key() {
     let path = format!("{}:{path}", bin.display());
     let film = args(&["--start", "14", &film]);
     let mut t = Term::spawn("replay-slow-tty", true, &film, Stdio::null(), &[("PATH", &path)]);
-    assert!(t.playing(PATIENCE));
+    assert!(t.playing());
     // The next line comes while the track is read. Somebody asks again.
     t.send(b"r");
     std::thread::sleep(Duration::from_millis(700));
@@ -279,10 +267,10 @@ fn a_line_that_takes_long_to_find_counts_from_the_key() {
     assert!(trace.contains("seek 8.250 absolute"), "{trace}");
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     // A click means something else, as another key does.
     let mut t = Term::spawn("replay-click-tty", true, &film, Stdio::null(), &[("PATH", &path)]);
-    assert!(t.playing(PATIENCE));
+    assert!(t.playing());
     t.send(b"r");
     t.sees("Reading dialogue");
     t.send(b"\x1b[<0;60;10M\x1b[<0;60;10m");
@@ -291,8 +279,7 @@ fn a_line_that_takes_long_to_find_counts_from_the_key() {
     let trace = std::fs::read_to_string(&t.trace).unwrap();
     assert!(!trace.contains("seek ") && !trace.contains("set pause no"), "{trace}");
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -315,8 +302,7 @@ fn a_delay_does_not_change_which_lines_are_known() {
     wait_for_trace(&t.trace, "say Reading dialogue", 1);
     wait_for_trace(&t.trace, "seek 15.000 absolute", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 /// Subtitles that are pictures, as a Blu-ray has them: a white square for each
@@ -360,8 +346,8 @@ fn a_line_that_is_a_picture_is_heard_again() {
     put_inside(&dir, "lines.sup", &film);
     let open = |name: &str, more: &[&str]| {
         let film = [more, &[&film]].concat();
-        let t = Term::spawn(name, true, &args(&film), Stdio::null(), &[]);
-        assert!(t.playing(PATIENCE));
+        let mut t = Term::spawn(name, true, &args(&film), Stdio::null(), &[]);
+        assert!(t.playing());
         t
     };
     // Slow enough to meet the second line while it has only begun.
@@ -377,7 +363,7 @@ fn a_line_that_is_a_picture_is_heard_again() {
         t.send(b"r");
         wait_for_trace(&t.trace, asked, 1);
         t.send(b"q");
-        assert_eq!(t.wait_exit(PATIENCE), Some(0));
+        assert_eq!(t.wait_exit(), Some(0));
     }
     // Nothing comes before the first, and the seek after it is one of its own.
     let paused = ["--start", "1.5", "--set", "engine.options.pause=yes"];
@@ -390,8 +376,7 @@ fn a_line_that_is_a_picture_is_heard_again() {
     let trace = std::fs::read_to_string(&t.trace).unwrap();
     assert!(!trace.contains("set pause no"), "{trace}");
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -400,7 +385,7 @@ fn small_captions_leave_less_room_below_themselves() {
     let mut t = paused("half-captions", &options, 100, 30);
     wait_for_trace(&t.trace, "set sub-pos 91", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -424,7 +409,7 @@ fn captions_stay_readable_in_a_small_window() {
     wait_for_trace(&t.trace, "set sub-scale 0.5", 1);
     wait_for_trace(&t.trace, "set sub-pos 100", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 
     // A size given to mpv stays until somebody changes it here.
     let given = ["--set", "engine.options.sub-scale=\"2\"", &clip(30)];
@@ -445,7 +430,7 @@ fn captions_stay_readable_in_a_small_window() {
     t.send(b"\x1b");
     t.see("the panel closed", |s| !s.iter().any(|r| r.contains("Size")));
     t.send(b"q");
-    assert_eq!(t.wait_exit(Duration::from_secs(5)), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -459,9 +444,8 @@ fn sync_starts_on_the_spoken_line_previews_and_undoes() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    let wait = Duration::from_secs(5);
     let log = || std::fs::read_to_string(&trace).unwrap();
-    assert!(t.playing(wait));
+    assert!(t.playing());
     wait_for_trace(&trace, "file loaded", 1);
     t.send(b" D");
     // Rows that share a time both show, and a comparison is not a tag.
@@ -471,7 +455,7 @@ fn sync_starts_on_the_spoken_line_previews_and_undoes() {
         "If 2 < 3 then take the train",
         "Last station",
     ] {
-        assert!(t.wait_for(line, wait), "missing {line}");
+        assert!(t.wait_for(line), "missing {line}");
     }
     t.send(b"=");
     t.sees("= apply");
@@ -496,8 +480,7 @@ fn sync_starts_on_the_spoken_line_previews_and_undoes() {
     t.send(b"u");
     wait_for_trace(&trace, "set sub-delay 0.000", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -511,11 +494,10 @@ fn a_filter_narrows_as_it_is_typed_and_an_empty_result_keeps_the_panel() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     wait_for_trace(&trace, "file loaded", 1);
     t.send(b" D");
-    assert!(t.wait_for("PLATFORM 3", wait));
+    assert!(t.wait_for("PLATFORM 3"));
     t.send(b"/station");
     // The screen only receives changed cells, so follow the list in the trace.
     wait_for_trace(&trace, "filter kept 2", 1);
@@ -524,8 +506,7 @@ fn a_filter_narrows_as_it_is_typed_and_an_empty_result_keeps_the_panel() {
     t.send(b"\x7f\rj\r");
     wait_for_trace(&trace, "seek 15.000", 1);
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -539,18 +520,16 @@ fn captions_in_a_legacy_encoding_read_as_mpv_shows_them() {
         Stdio::null(),
         &[("KINETTY_TRACE", trace.to_str().unwrap())],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.playing(wait));
+    assert!(t.playing());
     wait_for_trace(&trace, "file loaded", 1);
     t.send(b" D");
     assert!(
-        t.wait_for("Caf\u{e9} au lait", wait),
+        t.wait_for("Caf\u{e9} au lait"),
         "{}",
         t.output().rsplit("Reading").next().unwrap_or("")
     );
     t.send(b"q");
-    assert_eq!(t.wait_exit(wait), Some(0));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]
@@ -564,11 +543,9 @@ fn rapid_subtitle_corrections_survive_immediate_quit() {
         Stdio::null(),
         &[],
     );
-    let wait = Duration::from_secs(5);
-    assert!(t.wait_for("0:30", wait));
+    assert!(t.wait_for("0:30"));
     t.send(b" xxxzq");
-    assert_eq!(t.wait_exit(wait), Some(0));
+    assert_eq!(t.wait_exit(), Some(0));
     let out: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
     assert_eq!(out["sub_delay"], -1.5);
-    std::fs::remove_dir_all(dir).unwrap();
 }
