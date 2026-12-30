@@ -79,6 +79,22 @@ impl Rules {
         still.then_some(rules)
     }
 
+    /// Where the item that is opening came from, and the list it came out of.
+    fn place(&self, mpv: &Mpv, path: &str) -> (Origin, Option<String>) {
+        let now = || mpv.property("playlist-playing-pos").unwrap_or_default();
+        let mut at = now();
+        loop {
+            let origin = self.origin(mpv, &at, path);
+            let list = mpv.property(&format!("playlist/{at}/playlist-path"));
+            // Others may have joined the queue above it meanwhile.
+            let then = now();
+            if then == at {
+                return (origin, list);
+            }
+            at = then;
+        }
+    }
+
     pub fn origin(&self, mpv: &Mpv, index: &str, path: &str) -> Origin {
         let entry = |key: &str| mpv.property(&format!("playlist/{index}/{key}"));
         let name = entry("filename").unwrap_or_default();
@@ -128,9 +144,7 @@ impl Gate {
     pub fn loading(&mut self, mpv: &Mpv) -> Option<String> {
         self.current = None;
         let path = mpv.property("path")?;
-        let at = mpv.property("playlist-playing-pos").unwrap_or_default();
-        let origin = self.rules.origin(mpv, &at, &path);
-        let list = mpv.property(&format!("playlist/{at}/playlist-path"));
+        let (origin, list) = self.rules.place(mpv, &path);
         let only = self.rules.typed_pages && only_for_ytdlp(&path);
         // Files on this machine are none of a server's business.
         let far = list.as_deref().is_some_and(network) && !network(&path);
@@ -172,9 +186,8 @@ impl Gate {
         let Some(path) = mpv.property("path").filter(|p| self.rules.typed_pages && is_page(p)) else {
             return;
         };
-        let at = mpv.property("playlist-playing-pos").unwrap_or_default();
-        let list = mpv.property(&format!("playlist/{at}/playlist-path"));
-        let typed = self.rules.origin(mpv, &at, &path) == Origin::Typed;
+        let (origin, list) = self.rules.place(mpv, &path);
+        let typed = origin == Origin::Typed;
         let again = self.rules.again.as_ref();
         let found = again.is_some_and(|again| again.page && again.path == path);
         if found || typed || list.is_some_and(|list| self.pages.contains(&list)) {

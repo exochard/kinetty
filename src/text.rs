@@ -264,7 +264,7 @@ pub fn redact(text: &str) -> String {
             let password = beside(last).is_some_and(|p| p.is_empty() || !port(p));
             // The name of the user may hold a space as well.
             // A number is a password when a user is named further on.
-            let number = inner + head.len() == end && last.contains(':') && !rest[end..at].contains('/');
+            let number = inner + head.len() == end && last.contains(':');
             let name = || inner + head.len() == end && rest[end..at].contains(':') && !rest[end..at].contains('/');
             if password || number || name() {
                 end = ends(at);
@@ -817,6 +817,7 @@ mod tests {
             ("https://bob:p/w@cam/live", "https://cam/live"),
             ("https://proxy/https://me:p?w@cam/a", "https://proxy/https://cam/a"),
             ("two http://a/?x=1 http://b/?y=2", "two http://a/?… http://b/?…"),
+            ("open https://bob:12 p/w@cam/live", "open https://cam/live"),
         ] {
             assert_eq!(redact(text), shown);
         }

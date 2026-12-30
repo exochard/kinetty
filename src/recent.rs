@@ -94,8 +94,9 @@ pub fn choose(words: &str, settings: &Settings) -> anyhow::Result<Result<Film, E
 /// A line for each film: a name that plays it, a tab, and how far it was seen.
 pub fn complete() -> anyhow::Result<()> {
     let films = crate::watch::recorded()?;
-    // A number stands for a row, and what begins with a dash for an option.
-    let typed = |name: &str| !name.is_empty() && !name.starts_with('-') && row(name).is_none();
+    // A number stands for a row, and a word that begins with a dash for an option.
+    let option = |word: &str| word.len() > 1 && word.starts_with('-');
+    let typed = |name: &str| !name.is_empty() && !name.split(' ').any(option) && row(name).is_none();
     let lines = labels(&films, typed).into_iter().zip(&films);
     let text: String = lines
         .filter_map(|(name, film)| Some(format!("{}\t{}\n", name?, left(film, 0))))
