@@ -75,13 +75,13 @@ fn a_clip_has_the_pictures_between_its_ends_and_the_captions_one_sees() {
     t.sees("IIIIIIII");
     // The time of the chosen end, and those of both.
     t.send(b"y");
-    t.sees("Copy requested · 0:04.000");
+    wait_for_trace(&trace, "say Copy requested · 0:04.000", 1);
     t.send(b"\tyY");
     wait_for_trace(&trace, "say Copy requested · 0:06.000", 1);
-    t.sees("Copy requested · 0:04.000 0:06.000");
-    assert!(t.output().contains("\x1b]52;c;MDowNC4wMDAgMDowNi4wMDA=\x07"));
+    wait_for_trace(&trace, "say Copy requested · 0:04.000 0:06.000", 1);
+    assert!(t.wait_for("\x1b]52;c;MDowNC4wMDAgMDowNi4wMDA=\x07"));
     t.send(b"\t");
-    t.see("the keys again", |s| s.iter().any(|r| r.contains("y Y copy")));
+    t.see("the keys again", |s| s.iter().any(|r| r.contains("y Y copy times")));
     t.send(b"\r");
     wait_for_trace(&trace, "say Saved", 1);
     t.sees("PAUSE  0:05");

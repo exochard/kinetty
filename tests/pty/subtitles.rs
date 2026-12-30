@@ -612,15 +612,16 @@ fn hidden_subtitles_stay_chosen() {
         t.see(what, |s| s.iter().any(|r| r.contains(what)) == there);
     };
     t.send(b":sub off\rV");
-    t.sees("No subtitles selected");
+    wait_for_trace(&t.trace, "say No subtitles selected", 1);
     t.send(b":sub en\r:sub2 de\r");
     shows(&t, "subs en+de", true);
     let both = white(&mut t, "both.png");
     assert!(both > 50, "{both}");
     t.send(b"V");
-    t.sees("Subtitles hidden");
+    wait_for_trace(&t.trace, "say Subtitles hidden", 1);
     shows(&t, "subs hidden", true);
-    shows(&t, "subs en+de", true);
+    // One word on them at a time.
+    shows(&t, "subs en", false);
     assert_eq!(white(&mut t, "none.png"), 0);
     // What is said there is still known, and a clip starts without it.
     t.send(b"c");
@@ -641,7 +642,28 @@ fn hidden_subtitles_stay_chosen() {
     shows(&t, "subs hidden", true);
     t.send(b":sub de\r");
     shows(&t, "subs hidden", false);
-    assert!(white(&mut t, "picked.png") > 20);
+    // mpv may still be on its way to the track.
+    let there = (0..20).any(|i| white(&mut t, &format!("picked-{i}.png")) > 20);
+    assert!(there, "nothing of the track that was picked");
+    // The panel picks one as well.
+    t.send(b"V");
+    shows(&t, "subs hidden", true);
+    t.send(b"tjl");
+    shows(&t, "subs hidden", false);
+    t.escape();
+    // A clip that plays with captions leaves them as they were, at once.
+    t.send(b"V");
+    shows(&t, "subs hidden", true);
+    t.send(b"cs ");
+    t.sees("Space stop");
+    let shown = std::fs::read_to_string(&t.trace)
+        .unwrap()
+        .matches("say Subtitles shown")
+        .count();
+    t.escape();
+    t.send(b"V");
+    wait_for_trace(&t.trace, "say Subtitles shown", shown + 1);
+    shows(&t, "subs hidden", false);
     t.send(b"q");
     assert_eq!(t.wait_exit(), Some(0));
 }

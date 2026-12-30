@@ -101,13 +101,19 @@ impl App {
         if message.is_some() && message == self.saving_said.as_ref() {
             return None;
         }
-        // The one that has furthest to go.
-        let least = self.wanted_files().map(|f| f.percent().unwrap_or(0)).min()?;
-        Some(format!("saving {least}%"))
+        self.wanted_files().next()?;
+        Some(format!("saving{}", self.furthest_to_go()))
     }
 
-    /// What is on its way to a file, and how far it is.
-    fn saving_text(&self) -> String {
+    /// How far the slowest of them is. A picture never says.
+    fn furthest_to_go(&self) -> String {
+        let least = self.wanted_files().filter_map(Saving::percent).min();
+        least.map_or(String::new(), |percent| format!(" {percent}%"))
+    }
+
+    /// What is on its way to a file, and how far it is. The second is for a row
+    /// without room for the names.
+    fn saving_text(&self) -> [String; 2] {
         let names = self.wanted_files().map(|saving| match saving.percent() {
             Some(percent) => format!("{percent}%  {}", saving.file_name()),
             None => saving.file_name().into(),
@@ -118,15 +124,18 @@ impl App {
         let leave = match self.leaving {
             None if slow => "  :cancel stops it",
             None => "",
-            Some(_) if self.can_stay() => "; q leaves without it, Esc stays",
-            Some(_) => "; q leaves without it",
+            Some(_) if self.can_stay() => "   q leaves without it  Esc stays",
+            Some(_) => "   q leaves without it",
         };
-        format!("Saving {names}{leave}")
+        [names, self.furthest_to_go().trim_start().into()].map(|what| format!("Saving {what}{leave}"))
     }
 
     pub(super) fn say_saving(&mut self) {
-        let text = self.saving_text();
+        let [text, short] = self.saving_text();
         self.say_on(text.clone());
+        if let Some(message) = &mut self.ui.message {
+            message.short = Some(short);
+        }
         self.saving_said = Some(text);
     }
 
@@ -147,15 +156,20 @@ impl App {
             }
             return back;
         }
-        let now = self.saving_text();
+        let [now, short] = self.saving_text();
         if self.saving_said.as_ref() == Some(&now) {
             return false;
         }
         if let Some(message) = &mut self.ui.message {
-            message.text = now.clone();
+            (message.text, message.short) = (now.clone(), Some(short));
         }
         self.saving_said = Some(now);
         true
+    }
+
+    /// The message asks whether to go without a file.
+    pub fn asks_to_leave(&self) -> bool {
+        self.leaving.is_some() && self.ui.message.as_ref().map(|m| &m.text) == self.saving_said.as_ref()
     }
 
     /// Asked to leave with something still on its way.

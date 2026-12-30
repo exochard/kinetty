@@ -112,7 +112,9 @@ pub fn names_after(kind: Kind, typed: &str) -> Vec<Choice> {
             if !plain || name.starts_with('.') && !begun.starts_with('.') {
                 return None;
             }
-            if entry.path().is_dir() {
+            // Only a link has to be followed to know where it leads.
+            let kind_of = entry.file_type().ok()?;
+            if kind_of.is_dir() || kind_of.is_symlink() && entry.path().is_dir() {
                 return Some(name + "/");
             }
             let ours = Path::new(&name).extension();
@@ -275,6 +277,8 @@ impl Saving {
                     // A name must not outlive what it stands for when the power goes.
                     let whole = fs::File::open(&part).and_then(|f| f.sync_all().and_then(|()| f.metadata()));
                     let size = whole.map_err(|e| said(&e))?.len();
+                    // That can take seconds, and somebody may have changed their mind.
+                    order.wanted()?;
                     place(&part, &file, over).map_err(|e| said(&e))?;
                     let folder = file.parent().filter(|f| !f.as_os_str().is_empty());
                     // Not every file system can, and the file is there.

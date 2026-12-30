@@ -180,7 +180,11 @@ impl App {
             ),
         ] {
             if *was != now && !now.is_empty() {
-                let _ = self.pick_track(slot, &TrackPick::Lang(now));
+                // Hidden subtitles stay hidden: nobody picked these.
+                if let Ok(track) = self.find_track(slot, &TrackPick::Lang(now)) {
+                    let id = track.map(|t| t.id);
+                    self.set_track(slot, id);
+                }
             }
         }
         let full = self.settings.ui.full_terminal;

@@ -187,7 +187,7 @@ fn whoever_stays_after_all_goes_on_with_the_film() {
     wait_for_trace(&trace, "say Saving", 1);
     t.send(b"q");
     t.see("the way out and the way back", |s| {
-        s.iter().any(|r| r.contains("q leaves without it, Esc stays")) && s.iter().any(|r| r.contains("PAUSE"))
+        s.iter().any(|r| r.contains("q leaves without it  Esc stays")) && s.iter().any(|r| r.contains("PAUSE"))
     });
     t.send(b"\x1b");
     t.see("the film again", |s| {
@@ -220,8 +220,8 @@ fn a_picture_is_saved_once_its_folder_is_there() {
 fn long_film(dir: &std::path::Path) -> std::path::PathBuf {
     let (film, part) = (dir.join("long.mkv"), dir.join("part.mkv"));
     let noise = "testsrc2=size=1280x720:rate=25:duration=40";
-    ffmpeg(&["-f", "lavfi", "-i", noise, "-c:v", "mpeg4", "-q:v", "3"], &part);
-    let whole = ["-stream_loop", "7", "-i", part.to_str().unwrap(), "-c", "copy"];
+    ffmpeg(&["-f", "lavfi", "-i", noise, "-c:v", "mpeg4", "-q:v", "20"], &part);
+    let whole = ["-stream_loop", "23", "-i", part.to_str().unwrap(), "-c", "copy"];
     ffmpeg(&whole, &film);
     std::fs::remove_file(part).unwrap();
     film
@@ -237,7 +237,7 @@ fn a_clip_on_its_way_stays_in_sight_until_it_is_cancelled() {
     assert!(t.playing());
     t.send(b":cancel\r");
     wait_for_trace(&trace, "say nothing is being saved", 1);
-    t.send(b" :0\rv:319\rv");
+    t.send(b" :0\rv:959\rv");
     for name in ["one", "two"] {
         t.send(format!(":clip {}/{name}\r\r", dir.display()).as_bytes());
     }
@@ -258,7 +258,25 @@ fn a_clip_on_its_way_stays_in_sight_until_it_is_cancelled() {
     foot(&t, "the keys and the badge", &|r| {
         r.contains("Esc back") && r.contains("saving ")
     });
+    // Also where the keys have to make room for it.
+    for (cols, rows) in [(80, 24), (50, 24), (40, 12), (120, 40)] {
+        t.resize(cols, rows);
+        t.see("the badge at this size", |s| {
+            s.len() == usize::from(rows) && s.iter().any(|r| r.contains("Enter save") && r.contains("saving "))
+        });
+    }
     t.escape();
+    // And beside a precise seek, and a message in a narrow window.
+    t.send(b"p");
+    foot(&t, "a precise seek", &|r| {
+        r.contains("h l move") && r.contains("saving ")
+    });
+    t.escape();
+    t.resize(50, 24);
+    t.sees("%  :cancel stops it");
+    t.send(b"y");
+    foot(&t, "a narrow row", &|r| r.contains("Copy req") && r.contains("saving "));
+    t.resize(120, 40);
     // The one begun last goes first, and says so beforehand.
     t.send(b":cancel");
     foot(&t, "which one", &|r| r.contains("stop saving two.mp4"));
@@ -293,7 +311,7 @@ fn leaving_right_after_a_cancel_waits_for_nothing() {
     let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
     let mut t = Term::spawn("cancel-q", true, &args(&[film.to_str().unwrap()]), Stdio::null(), &env);
     assert!(t.playing());
-    t.send(format!(" :0\rv:319\rv:clip {}/one\r\r", dir.display()).as_bytes());
+    t.send(format!(" :0\rv:959\rv:clip {}/one\r\r", dir.display()).as_bytes());
     wait_for_trace(&trace, "say Saving", 1);
     t.send(b":cancel\rq");
     assert_eq!(t.wait_exit(), Some(0));

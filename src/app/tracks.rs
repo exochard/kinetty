@@ -94,7 +94,7 @@ impl App {
     }
 
     /// The viewer picked a track. Whoever picks subtitles wants to see them.
-    fn choose_track(&mut self, slot: Slot, id: Option<i64>) {
+    pub(super) fn choose_track(&mut self, slot: Slot, id: Option<i64>) {
         self.set_track(slot, id);
         if slot != Slot::Audio && id.is_some() && self.subtitles_hidden() {
             self.show_subtitles(true);
@@ -109,8 +109,13 @@ impl App {
 
     fn show_subtitles(&mut self, show: bool) {
         for name in CAPTIONS {
-            self.ask(name, f64::from(u8::from(show)), if show { "yes" } else { "no" });
+            self.show_captions(name, show);
         }
+    }
+
+    /// One of [`CAPTIONS`], known from here on whatever mpv has yet to do.
+    pub(super) fn show_captions(&mut self, name: &'static str, show: bool) {
+        self.ask(name, f64::from(u8::from(show)), if show { "yes" } else { "no" });
     }
 
     /// Take the subtitles off the picture, or bring them back. The tracks stay
@@ -121,7 +126,7 @@ impl App {
         }
         let hidden = self.subtitles_hidden();
         self.show_subtitles(hidden);
-        self.say(Tone::Info, if hidden { "Subtitles shown" } else { "Subtitles hidden" });
+        self.say(Tone::Info, if hidden { "Subtitles shown" } else { super::HIDDEN });
     }
 
     pub fn subtitle_delay(&self) -> f64 {

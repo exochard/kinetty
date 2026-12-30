@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use super::controls::{short_lang, status_note};
 use super::menu::hint_spans;
 use super::palette::Role;
-use super::{Glyph, Hit, Item, Layout, MEASURE, Part, Spans, blank, own, push};
+use super::{Glyph, Hit, Item, Layout, MEASURE, Part, Spans, blank, push};
 use crate::app::App;
 use crate::term::Size;
 use crate::text::{clock, fit, width};
@@ -160,7 +160,7 @@ pub(super) fn layout_clip(app: &App, clip: &crate::clip::Clip, l: &mut Layout, a
             push(&mut l.items, at, row, vec![(g.stem.into(), Role::Chosen)], None, false);
         }
     }
-    layout_clip_times(clip, l, line, [a, b], fits, g);
+    layout_clip_times(clip, l, line, [a, b], fits);
     layout_clip_foot(app, clip, l, Rect::new(x, line.y + 1 + more + air, w, 1), g);
     if !app.palette().own {
         ground(l, &place, s);
@@ -182,10 +182,13 @@ fn clip_heads(time: usize, cols: u16) -> (bool, u16, u16) {
 
 /// Under the line: the times of both ends with the length between them, and
 /// those of the strip at its edges.
-fn layout_clip_times(clip: &crate::clip::Clip, l: &mut Layout, line: Rect, at: [u16; 2], fits: f64, g: &Glyph) {
+fn layout_clip_times(clip: &crate::clip::Clip, l: &mut Layout, line: Rect, at: [u16; 2], fits: f64) {
     let y = line.y + 1;
     let times = clip.ends.map(crate::timeline::timestamp);
-    let long = own(g, format!("{:.3} s", clip.length()));
+    let long = match clip.length() {
+        long if long < 60.0 => format!("{long:.3} s"),
+        long => crate::timeline::timestamp(long),
+    };
     let wide = |text: &str| text.len() as u16;
     let role = |end: usize| if clip.end == end { Role::Heading } else { Role::Muted };
     let inside = at[1] - at[0] + 1;
@@ -248,7 +251,7 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
         "Tab other end",
         play,
         "s subtitles",
-        "y Y copy",
+        "y Y copy times",
         "Enter save",
         "Esc back",
     ];
@@ -256,6 +259,8 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
     if chosen.is_none() {
         keys.retain(|key| !key.starts_with("s "));
     }
+    // A file on its way stays in sight, whatever keys that takes.
+    let badge = app.saving_badge();
     // A tall window has a second row for them. In a low one, what it can best
     // do without goes first.
     let mut r = r;
@@ -265,28 +270,41 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
         push(&mut l.items, r.x, r.y, hint_spans(&keys.join("  ")), None, true);
         (keys, r.y) = (rest, r.y + 1);
     }
-    for spare in ["y Y copy", "s subtitles", "H L second", "Tab other end", "h l frame"] {
-        if width(&keys.join("  ")) <= whole {
+    for spare in [
+        "y Y copy times",
+        "s subtitles",
+        "H L second",
+        "Tab other end",
+        "h l frame",
+        play,
+    ] {
+        let kept = badge.as_ref().map_or(0, |text| width(text) + 5);
+        if width(&keys.join("  ")) + kept <= whole {
             break;
         }
         keys.retain(|key| *key != spare);
     }
     let x = push(&mut l.items, r.x, r.y, hint_spans(&keys.join("  ")), None, true);
     let mut facts: Spans = Vec::new();
-    if let Some(text) = app.saving_badge() {
-        let gap = if chosen.is_some() { "   " } else { "" };
-        facts.push((format!("{text}{gap}"), Role::Accent));
+    if let Some(text) = badge {
+        facts.push((text, Role::Accent));
     }
+    // The keys end in the two spaces that keep the facts apart from them.
+    let room = usize::from(r.right().saturating_sub(x));
     if let Some(track) = chosen {
         let name = if clip.captions {
             short_lang(track.id, &track.lang, &track.title, g.ell)
         } else {
             "off".into()
         };
-        facts.extend([("subs ".into(), Role::Accent), (name, Role::Text)]);
+        let gap = if facts.is_empty() { "" } else { "   " };
+        let subs = [(format!("{gap}subs "), Role::Accent), (name, Role::Text)];
+        let wide = |spans: &[(String, Role)]| spans.iter().map(|(text, _)| width(text)).sum::<usize>();
+        if wide(&facts) + wide(&subs) + 3 <= room {
+            facts.extend(subs);
+        }
     }
     let used = facts.iter().map(|(text, _)| width(text)).sum::<usize>() + 3;
-    let room = usize::from(r.right().saturating_sub(x + 2));
     if room < used {
         return;
     }

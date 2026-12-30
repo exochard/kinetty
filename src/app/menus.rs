@@ -260,7 +260,7 @@ impl App {
         let up = dir >= 0;
         match r.action.clone() {
             ui::RowAction::None => {}
-            ui::RowAction::Track(slot, id) => self.set_track(slot, id),
+            ui::RowAction::Track(slot, id) => self.choose_track(slot, id),
             ui::RowAction::Second => self.cycle_track(Slot::Second, up),
             ui::RowAction::SubScale => {
                 let v = self.settings.subtitles.scale + if up { 0.1 } else { -0.1 };

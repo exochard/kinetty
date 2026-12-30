@@ -528,6 +528,9 @@ struct Unconfirmed {
     apply: Box<dyn FnOnce(&mut Settings)>,
 }
 
+/// What hiding the subtitles says.
+pub const HIDDEN: &str = "Subtitles hidden";
+
 /// How long an error stays, unless a key comes first.
 const ERROR_SECS: u64 = 6;
 

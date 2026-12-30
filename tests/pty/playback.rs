@@ -588,7 +588,7 @@ fn tab_completes_what_a_command_takes() {
     tab(":sub \t", ":sub", "de  en  next  off");
     tab("sub e\t", ":sub en", "en");
     tab("sub2 \t", ":sub2", "next  off");
-    tab("au x\t", ":au x", "nothing begins so");
+    tab("au x\t", ":au x", "no match");
     tab("ch \t", ":ch", "next  prev  1 Opening  2 Part A");
     tab("ch 2\t", ":ch 2", "Part A");
     tab("pro \t", ":pro", "cinema  night");
@@ -609,11 +609,25 @@ fn tab_completes_what_a_command_takes() {
         none,
     );
     tab(&format!("w {place}/.\t"), &format!(":w {place}/.hidden/"), none);
-    tab(
-        &format!("w {place}/none/\t"),
-        &format!(":w {place}/none/"),
-        "nothing begins so",
-    );
+    tab(&format!("w {place}/none/\t"), &format!(":w {place}/none/"), "no match");
+    // The code a file has is as good as the short one.
+    tab("sub en\t", ":sub en", "en");
+    // What was found is gone with the line.
+    t.escape();
+    t.send(b":sub ");
+    t.see("a new line", |s| {
+        s.iter().any(|r| r.contains(":sub █") && r.contains("Tab complete"))
+    });
+    let mut tab = |typed: &str, line: &str, hint: &str| {
+        t.send(b"\x15");
+        t.send(typed.as_bytes());
+        t.see(line, |s| {
+            s.iter().any(|r| {
+                r.split_once('█')
+                    .is_some_and(|(l, h)| l.trim() == line && h.contains(hint))
+            })
+        });
+    };
     // Typing on takes the list away.
     tab("sub \toff", ":sub off", "off");
     t.escape();

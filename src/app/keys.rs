@@ -226,6 +226,8 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let command = ctrl || k.modifiers.intersects(COMMANDS);
         self.ui.before_paste = None;
+        // Of what the disk or the film had when Tab asked.
+        self.ui.choices = None;
         let Some(ed) = self.ui.prompt.as_mut() else { return };
         match k.code {
             KeyCode::Esc => {

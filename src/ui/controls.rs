@@ -46,9 +46,10 @@ pub(super) fn status_note(app: &App, g: &Glyph) -> Option<Note> {
     }
     let m = app.ui.message.as_ref()?;
     let role = match m.tone {
-        // Without its colour an error stands out like a row under the cursor.
-        Tone::Error if app.ui.no_color => Role::RowDanger,
         Tone::Error => Role::Danger,
+        // Without its colour a question stands out like a row under the cursor.
+        _ if app.asks_to_leave() && app.ui.no_color => Role::Row,
+        _ if app.asks_to_leave() => Role::Warning,
         _ => Role::Text,
     };
     Some(Note {
@@ -132,7 +133,10 @@ pub(super) fn layout_state(app: &App, l: &mut Layout, c: Place, t: f64) {
     let places = |w: u16| {
         let after = Some(head).filter(|x| x + w <= c.right());
         let before = (head + 1).checked_sub(w).filter(|x| *x >= c.x);
-        [after, before].into_iter().flatten()
+        // Before the head as well where the length would have no room behind it.
+        let full = head + w + 2 + end > c.right() && before.is_some_and(|x| clear(x, w));
+        let order = if full { [before, after] } else { [after, before] };
+        order.into_iter().flatten()
     };
     if places(wide(&flag)).next().is_none() {
         flag.truncate(2);
@@ -172,15 +176,18 @@ const CLEAR: u16 = 12;
 /// What differs from normal, with what turns it back.
 fn differs(app: &App, g: &Glyph) -> Vec<(String, Role, Option<Hit>)> {
     let mut out: Vec<(String, Role, Option<Hit>)> = Vec::new();
+    // What stands last goes first where there is no room.
+    if let Some(text) = app.saving_badge() {
+        out.push((text, Role::Accent, None));
+    }
     if let Some(start) = app.nav.loop_start {
         let end = app.nav.loop_end.map(clock).unwrap_or_default();
         let text = own(g, format!("loop {}–{end}", clock(start)));
         out.push((text, Role::Accent, Some(Hit::Button(ActionId::Loop))));
     }
-    if let Some(text) = app.saving_badge() {
-        out.push((text, Role::Accent, None));
-    }
-    if app.subtitles_hidden() && app.clip_slot().is_some() {
+    // The message of the key says the same.
+    let said = app.ui.message.as_ref().is_some_and(|m| m.text == crate::app::HIDDEN);
+    if app.subtitles_hidden() && app.clip_slot().is_some() && !said {
         out.push((
             "subs hidden".into(),
             Role::Accent,
@@ -207,13 +214,18 @@ pub(super) fn layout_foot(app: &App, l: &mut Layout, c: Place, t: f64, note: Opt
         return layout_prompt(app, l, ed, c, g);
     }
     if let Some(p) = app.ui.precision.filter(|_| note.is_none()) {
-        return layout_precise(l, p, c, g);
+        return layout_precise(app, l, p, c, g);
     }
     let mut right = differs(app, g);
     let wide = |right: &[(String, Role, Option<Hit>)]| right.iter().map(|(t, ..)| width(t) + 2).sum::<usize>();
     let whole = usize::from(c.w);
     if let Some(note) = note {
-        while width(&note.text) + wide(&right) > whole && right.pop().is_some() {}
+        // A file on its way stays in sight beside any message.
+        let least = usize::from(app.saving_badge().is_some());
+        while width(&note.text) + wide(&right) > whole && right.len() > least {
+            right.pop();
+        }
+        let whole = whole.saturating_sub(wide(&right));
         let text = match note.short {
             Some(short) if width(&note.text) > whole => short,
             _ => note.text,
@@ -231,7 +243,9 @@ pub(super) fn layout_foot(app: &App, l: &mut Layout, c: Place, t: f64, note: Opt
             let d = app.media.duration.unwrap_or(1.0);
             bar.x + crate::timeline::column_at(t, bar.width.into(), d) as u16
         });
-        while wide(&right) > whole / 2 && right.pop().is_some() {}
+        while wide(&right) > whole / 2 && right.len() > usize::from(app.saving_badge().is_some()) {
+            right.pop();
+        }
         let limit = c.right() - wide(&right) as u16;
         let aside = l.aside.take();
         let chapter = app.current_chapter_title(t).unwrap_or_default();
@@ -298,7 +312,7 @@ pub(super) fn layout_foot(app: &App, l: &mut Layout, c: Place, t: f64, note: Opt
 }
 
 /// A precise seek: the place looked for, and the keys that move it.
-fn layout_precise(l: &mut Layout, p: crate::timeline::Precision, c: Place, g: &Glyph) {
+fn layout_precise(app: &App, l: &mut Layout, p: crate::timeline::Precision, c: Place, g: &Glyph) {
     // The timeline has the time over it, where there is one.
     let mut spans: Spans = Vec::new();
     if l.hover_tip.is_none() {
@@ -309,7 +323,19 @@ fn layout_precise(l: &mut Layout, p: crate::timeline::Precision, c: Place, g: &G
     }
     let used: usize = spans.iter().map(|(text, _)| width(text)).sum();
     let keys = "h l move  j k zoom  , . frame  Enter seek  Esc back";
-    let room = usize::from(c.w).saturating_sub(used);
+    let mut room = usize::from(c.w).saturating_sub(used);
+    if let Some(text) = app.saving_badge() {
+        let w = width(&text) as u16;
+        room = room.saturating_sub(usize::from(w) + 2);
+        push(
+            &mut l.items,
+            c.right().saturating_sub(w),
+            c.y + 1,
+            vec![(text, Role::Accent)],
+            None,
+            true,
+        );
+    }
     // Whole hints only: half of one says nothing.
     let mut keys: Vec<&str> = keys.split("  ").collect();
     while !keys.is_empty() && width(&keys.join("  ")) > room {
@@ -336,7 +362,9 @@ pub(super) fn layout_plate(app: &App, l: &mut Layout, columns: Rect, c: Place, g
     if audio.clone().count() > 1 || audio.any(|t| !t.lang.is_empty()) {
         facts.push(("audio", name(Slot::Audio).unwrap_or_else(|| "off".into())));
     }
-    if app.media.tracks.iter().any(|t| t.kind == TrackKind::Sub) {
+    // Hidden ones are named under the timeline, as such.
+    let hidden = app.subtitles_hidden() && app.clip_slot().is_some();
+    if app.media.tracks.iter().any(|t| t.kind == TrackKind::Sub) && !hidden {
         let shown: Vec<String> = [Slot::Subtitles, Slot::Second].into_iter().filter_map(name).collect();
         let mut text = if shown.is_empty() {
             "off".into()
@@ -397,7 +425,7 @@ pub(super) fn layout_one_row(app: &App, l: &mut Layout, visible: bool, t: f64, n
         return layout_prompt(app, l, ed, c, g);
     }
     if let Some(p) = app.ui.precision.filter(|_| note.is_none()) {
-        return layout_precise(l, p, c, g);
+        return layout_precise(app, l, p, c, g);
     }
     let (word, tone) = state(app);
     let (left, right) = time_label(app, t);
@@ -416,6 +444,16 @@ pub(super) fn layout_one_row(app: &App, l: &mut Layout, visible: bool, t: f64, n
             flag.push((format!("  {}", waits_for(app)), Role::Warning));
         }
         x = push(&mut l.items, 0, y, flag, PAUSE, true) + 2;
+    }
+    if note.is_some()
+        && let Some(text) = app.saving_badge()
+    {
+        let w = width(&text) as u16;
+        if x + 12 + w <= end {
+            end -= w;
+            push(&mut l.items, end, y, vec![(text, Role::Accent)], None, true);
+            end -= 2;
+        }
     }
     if visible && note.is_none() {
         // What differs from normal and what can be skipped, as far as the name
@@ -451,13 +489,13 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, c: Plac
     let room = usize::from(c.right().saturating_sub(x));
     let mut hint: Spans = Vec::new();
     let wrong = app.ui.message.as_ref().filter(|m| m.tone == Tone::Error);
-    let tab: Spans = vec![("   Tab ".into(), Role::Text), ("complete".into(), Role::Muted)];
+    let tab: Spans = vec![("   Tab ".into(), Role::Accent), ("complete".into(), Role::Muted)];
     let more = tab.iter().map(|(t, _)| width(t)).sum::<usize>();
     let found = app.ui.choices.as_ref().filter(|(text, _)| *text == ed.text);
     if let Some((_, choices)) = found.filter(|_| room >= 6 && !app.ui.searching) {
         let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
         let text = match labels.as_slice() {
-            [] => "nothing begins so".into(),
+            [] => "no match".into(),
             labels => labels.join("  "),
         };
         hint.push((fit(&own(g, text), room, g.ell), Role::Muted));

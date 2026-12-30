@@ -165,7 +165,7 @@ impl App {
         }
         if clip.before.moved {
             for (name, value) in CAPTIONS.into_iter().zip(clip.before.captions) {
-                self.set_prop(name, value);
+                self.show_captions(name, value != "no");
             }
         }
         let paused = if clip.before.paused { "yes" } else { "no" };
@@ -192,7 +192,7 @@ impl App {
         clip.chosen = true;
         let ([start, end], captions) = (clip.ends, clip.captions);
         for name in CAPTIONS {
-            self.set_prop(name, if captions { "yes" } else { "no" }.into());
+            self.show_captions(name, captions);
         }
         self.set_prop("ab-loop-a", start.to_string());
         self.set_prop("ab-loop-b", end.to_string());

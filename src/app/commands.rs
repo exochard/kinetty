@@ -238,6 +238,16 @@ impl App {
                     matches!(pick, Ok(pick @ TrackPick::Lang(_)) if self.find_track(slot, &pick).is_ok_and(same))
                 });
                 // A language stands for the first track that has it.
+                // Three letters go on as the file has them.
+                let own = track.lang.to_lowercase();
+                let typed = arg.to_lowercase();
+                let lang = lang.map(|lang| {
+                    if !lang.starts_with(&typed) && own.starts_with(&typed) {
+                        own
+                    } else {
+                        lang
+                    }
+                });
                 match lang {
                     Some(lang) => Choice {
                         word: lang,
