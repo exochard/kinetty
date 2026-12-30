@@ -2104,6 +2104,30 @@ fn a_session_that_plays_to_the_end_reports_eof_once_and_skips_on_request() {
 }
 
 #[test]
+fn a_film_that_stands_still_is_not_skipped_ahead() {
+    let dir = scratch("session-still");
+    let (path, _) = manifest(&dir, &clip(30), r#","auto_skip":["opening"]"#, None);
+    let trace = dir.join("trace.txt");
+    let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
+    let session = ["--session", path.to_str().unwrap()];
+    let mut t = Term::spawn("session-still-term", true, &session, Stdio::null(), &env);
+    assert!(t.playing(Duration::from_secs(20)));
+    t.send(b" :20\r");
+    wait_for_trace(&trace, "seek 20.000", 1);
+    let skips = || std::fs::read_to_string(&trace).unwrap().matches("say Skipped").count();
+    let before = skips();
+    t.send(b":2\r");
+    t.see("a part to skip", |s| {
+        s.iter().any(|r| r.contains("PAUSE  0:02")) && s.concat().contains("skip opening")
+    });
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(skips(), before);
+    t.send(b"q");
+    assert!(t.wait_exit(Duration::from_secs(20)).is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn an_automatic_skip_on_a_stream_that_cannot_seek_is_not_announced() {
     let dir = scratch("session-noseek");
     let (path, result) = manifest(&dir, "-", r#","auto_skip":["opening"]"#, None);
@@ -6759,7 +6783,7 @@ fn leaving_waits_for_a_clip_and_leaves_nothing_of_one_given_up() {
         &film,
     );
     let wait = Duration::from_secs(60);
-    for (name, leave) in [("whole", &b"q"[..]), ("none", b"q"), ("cut", b"\x03")] {
+    for (name, leave) in [("whole", &b"q"[..]), ("none", b"q"), ("cut", b"\x03"), ("stay", b"q")] {
         let trace = dir.join(format!("trace-{name}"));
         let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
         let mut t = Term::spawn(name, true, &args(&[film.to_str().unwrap()]), Stdio::null(), &env);
@@ -6773,6 +6797,14 @@ fn leaving_waits_for_a_clip_and_leaves_nothing_of_one_given_up() {
             t.sees("q leaves without it");
             t.send(b"q");
         }
+        if name == "stay" {
+            t.sees("Esc stays");
+            // The film stands still, and no key but those two does anything.
+            t.send(b" l:0\rq");
+            assert!(t.wait_exit(wait).is_some());
+            let told = std::fs::read_to_string(&trace).unwrap();
+            assert_eq!(told.matches("cycle pause").count(), 1, "{told}");
+        }
         assert!(t.wait_exit(wait).is_some());
         let whole = dir.join(format!("{name}.mp4"));
         assert_eq!(whole.exists(), name == "whole", "{name}");
@@ -6782,6 +6814,81 @@ fn leaving_waits_for_a_clip_and_leaves_nothing_of_one_given_up() {
     }
     assert_eq!(mp4s(&dir), ["whole.mp4"]);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn whoever_stays_after_all_goes_on_with_the_film() {
+    let dir = scratch("clip-stay");
+    let film = dir.join("long.mkv");
+    let noise = "testsrc2=size=1920x1080:rate=25:duration=120";
+    ffmpeg(&["-f", "lavfi", "-i", noise, "-c:v", "mpeg4", "-q:v", "3"], &film);
+    let trace = dir.join("trace");
+    let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
+    let mut t = Term::spawn(
+        "clip-stay-term",
+        true,
+        &args(&[film.to_str().unwrap()]),
+        Stdio::null(),
+        &env,
+    );
+    assert!(t.playing(Duration::from_secs(60)));
+    t.send(format!(":0\rv:1:58\rv:clip {}/one\r\r", dir.display()).as_bytes());
+    wait_for_trace(&trace, "say Saving", 1);
+    t.send(b"q");
+    t.see("the way out and the way back", |s| {
+        s.iter().any(|r| r.contains("q leaves without it, Esc stays")) && s.iter().any(|r| r.contains("PAUSE"))
+    });
+    t.send(b"\x1b");
+    t.see("the film again", |s| {
+        s.iter().any(|r| r.contains("PLAY")) && !s.iter().any(|r| r.contains("q leaves"))
+    });
+    // The keys count again.
+    t.send(b":vol 77\r");
+    t.sees("vol 77");
+    t.send(b"\x03");
+    assert!(t.wait_exit(Duration::from_secs(60)).is_some());
+    assert!(mp4s(&dir).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_clip_replaces_a_file_only_for_the_key_that_says_so() {
+    let dir = scratch("clip-over");
+    std::fs::create_dir(dir.join("later")).unwrap();
+    let mut t = paused("clip-over-term", &[&clip(6)], 120, 40);
+    t.send(format!(":clip {}/later/one\r", dir.display()).as_bytes());
+    t.sees("Esc back");
+    std::fs::remove_dir(dir.join("later")).unwrap();
+    t.send(b"!");
+    t.sees("Not saved: no folder");
+    std::fs::create_dir(dir.join("later")).unwrap();
+    let file = dir.join("later/one.mp4");
+    std::fs::write(&file, "mine").unwrap();
+    t.send(b"\r");
+    t.sees("(! replaces it)");
+    assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+    t.send(b"!");
+    wait_for_trace(&t.trace, "say Saved", 1);
+    assert!(std::fs::metadata(&file).unwrap().len() > 1000);
+    t.send(b"q");
+    assert!(t.wait_exit(Duration::from_secs(20)).is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_paste_that_is_too_long_is_left_out_and_said_so() {
+    let mut t = paused("paste", &[&clip(6)], 120, 40);
+    t.send(b":vol 5");
+    t.send(b"\x1b[200~");
+    t.send(&vec![b'q'; (1 << 20) + 5]);
+    t.send(b"\x1b[201~");
+    t.see("what was typed, and why nothing came after it", |s| {
+        s.iter().any(|r| r.contains(":vol 5") && r.contains("over 1 MiB"))
+    });
+    t.send(b"\x1b[200~5\x1b[201~\r");
+    t.sees("vol 55");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(20)), Some(0));
 }
 
 #[test]

@@ -90,7 +90,7 @@ A sign moves relative to the playhead. A clock time or percentage picks a positi
 
 `:sub2` shows a second track of subtitles at the top of the picture. It takes the same words as `:sub`: a language, a track number, `next` or `off`. A language can be written with two letters or three, so `ja` and `jpn` pick the same track. The track panel has a row for it. A track shows in one place at a time, so picking it with `:sub` frees the top.
 
-`:w` saves the frame as a PNG at the size of the film, with the subtitles that are on it. Without a name, the file goes to the folder you started in and is called after the film and the time, as in `film-00.12.34.567.png`. A folder with a `/` at the end gets the same name. A file that exists stays as it is unless you write `:w!`. Quitting waits for a picture on its way; a second `q` leaves without it.
+`:w` saves the frame as a PNG at the size of the film, with the subtitles that are on it. Without a name, the file goes to the folder you started in and is called after the film and the time, as in `film-00.12.34.567.png`. A folder with a `/` at the end gets the same name. A file that exists stays as it is unless you write `:w!`. Quitting waits for a picture or a clip on its way: the film stands still, a second `q` leaves without the file, and Esc goes back to the film.
 
 Use `:ls` to browse files in playback order, including directories and playlists
 opened by mpv. Press `j` or `k` to select an item and Enter to play it. Move

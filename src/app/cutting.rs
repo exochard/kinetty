@@ -18,6 +18,7 @@ impl App {
             return Ok(());
         }
         let film = self.can_clip()?;
+        let at = self.ui.precision.map(|precision| precision.cursor);
         self.close_precision(io);
         self.ui.menus.clear();
         self.ui.prompt = None;
@@ -25,7 +26,8 @@ impl App {
         self.ui.message = None;
         self.dialogue = None;
         let read = |name: &str| self.engine.property(name);
-        let time = self.shown_time().unwrap_or_default();
+        let here = self.shown_time().unwrap_or_default();
+        let time = at.unwrap_or(here);
         let frame = self.media.frame.unwrap_or(0.04);
         let looped = match (self.nav.loop_start, self.nav.loop_end) {
             (Some(a), Some(b)) => Some([a, b]),
@@ -35,7 +37,8 @@ impl App {
         let ends = looped.or_else(|| self.spoken_line(time)).unwrap_or([time, time + 5.0]);
         let before = Before {
             paused: self.paused(),
-            time,
+            time: here,
+            at: time,
             moved: false,
             captions: CAPTIONS.map(|name| read(name).unwrap_or_else(|| "yes".into())),
         };
@@ -92,7 +95,7 @@ impl App {
     /// The lines have been read: a clip nobody has touched takes the one that
     /// is spoken.
     pub(super) fn clip_reads(&mut self) {
-        let Some(time) = self.ui.clip.as_ref().filter(|c| !c.chosen).map(|c| c.before.time) else {
+        let Some(time) = self.ui.clip.as_ref().filter(|c| !c.chosen).map(|c| c.before.at) else {
             return;
         };
         let line = self.spoken_line(time);
@@ -105,6 +108,9 @@ impl App {
     pub(super) fn can_clip(&self) -> Result<f64, String> {
         if !self.media.ready() {
             return Err("waiting for media".into());
+        }
+        if self.media.path == "-" || self.media.path.starts_with("fd://") {
+            return Err("standard input plays only once".into());
         }
         let still =
             |what: &str| self.engine.property(&format!("current-tracks/video/{what}")).as_deref() == Some("yes");
@@ -205,10 +211,15 @@ impl App {
             "s" if self.clip_slot().is_none() => self.say(Tone::Info, "No subtitles selected"),
             "s" => self.cut(|c| c.captions = !c.captions),
             "enter" | "!" => {
+                let over = self.ui.clip.as_ref().is_some_and(|clip| clip.typed.1);
                 if let Some(clip) = self.ui.clip.as_mut().filter(|_| name == "!") {
                     clip.typed.1 = true;
                 }
                 if let Err(e) = self.save_clip(io) {
+                    // Only that once.
+                    if let Some(clip) = &mut self.ui.clip {
+                        clip.typed.1 = over;
+                    }
                     self.say(Tone::Error, format!("Not saved: {e}"));
                 }
             }
@@ -224,8 +235,10 @@ impl App {
             return false;
         };
         let at = |column: u16| {
-            let column = f64::from(column.saturating_sub(place.line.x).min(place.line.width));
-            clip.window.start + column / f64::from(place.line.width) * clip.window.span(place.fits())
+            let last = place.line.width.saturating_sub(1);
+            let column = column.saturating_sub(place.line.x).min(last);
+            let span = clip.window.span(place.fits());
+            clip.window.start + crate::timeline::time_at(column.into(), place.line.width.into(), span)
         };
         let (time, held, end) = (at(m.column), clip.held, clip.end);
         match m.kind {
@@ -245,13 +258,11 @@ impl App {
         true
     }
 
-    /// Where the clip goes.
-    pub fn clip_file(&self) -> Result<PathBuf, String> {
-        let clip = self.ui.clip.as_ref().ok_or("no clip")?;
+    /// Where the clip would go, for the view.
+    pub fn clip_file(&self) -> Option<PathBuf> {
+        let clip = self.ui.clip.as_ref()?;
         let (typed, over) = &clip.typed;
-        // Here a key does what the command says.
-        let file = self.new_file(Kind::Clip, typed, &clip.ends, *over);
-        file.map_err(|e| e.replace(Kind::Clip.over(), "!"))
+        self.likely_file(Kind::Clip, typed, &clip.ends, *over).ok()
     }
 
     /// The file a track is in, when the film does not hold it, and which one of
@@ -267,13 +278,12 @@ impl App {
     }
 
     fn save_clip(&mut self, io: &mut Io<'_>) -> Result<(), String> {
-        let file = self.clip_file()?;
         let Some(clip) = &self.ui.clip else { return Ok(()) };
+        let file = self.new_file(Kind::Clip, &clip.typed.0, &clip.ends, clip.typed.1);
+        // Here a key does what the command says.
+        let file = file.map_err(|e| e.replace(Kind::Clip.over(), "!"))?;
         let read = |name: &str| self.engine.property(name);
         let source = self.media.path.clone();
-        if source == "-" || source.starts_with("fd://") {
-            return Err("standard input plays only once".into());
-        }
         let rules = self.rules.again(&self.engine, &source).ok_or("waiting for media")?;
         let mut now: Vec<(&str, String)> = player_options(&self.settings)
             .into_iter()
@@ -489,10 +499,7 @@ impl App {
         let Some(clip) = &mut self.ui.clip else { return false };
         let pictures = &mut clip.pictures;
         match t.ask.what {
-            What::End(end) => {
-                pictures.ends[end] = Some(t.pixels);
-                pictures.news[end] += 1;
-            }
+            What::End(end) => return pictures.take(end, t.ask.time, t.ask.size, t.pixels),
             What::Strip(i)
                 if pictures.strip_asked.is_some_and(|(_, small)| small == t.ask.size)
                     && clip.window.has(i, t.ask.time, clip.film) =>
@@ -512,7 +519,11 @@ impl App {
             None => saving.file_name().into(),
         });
         let names = names.collect::<Vec<_>>().join(", ");
-        let leave = if self.leaving { "; q leaves without it" } else { "" };
+        let leave = match self.leaving {
+            None => "",
+            Some(_) if self.can_stay() => "; q leaves without it, Esc stays",
+            Some(_) => "; q leaves without it",
+        };
         format!("Saving {names}{leave}")
     }
 

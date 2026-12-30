@@ -1,7 +1,8 @@
 //! The event loop. One thread owns all state: it applies input, engine
 //! events and timers, sends commands to mpv and redraws.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -386,8 +387,11 @@ pub struct App {
     /// One is done and others are not: their message comes back.
     saving_next: bool,
     /// The player ends once they are there, or at once.
-    leaving: bool,
+    /// Has whether the film stood still before.
+    leaving: Option<bool>,
     hurried: bool,
+    /// Where a file would go, for what was typed last.
+    likely: RefCell<Option<(LikelyFile, Result<PathBuf, String>)>>,
     /// The film waits for its first picture.
     held: Option<Held>,
     /// The last command that pauses or plays, until mpv has answered it, and
@@ -441,6 +445,17 @@ pub struct App {
     /// The video track to choose again when it is there, and its item.
     aside: Option<(String, Option<i64>)>,
     dialogue: Option<crate::dialogue::Load>,
+}
+
+/// What the name of a file that is only shown depends on.
+#[derive(PartialEq)]
+struct LikelyFile {
+    clip: bool,
+    typed: String,
+    film: String,
+    times: Vec<f64>,
+    over: bool,
+    room: usize,
 }
 
 /// A film that has yet to start.
@@ -1143,10 +1158,18 @@ fn list_themes() -> Vec<String> {
 
 /// Words that mark a chapter as a skippable part.
 fn skip_kind(title: &str) -> Option<&'static str> {
-    let t = title.to_lowercase();
-    let has = |w: &[&str]| {
-        w.iter()
-            .any(|x| t == *x || t.starts_with(&format!("{x} ")) || t.contains(&format!(" {x}")))
+    let title = title.to_lowercase();
+    let words: Vec<&str> = title
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'))
+        // `OP2` is one as well.
+        .map(|word| word.trim_end_matches(|c: char| c.is_ascii_digit()))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let has = |names: &[&str]| {
+        names.iter().any(|name| {
+            let name: Vec<&str> = name.split(' ').collect();
+            words.windows(name.len()).any(|part| part == name)
+        })
     };
     if has(&["opening", "op", "intro", "openingsong"]) {
         Some("opening")
@@ -1200,7 +1223,8 @@ impl App {
             saving: Vec::new(),
             saving_said: None,
             saving_next: false,
-            leaving: false,
+            leaving: None,
+            likely: RefCell::default(),
             hurried: false,
             held: None,
             pausing: None,
@@ -1497,11 +1521,15 @@ impl App {
             }
             dirty = true;
         }
+        // The file that was not there may be now.
+        if ended {
+            *self.likely.borrow_mut() = None;
+        }
         // The rest of them are still to come.
         if ended && !self.saving.is_empty() {
             self.saving_next = true;
         }
-        if self.saving_next && (self.leaving || self.ui.message.is_none()) {
+        if self.saving_next && (self.leaving.is_some() || self.ui.message.is_none()) {
             self.saving_next = false;
             if !self.saving.is_empty() {
                 self.say_saving();
@@ -1511,6 +1539,10 @@ impl App {
         dirty |= self.follow_saving();
         let long = Duration::from_secs(1);
         let still = self.media.seeking.is_none();
+        // Of two seeks that mpv made one of, the second hears of no landing.
+        if still {
+            dirty |= PendingSeek::give_up(&mut self.ui.pending_seek, long);
+        }
         if self
             .replaying
             .take_if(|(asked, _)| still && asked.elapsed() > long)
@@ -1534,11 +1566,11 @@ impl App {
                             Then::Browse(query) => self.filter_dialogue(query, true),
                             Then::Find(query) => self.filter_dialogue(query, false),
                             Then::Replay { slot, lines, now } => {
-                                self.nav.filter("");
+                                self.nav.filter(&self.nav.query.clone());
                                 self.replay_from(*slot, *lines, *now);
                             }
                             Then::Clip(_) => {
-                                self.nav.filter("");
+                                self.nav.filter(&self.nav.query.clone());
                                 self.clip_reads();
                             }
                         }
@@ -1622,6 +1654,8 @@ impl App {
             // A stream that cannot seek is left alone; the range stays open in case it can later.
             if wanted
                 && !self.skipped[active.index]
+                && !self.media.paused
+                && self.ui.scrub.is_none()
                 && self.ui.pending_seek.is_none()
                 && self.media.seeking.is_none()
                 && self.media.can_seek()
@@ -1844,8 +1878,10 @@ impl App {
                         }
                         let old = m.time.map(|t| t.floor());
                         m.time = v;
-                        // Redraw when the visible second changes.
-                        if old == v.map(|t| t.floor()) && self.ui.prompt.is_none() {
+                        // Redraw when the visible second changes. A clip that
+                        // plays shows thousandths.
+                        let fine = self.ui.clip.as_ref().is_some_and(|clip| clip.playing);
+                        if old == v.map(|t| t.floor()) && self.ui.prompt.is_none() && !fine {
                             return false;
                         }
                     }
@@ -1931,19 +1967,7 @@ impl App {
                 crate::text::trace("file loaded");
                 self.hold_only_a_film();
                 self.media.opening = None;
-                if self.dialogue.take().is_some() {
-                    self.ui.message = None;
-                }
-                self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
-                self.close_precision(io);
-                self.drop_clip(io);
-                self.nav = crate::navigation::Navigation {
-                    marks: self.ctx.marks.clone(),
-                    ..Default::default()
-                };
-                self.ui.pending_seek = None;
-                self.ui.scrub = None;
-                self.offered = None;
+                self.reset_for_item(io);
                 let read = |name: &str| self.engine.property(name);
                 // The cover beside a film is nothing to come back to.
                 let still = read("current-tracks/video/image").is_some_and(|image| image == "yes")
@@ -1981,7 +2005,6 @@ impl App {
                 // No event tells that the length of the film before is gone.
                 let length = self.engine.property("duration").and_then(|d| d.parse().ok());
                 self.media.duration = length.filter(lasting);
-                self.skipped.iter_mut().for_each(|s| *s = false);
                 // The film does not wait for a server that keeps them.
                 let extras = self.rules.extras.clone();
                 for c in extras.into_iter().filter(|c| opening::network(&c.path)) {
@@ -2086,7 +2109,8 @@ impl App {
             EngineEvent::Log(line) => {
                 // A live stream says so when its renderer changes, and goes on.
                 let refused_seek = ["Cannot seek in this stream", "--force-seekable"];
-                if line.contains("error") && !refused_seek.iter().any(|s| line.contains(s)) {
+                let failed = ["] error: ", "] fatal: "].iter().any(|level| line.contains(level));
+                if failed && !refused_seek.iter().any(|s| line.contains(s)) {
                     self.last_error = Some(crate::text::redact(&line));
                 }
                 let broken = |from: &str| line.strip_prefix(from).filter(|_| opening::network(&self.media.path));
@@ -2103,6 +2127,39 @@ impl App {
                 true
             }
         }
+    }
+
+    /// Nothing that belongs to one film goes on to the next.
+    fn reset_for_item(&mut self, io: &mut Io<'_>) {
+        if self.dialogue.take().is_some() {
+            self.ui.message = None;
+        }
+        // The line at the bottom narrows the list, and goes with it.
+        if self.ui.searching && self.browsing() {
+            self.ui.prompt = None;
+        }
+        self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
+        self.ui.kept_filter = None;
+        self.ui.prompt_target = None;
+        self.close_precision(io);
+        self.drop_clip(io);
+        self.nav = crate::navigation::Navigation {
+            marks: self.ctx.marks.clone(),
+            ..Default::default()
+        };
+        self.ui.pending_seek = None;
+        self.ui.scrub = None;
+        self.ui.earlier_delays.clear();
+        // Tracks have other numbers now. What else was asked for goes on.
+        self.ui
+            .asked
+            .retain(|name, _| !["aid", "sid", "secondary-sid"].contains(name));
+        self.offered = None;
+        self.replaying = None;
+        self.auto_skip_seek = None;
+        self.skipped.iter_mut().for_each(|s| *s = false);
+        // A caller hears of all that went wrong with the one item it gave.
+        self.last_error.take_if(|_| !self.ctx.is_session());
     }
 
     fn async_cmd(&mut self, args: &[&str]) {
@@ -2529,7 +2586,7 @@ impl App {
         let shown = self.engine.property(start).and_then(|t| t.parse::<f64>().ok());
         // One that has only begun is not heard yet.
         let begun = shown.is_some_and(|start| now - start < crate::cues::BEGUN);
-        let step = 1 - lines as i64 - i64::from(begun);
+        let step = 1 - lines.max(1) as i64 - i64::from(begun);
         self.async_cmd(&["sub-seek", &step.to_string(), name]);
         self.replaying = Some((Instant::now(), self.shown_time().unwrap_or_default()));
     }
@@ -2541,12 +2598,37 @@ impl App {
         }
     }
 
-    /// Where `:w` would save the picture.
-    fn picture_file(&self, typed: &str, over: bool) -> Result<PathBuf, String> {
+    /// The time of the picture that `:w` saves.
+    fn can_save_picture(&self) -> Result<[f64; 1], String> {
         if self.media.width.is_none() || !self.media.ready() {
             return Err("no picture to save".into());
         }
-        self.new_file(Kind::Picture, typed, &[self.media.time.unwrap_or(0.0)], over)
+        Ok([self.media.time.unwrap_or(0.0)])
+    }
+
+    /// The same for what is only shown. The disk is asked again when something
+    /// about the name changes, and once a second of the film.
+    fn likely_file(&self, kind: Kind, typed: &str, times: &[f64], over: bool) -> Result<PathBuf, String> {
+        let moment = |time: &f64| match kind {
+            Kind::Picture => time.floor(),
+            Kind::Clip => *time,
+        };
+        let asked = LikelyFile {
+            clip: kind == Kind::Clip,
+            typed: typed.to_owned(),
+            film: self.media.path.clone(),
+            times: times.iter().map(moment).collect(),
+            over,
+            room: self.path_room(),
+        };
+        if let Some((before, file)) = &*self.likely.borrow()
+            && *before == asked
+        {
+            return file.clone();
+        }
+        let file = self.new_file(kind, typed, times, over);
+        *self.likely.borrow_mut() = Some((asked, file.clone()));
+        file
     }
 
     /// Where something of the film is saved, named after it and its times.
@@ -2567,7 +2649,7 @@ impl App {
     }
 
     fn save_picture(&mut self, typed: &str, over: bool, renderer: &Renderer) -> Result<(), String> {
-        let file = self.picture_file(typed, over)?;
+        let file = self.new_file(Kind::Picture, typed, &self.can_save_picture()?, over)?;
         let shown = |v: Option<f64>| v.unwrap_or_default();
         let name = crate::save::shown(&file, self.path_room(), self.ascii());
         let (mut width, mut height) = render::still_size(shown(self.media.width), shown(self.media.height));
@@ -2585,8 +2667,26 @@ impl App {
 
     /// Asked to leave with something still on its way.
     fn wait_for_files(&mut self) {
-        if !std::mem::replace(&mut self.leaving, true) {
+        if self.leaving.is_none() {
+            self.leaving = Some(self.paused());
             self.set_prop("pause", "yes".into());
+            self.say_saving();
+        }
+    }
+
+    /// Whether the viewer asked to leave, and there is a film to come back to.
+    fn can_stay(&self) -> bool {
+        !matches!(
+            self.end,
+            None | Some((EndKind::Eof | EndKind::Error | EndKind::Cancelled, _))
+        )
+    }
+
+    /// Go on with the film after all.
+    fn stay(&mut self) {
+        if let Some(paused) = self.leaving.take() {
+            self.end = None;
+            self.set_prop("pause", if paused { "yes" } else { "no" }.into());
             self.say_saving();
         }
     }
@@ -2594,7 +2694,7 @@ impl App {
     /// Leave, the second time without waiting for anything.
     fn quit(&mut self) {
         self.hurried |= self.end.is_some();
-        self.end = Some((EndKind::Quit, None));
+        self.end.get_or_insert((EndKind::Quit, None));
     }
 
     fn chapter_step(&mut self, forward: bool) {
@@ -2671,8 +2771,11 @@ impl App {
         {
             return Some("the command line".into());
         }
-        let s = config::load(self.profile_arg.as_deref(), &[], self.config_file.as_deref()).ok()?;
-        s.origins.get(key).filter(|o| o.starts_with("profile ")).cloned()
+        self.settings
+            .origins
+            .get(key)
+            .filter(|o| o.starts_with("profile "))
+            .cloned()
     }
 
     /// Write the current value of a setting to the settings file. `None` means
@@ -3059,7 +3162,8 @@ impl App {
     }
 
     fn set_sub_delay(&mut self, v: f64) {
-        let v = (v * 1000.0).round() / 1000.0;
+        // As far as a clock goes: 99:59:59.
+        let v = (v.clamp(-359_999.0, 359_999.0) * 1000.0).round() / 1000.0;
         let before = self.subtitle_delay();
         if self.ask("sub-delay", v, &format!("{v:.3}")) {
             self.delay_second(v);
@@ -3127,7 +3231,7 @@ impl App {
                 (track.map_or(next.into(), Track::label), None)
             }
             Command::Write(name, over) => {
-                let file = self.picture_file(&name, over)?;
+                let file = self.likely_file(Kind::Picture, &name, &self.can_save_picture()?, over)?;
                 (
                     format!("save {}", crate::save::shown(&file, self.path_room(), self.ascii())),
                     None,
@@ -3136,7 +3240,7 @@ impl App {
             Command::Clip(name, over) => {
                 self.can_clip()?;
                 if !name.is_empty() {
-                    self.new_file(Kind::Clip, &name, &[], over)?;
+                    self.likely_file(Kind::Clip, &name, &[], over)?;
                 }
                 ("cut a clip".into(), None)
             }
@@ -3424,6 +3528,15 @@ impl App {
             self.suspend(io);
             return;
         }
+        // On the way out the film stands still, and only that is up for a change.
+        if self.end.is_some() {
+            if k.code == KeyCode::Esc && self.can_stay() {
+                self.stay();
+            } else if key_name(&k).and_then(|name| self.settings.keys.get(&name)) == Some(ActionId::Quit) {
+                self.quit();
+            }
+            return;
+        }
         if k.code == KeyCode::Esc
             && let Some(scrub) = self.ui.scrub.take()
         {
@@ -3441,27 +3554,26 @@ impl App {
             let width = self.ui.layout.bar.map_or(self.ui.size.cols, |bar| bar.width);
             let cell = crate::timeline::time_at(1, width.into(), duration / p.zoom);
             self.ui.message = None;
-            match k.code {
-                KeyCode::Esc => return self.close_precision(io),
-                KeyCode::Enter => {
+            let name = key_name(&k).unwrap_or_default();
+            match name.as_str() {
+                "esc" => return self.close_precision(io),
+                "enter" => {
                     self.seek_to(p.cursor);
                     return self.close_precision(io);
                 }
-                KeyCode::Char('h') | KeyCode::Left => p.shift(-cell, duration),
-                KeyCode::Char('l') | KeyCode::Right => p.shift(cell, duration),
-                KeyCode::Char('k') | KeyCode::Up => {
-                    p.zoom = (p.zoom * 2.).min((duration / p.step.unwrap_or(0.001)).max(1.))
-                }
-                KeyCode::Char('j') | KeyCode::Down => p.zoom = (p.zoom / 2.).max(1.),
-                KeyCode::Char(c @ (',' | '.')) => {
+                "h" | "left" => p.shift(-cell, duration),
+                "l" | "right" => p.shift(cell, duration),
+                "k" | "up" => p.zoom = (p.zoom * 2.).min((duration / p.step.unwrap_or(0.001)).max(1.)),
+                "j" | "down" => p.zoom = (p.zoom / 2.).max(1.),
+                "," | "." => {
                     if let Some(step) = p.step {
-                        p.shift(if c == ',' { -step } else { step }, duration)
+                        p.shift(if name == "," { -step } else { step }, duration)
                     } else {
                         self.say(Tone::Info, "Unknown frame rate");
                     }
                 }
                 _ => {
-                    if let Some(id) = key_name(&k).and_then(|name| self.settings.keys.get(&name)) {
+                    if let Some(id) = self.settings.keys.get(&name) {
                         if !matches!(
                             id,
                             ActionId::Precision | ActionId::CopyTime | ActionId::CopyRange | ActionId::Loop
@@ -3523,7 +3635,9 @@ impl App {
         crate::text::trace(&format!("key {name}"));
         if !self.ui.menus.is_empty() {
             self.nav.prefix = None;
-        } else if matches!(self.nav.prefix, Some(Prefix::Repeat)) && name == ":" {
+        } else if matches!(self.nav.prefix, Some(Prefix::Repeat))
+            && self.settings.keys.get(&name) == Some(ActionId::Command)
+        {
             self.nav.prefix = None;
             if let Some(cmd) = self.ui.last_command.clone() {
                 self.execute(cmd, None, io);
@@ -3856,7 +3970,8 @@ impl App {
                     .filter(|t| t.kind == slot.kind() && !t.lang.is_empty())
                     .map(|t| t.lang.clone())
                     .collect();
-                langs.dedup();
+                let mut seen = HashSet::new();
+                langs.retain(|lang| seen.insert(lang.clone()));
                 // An empty preference is automatic: the file's default.
                 langs.push(String::new());
                 if langs.len() == 1 {
@@ -4017,7 +4132,7 @@ impl App {
     // ---- mouse -----------------------------------------------------------
 
     fn on_mouse(&mut self, m: MouseEvent, io: &mut Io<'_>) -> bool {
-        if !self.settings.ui.mouse {
+        if !self.settings.ui.mouse || self.leaving.is_some() {
             return false;
         }
         if self.ui.clip.is_some() {
@@ -4537,6 +4652,18 @@ mod tests {
     fn chapter_titles_become_skip_kinds() {
         assert_eq!(skip_kind("Opening"), Some("opening"));
         assert_eq!(skip_kind("OP"), Some("opening"));
+        for (title, kind) in [
+            ("Chapter 2 OP2", Some("opening")),
+            ("[ED] Song", Some("ending")),
+            ("Next Episode: Fire", Some("preview")),
+            ("Grand Opera", None),
+            ("The Options", None),
+            ("Special Edition", None),
+            ("Edward's Cut", None),
+            ("Meet Ed's Friends", None),
+        ] {
+            assert_eq!(skip_kind(title), kind, "{title}");
+        }
         assert_eq!(skip_kind("Ending Credits"), Some("ending"));
         assert_eq!(skip_kind("Part A"), None);
         assert_eq!(skip_kind("Episode"), None);

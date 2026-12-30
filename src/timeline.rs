@@ -13,7 +13,7 @@ pub struct Scrub {
 pub struct PendingSeek {
     id: u64,
     pub target: f64,
-    accepted: bool,
+    accepted: Option<Instant>,
 }
 
 impl PendingSeek {
@@ -21,7 +21,7 @@ impl PendingSeek {
         Self {
             id,
             target,
-            accepted: false,
+            accepted: None,
         }
     }
 
@@ -30,7 +30,7 @@ impl PendingSeek {
             && seek.id == id
         {
             if success {
-                seek.accepted = true;
+                seek.accepted = Some(Instant::now());
             } else {
                 *pending = None;
             }
@@ -40,7 +40,14 @@ impl PendingSeek {
     pub fn restarted(pending: &mut Option<Self>) {
         // Playback restarts carry no request id. Ignore queued restarts
         // until mpv has acknowledged the latest command.
-        pending.take_if(|seek| seek.accepted);
+        pending.take_if(|seek| seek.accepted.is_some());
+    }
+
+    /// Two seeks that mpv took as one restart playback once, perhaps before
+    /// the answer to the second. Returns whether one was waited for too long.
+    pub fn give_up(pending: &mut Option<Self>, after: std::time::Duration) -> bool {
+        let late = |seek: &mut Self| seek.accepted.is_some_and(|at| at.elapsed() >= after);
+        pending.take_if(late).is_some()
     }
 }
 
@@ -79,6 +86,20 @@ impl Precision {
 pub fn timestamp(t: f64) -> String {
     let ms = (t * 1000.).round() as u64;
     format!("{}.{:03}", crate::text::clock((ms / 1000) as f64), ms % 1000)
+}
+
+#[test]
+fn a_seek_without_a_landing_is_not_waited_for_for_good() {
+    let mut pending = Some(PendingSeek::new(2, 30.0));
+    PendingSeek::restarted(&mut pending);
+    assert!(
+        !PendingSeek::give_up(&mut pending, Default::default()),
+        "not answered yet"
+    );
+    PendingSeek::reply(&mut pending, 2, true);
+    assert!(!PendingSeek::give_up(&mut pending, std::time::Duration::from_secs(60)));
+    assert!(PendingSeek::give_up(&mut pending, Default::default()));
+    assert!(pending.is_none());
 }
 
 #[test]
@@ -168,7 +189,7 @@ mod tests {
         let seek = PendingSeek {
             id: 2,
             target: 10.0,
-            accepted: false,
+            accepted: None,
         };
         let mut pending = Some(seek);
         PendingSeek::reply(&mut pending, 1, false);

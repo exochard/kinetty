@@ -31,7 +31,10 @@ enum Pick {
 pub fn choose(words: &str, settings: &Settings) -> anyhow::Result<Result<Film, ExitCode>> {
     let mut films = crate::watch::recent()?;
     anyhow::ensure!(!films.is_empty(), "no films played yet");
+    let blank = words.trim().is_empty();
+    let words = clean(words);
     let words = words.trim();
+    anyhow::ensure!(blank || !words.is_empty(), "no film played before matches that");
     let found = match pick(&films, words) {
         _ if words.is_empty() => None,
         Pick::One(i) => return Ok(Ok(films.swap_remove(i).film)),

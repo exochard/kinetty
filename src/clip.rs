@@ -44,6 +44,8 @@ pub struct Clip {
 pub struct Before {
     pub paused: bool,
     pub time: f64,
+    /// Where the clip was asked for: the cursor of a precise seek counts.
+    pub at: f64,
     pub moved: bool,
     /// Whether captions show, those below and those above, as mpv says it.
     pub captions: [String; 2],
@@ -54,6 +56,8 @@ pub struct Before {
 pub struct Pictures {
     pub ends: [Option<Vec<u8>>; 2],
     pub asked: [Option<(f64, (u32, u32))>; 2],
+    /// The moments those two are of.
+    pub shown: [Option<f64>; 2],
     pub strip: BTreeMap<i64, Vec<u8>>,
     pub strip_asked: Option<(Window, (u32, u32))>,
     /// How often each of the two ends and the strip got something new.
@@ -71,6 +75,23 @@ pub struct Drawn {
     pub news: u64,
     pub ends: Ends,
     pub window: Window,
+}
+
+impl Pictures {
+    /// Take a picture of an end. While a key is held down those on the way
+    /// show where it goes, but none replaces the one that was asked for last.
+    pub fn take(&mut self, end: usize, time: f64, size: (u32, u32), pixels: Vec<u8>) -> bool {
+        let Some((wanted, asked)) = self.asked[end] else {
+            return false;
+        };
+        if size != asked || time != wanted && self.shown[end] == Some(wanted) {
+            return false;
+        }
+        self.ends[end] = Some(pixels);
+        self.shown[end] = Some(time);
+        self.news[end] += 1;
+        true
+    }
 }
 
 impl Clip {
@@ -678,6 +699,7 @@ mod tests {
         let before = Before {
             paused: false,
             time: 0.0,
+            at: 0.0,
             moved: false,
             captions: Default::default(),
         };
@@ -797,5 +819,22 @@ mod tests {
             assert_eq!(playing_time(&file).unwrap(), time);
         }
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn a_late_picture_of_an_end_replaces_only_older_ones() {
+        let (small, large) = ((4, 2), (8, 4));
+        let mut pictures = Pictures::default();
+        assert!(!pictures.take(0, 1.0, small, vec![0]), "nothing was asked for");
+        pictures.asked[0] = Some((3.0, small));
+        assert!(pictures.take(0, 1.0, small, vec![1]) && pictures.take(0, 3.0, small, vec![3]));
+        assert!(!pictures.take(0, 2.0, small, vec![2]));
+        pictures.asked[0] = Some((3.0, large));
+        assert!(
+            !pictures.take(0, 3.0, small, vec![4]),
+            "the window has another size now"
+        );
+        assert_eq!((pictures.ends[0].as_deref(), pictures.news[0]), (Some(&[3][..]), 2));
+        assert!(pictures.take(0, 3.0, large, vec![5]));
     }
 }

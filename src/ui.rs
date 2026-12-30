@@ -757,7 +757,7 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
     }
     // The name it gets by itself is told when it is saved.
     let named = !clip.typed.0.is_empty() && room >= used + 16;
-    if let Some(file) = app.clip_file().ok().filter(|_| named) {
+    if let Some(file) = app.clip_file().filter(|_| named) {
         let name = crate::save::shown(&file, room - used, g.ell);
         facts.push((format!("   {name}"), Role::Muted));
     }
@@ -1221,7 +1221,10 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, c: Plac
     let x = x + 2;
     let room = usize::from(c.right().saturating_sub(x));
     let mut hint: Spans = Vec::new();
-    if !app.ui.searching && room >= 6 {
+    let wrong = app.ui.message.as_ref().filter(|m| m.tone == Tone::Error);
+    if let Some(wrong) = wrong.filter(|_| room >= 6) {
+        hint.push((fit(&own(g, wrong.text.clone()), room, g.ell), Role::Danger));
+    } else if !app.ui.searching && room >= 6 {
         match app.preview(&ed.text) {
             // The end of a long path says more than its beginning.
             Ok((text, _)) if !text.is_empty() => {
