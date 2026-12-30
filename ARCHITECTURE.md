@@ -48,8 +48,8 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
   - `settings.rs`: settings and themes while the player runs. `saves.rs`: files on their way to the disk, and leaving meanwhile.
   - `previews.rs`: the picture over the timeline. `draw.rs`: layout, drawing and suspending.
   - `cutting.rs`: the view a clip is cut in: its keys and mouse, the pictures it asks for, and the way to the file.
-- `ui.rs`: the controls under the film, its name above it, and the panels. `Place` says where the timeline goes, and all else is laid out from that. An open panel is a split: the picture gets the cells beside or above it. `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
-- `ui/controls.rs`, `ui/menu.rs` and `ui/clip.rs` lay out the three of them. `ui/palette.rs` gives each part its colours.
+- `ui.rs`: the layout of the screen: the controls under the film, the panels and the view a clip is cut in. `Place` says where the timeline goes, and all else is laid out from that. An open panel is a split: the picture gets the cells beside or above it. `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
+  - `ui/controls.rs`, `ui/menu.rs` and `ui/clip.rs` lay out the three of them. `ui/palette.rs` gives each part its colours.
 - `actions.rs`: the action registry used by bindings, help and the config sample.
 - `command.rs`: `:` command parsing, completion and the line editor.
 - `playlist.rs`: standalone playlist snapshots, selection and edits through libmpv.
