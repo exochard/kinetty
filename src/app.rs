@@ -17,7 +17,7 @@ use ratatui::backend::CrosstermBackend;
 use self::dialogue::UNREAD;
 use self::run::captions_name;
 use self::settings::list_themes;
-use crate::command::{Command, Editor};
+use crate::command::{Choice, Command, Editor};
 use crate::config::{self, Controls, Settings};
 use crate::dialogue::{Source, Then};
 use crate::engine::{Chapter, EngineEvent, Slot, Track, TrackKind};
@@ -344,6 +344,8 @@ pub struct ActiveSkip {
 pub struct Ui {
     pub size: term::Size,
     pub prompt: Option<Editor>,
+    /// What Tab found for the command line that reads so.
+    pub choices: Option<(String, Vec<Choice>)>,
     /// The command line as it was before the paste that arrives.
     before_paste: Option<Editor>,
     pub searching: bool,
@@ -584,6 +586,7 @@ impl App {
             ui: Ui {
                 size,
                 prompt: None,
+                choices: None,
                 before_paste: None,
                 searching: false,
                 last_command: None,

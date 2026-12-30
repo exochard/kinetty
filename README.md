@@ -67,7 +67,9 @@ In a clone of this repository, `bash examples/demo.sh` makes a 30-second clip wi
 :sub2 jpn  :w        :clip
 ```
 
-`:w` saves the frame as a PNG at the film's own size, with the subtitles that are on it.
+Tab completes commands, and then the languages, chapters or files they take.
+
+`w` or `:w` saves the frame as a PNG at the film's own size, with the subtitles that are on it.
 
 ## Look before you seek
 

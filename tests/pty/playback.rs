@@ -537,3 +537,86 @@ fn a_paste_that_is_too_long_is_left_out_and_said_so() {
     t.send(b"q");
     assert_eq!(t.wait_exit(), Some(0));
 }
+
+#[test]
+fn tab_completes_what_a_command_takes() {
+    let dir = scratch("tab-arguments");
+    let film = dir.join("film.mkv");
+    std::fs::copy(clip(30), &film).unwrap();
+    for lang in ["de", "en"] {
+        let cue = format!("1\n00:00:00,000 --> 00:00:29,000\n{lang}\n");
+        std::fs::write(dir.join(format!("film.{lang}.srt")), cue).unwrap();
+    }
+    let config = dir.join("own.toml");
+    std::fs::write(
+        &config,
+        "[profiles.cinema.ui]\nhide_after = 9\n[profiles.night.ui]\nhide_after = 8\n",
+    )
+    .unwrap();
+    for name in ["My Films/deep", "My Fonts", ".hidden", "other"] {
+        std::fs::create_dir_all(dir.join("place").join(name)).unwrap();
+    }
+    for name in [
+        "My Films/old.PNG",
+        "My Films/old.mp4",
+        "My Films/old.txt",
+        "My Films/new\x1b.png",
+    ] {
+        std::fs::write(dir.join("place").join(name), "").unwrap();
+    }
+    let place = dir.join("place");
+    let place = place.to_str().unwrap();
+    let mut t = paused(
+        "tab-tty",
+        &["--config", config.to_str().unwrap(), film.to_str().unwrap()],
+        230,
+        45,
+    );
+    // The last row, where the command line is, up to what is said behind it.
+    let mut tab = |typed: &str, line: &str, hint: &str| {
+        t.send(b"\x15");
+        t.send(typed.as_bytes());
+        t.see(&format!("{line:?} and {hint:?}"), |s| {
+            s.iter().any(|r| {
+                r.split_once('█')
+                    .is_some_and(|(l, h)| l.trim() == line && h.contains(hint))
+            })
+        });
+    };
+    // Ctrl-U needs a line to clear.
+    let none = "";
+    tab(":sub \t", ":sub", "de  en  next  off");
+    tab("sub e\t", ":sub en", "en");
+    tab("sub2 \t", ":sub2", "next  off");
+    tab("au x\t", ":au x", "nothing begins so");
+    tab("ch \t", ":ch", "next  prev  1 Opening  2 Part A");
+    tab("ch 2\t", ":ch 2", "Part A");
+    tab("pro \t", ":pro", "cinema  night");
+    tab("pro c\t", ":pro cinema", "profile cinema");
+    tab(
+        &format!("w {place}/m\t"),
+        &format!(":w {place}/My F"),
+        "My Films/  My Fonts/",
+    );
+    tab(
+        &format!("w! {place}/My Fi\t\t"),
+        &format!(":w! {place}/My Films/"),
+        "deep/  old.PNG",
+    );
+    tab(
+        &format!("cl {place}/My Films/o\t"),
+        &format!(":cl {place}/My Films/old.mp4"),
+        none,
+    );
+    tab(&format!("w {place}/.\t"), &format!(":w {place}/.hidden/"), none);
+    tab(
+        &format!("w {place}/none/\t"),
+        &format!(":w {place}/none/"),
+        "nothing begins so",
+    );
+    // Typing on takes the list away.
+    tab("sub \toff", ":sub off", "off");
+    t.escape();
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+}

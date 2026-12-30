@@ -80,6 +80,8 @@ any wait inside libmpv. With OpenGL, Readback shows the part spent copying the p
 
 `:` opens a command line with completion (Tab) and a live preview of what Enter will do. Enter closes the prompt and runs the command. If the command fails, the error appears on the same line. Esc cancels. Up and Down recall earlier commands and restore your draft. Type part of a command and press Ctrl-R to search backward. Press it again for an older match. Repeating a relative seek with `@:` uses the current playback time.
 
+Tab also completes what some commands take: a track or a language for `:au`, `:sub` and `:sub2`, a number for `:ch`, a name for `:profile`, and folders and files for `:w` and `:clip`. When several fit, it lists them behind the cursor.
+
 A sign moves relative to the playhead. A clock time or percentage picks a position. An `x` changes speed, so `:1x` always returns to the original rate.
 
 ```

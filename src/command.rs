@@ -328,7 +328,7 @@ fn adjust(arg: &str) -> Result<Adjust, String> {
     }
 }
 
-fn track(arg: &str) -> Result<TrackPick, String> {
+pub fn track(arg: &str) -> Result<TrackPick, String> {
     match arg {
         "" | "next" => Ok(TrackPick::Next),
         "off" | "no" | "none" => Ok(TrackPick::Off),
@@ -474,6 +474,36 @@ pub fn complete(line: &str) -> Vec<&'static CommandSpec> {
         .collect()
 }
 
+/// One way to go on with an argument.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    /// The whole argument.
+    pub word: String,
+    /// What a list shows for it.
+    pub label: String,
+}
+
+impl From<&str> for Choice {
+    fn from(word: &str) -> Self {
+        Choice {
+            word: word.into(),
+            label: word.into(),
+        }
+    }
+}
+
+/// The command and its argument, once the command is typed. `!` is no part of
+/// the name.
+pub fn argument(line: &str) -> Option<(&str, &str)> {
+    let (name, arg) = line.trim_start().split_once(char::is_whitespace)?;
+    Some((canonical(name.strip_suffix('!').unwrap_or(name)), arg.trim_start()))
+}
+
+/// Commands whose argument Tab completes.
+pub fn completes(name: &str) -> bool {
+    ["audio", "sub", "sub2", "chapter", "profile", "write", "clip"].contains(&name)
+}
+
 /// A single-line editor. Every printable key, `q` included, edits text.
 #[derive(Clone, Debug, Default)]
 pub struct Editor {
@@ -537,6 +567,22 @@ impl Editor {
         let start = self.text[..end].trim_end_matches(' ').rfind(' ').map_or(0, |at| at + 1);
         self.cursor -= self.text[start..end].chars().count();
         self.text.replace_range(start..end, "");
+    }
+
+    /// Go on with an argument as far as all of `choices` that begin like it
+    /// agree. Returns those when there are several, or none.
+    pub fn complete_argument(&mut self, choices: Vec<Choice>) -> Option<Vec<Choice>> {
+        let (_, arg) = argument(&self.text)?;
+        let (typed, before) = (arg.to_lowercase(), self.text.len() - arg.len());
+        let mut found = choices;
+        found.retain(|c| c.word.to_lowercase().starts_with(&typed));
+        let all = common_prefix(found.iter().map(|c| c.word.as_str())).unwrap_or_default();
+        if found.len() == 1 || all.len() > arg.len() {
+            self.text.truncate(before);
+            self.text += &all;
+        }
+        self.end();
+        (found.len() != 1).then_some(found)
     }
 
     /// Complete the command name when exactly one matches.
@@ -693,6 +739,40 @@ mod tests {
         e.home();
         e.delete();
         assert_eq!(e.text, "eek +1");
+    }
+
+    #[test]
+    fn an_argument_goes_on_as_far_as_the_choices_agree() {
+        let after = |line: &str, words: &[&str]| {
+            let mut e = Editor::default();
+            e.insert(line);
+            let left = e.complete_argument(words.iter().map(|w| (*w).into()).collect());
+            let labels = left.map(|left| left.into_iter().map(|c| c.label).collect::<Vec<_>>());
+            assert_eq!(e.cursor, e.text.chars().count());
+            (e.text, labels)
+        };
+        let list = |words: &[&str]| Some(words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>());
+        assert_eq!(after("sub j", &["en", "ja", "next"]), ("sub ja".into(), None));
+        assert_eq!(
+            after("w! ", &["a b/", "a c.png"]),
+            ("w! a ".into(), list(&["a b/", "a c.png"]))
+        );
+        // Capitals do not matter, and those of the choice count.
+        assert_eq!(
+            after("clip films/n", &["Films/Night/"]),
+            ("clip Films/Night/".into(), None)
+        );
+        assert_eq!(after("w f", &["Fa", "fb"]), ("w f".into(), list(&["Fa", "fb"])));
+        assert_eq!(after("ch 9", &["1", "2"]), ("ch 9".into(), list(&[])));
+        assert_eq!(after("w é", &["éa.png", "éb.png"]).0, "w é");
+        assert_eq!(argument(" pro  cin"), Some(("profile", "cin")));
+        assert_eq!(argument("cl! ~/a b"), Some(("clip", "~/a b")));
+        assert_eq!(argument("clip"), None);
+        assert!(
+            ["w", "cl", "sub2", "ch", "au", "pro"]
+                .iter()
+                .all(|short| completes(canonical(short)))
+        );
     }
 
     #[test]

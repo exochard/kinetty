@@ -237,7 +237,7 @@ impl App {
                 ed.text = self.ui.history.recall(&ed.text, k.code == KeyCode::Up);
                 ed.end();
             }
-            KeyCode::Tab if !self.ui.searching => ed.complete(&self.settings.aliases),
+            KeyCode::Tab if !self.ui.searching => self.complete_prompt(),
             KeyCode::Backspace => {
                 if !ed.backspace() && ed.text.is_empty() {
                     self.ui.prompt = None;

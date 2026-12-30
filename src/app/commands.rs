@@ -2,7 +2,7 @@
 
 use super::{App, Io, MenuKind, Tone};
 use crate::actions::ActionId;
-use crate::command::{self, ChapterPick, Command, Editor, Panel, SeekTarget, TrackPick};
+use crate::command::{self, ChapterPick, Choice, Command, Editor, Panel, SeekTarget, TrackPick};
 use crate::dialogue::Then;
 use crate::engine::{Slot, Track};
 use crate::navigation::Prefix;
@@ -207,6 +207,69 @@ impl App {
     /// What the typed command would do, for the live preview.
     pub fn preview(&self, line: &str) -> Result<(String, Option<f64>), String> {
         self.preview_command(command::resolve(line, &self.settings.aliases)?)
+    }
+
+    /// Tab: go on with the name of a command, or with what it takes.
+    pub(super) fn complete_prompt(&mut self) {
+        let Some(mut ed) = self.ui.prompt.take() else { return };
+        let choices = match command::argument(&ed.text) {
+            Some((name, arg)) if command::completes(name) => Some(self.choices(name, arg)),
+            _ => None,
+        };
+        match choices {
+            Some(choices) => {
+                let several = ed.complete_argument(choices);
+                self.ui.choices = several.map(|several| (ed.text.clone(), several));
+            }
+            None => ed.complete(&self.settings.aliases),
+        }
+        self.ui.prompt = Some(ed);
+    }
+
+    /// What a command could take. Only the names of files come from the disk.
+    fn choices(&self, command: &str, arg: &str) -> Vec<Choice> {
+        let words = |words: &[&str]| words.iter().map(|word| Choice::from(*word)).collect::<Vec<_>>();
+        let tracks = |slot: Slot| {
+            let track = |track: &Track| {
+                let lang = crate::text::language(&track.lang).to_lowercase();
+                let same = |found: Option<&Track>| found.is_some_and(|found| found.id == track.id);
+                let lang = Some(lang).filter(|lang| {
+                    let pick = command::track(lang);
+                    matches!(pick, Ok(pick @ TrackPick::Lang(_)) if self.find_track(slot, &pick).is_ok_and(same))
+                });
+                // A language stands for the first track that has it.
+                match lang {
+                    Some(lang) => Choice {
+                        word: lang,
+                        label: track.label(),
+                    },
+                    None => Choice {
+                        word: track.id.to_string(),
+                        label: format!("{} {}", track.id, track.label()),
+                    },
+                }
+            };
+            self.offered(slot).map(track).collect::<Vec<_>>()
+        };
+        match command {
+            "audio" => [tracks(Slot::Audio), words(&["next"])].concat(),
+            "sub" => [tracks(Slot::Subtitles), words(&["next", "off"])].concat(),
+            "sub2" => [tracks(Slot::Second), words(&["next", "off"])].concat(),
+            "chapter" => {
+                let chapters = self.chapters().into_iter().enumerate().map(|(i, chapter)| Choice {
+                    word: (i + 1).to_string(),
+                    label: format!("{} {}", i + 1, crate::text::clean(&chapter.title)),
+                });
+                words(&["next", "prev"]).into_iter().chain(chapters).collect()
+            }
+            "profile" => {
+                let names = self.settings.profiles.iter();
+                names.map(|name| Choice::from(name.as_str())).collect()
+            }
+            "write" => crate::save::names_after(Kind::Picture, arg),
+            "clip" => crate::save::names_after(Kind::Clip, arg),
+            _ => Vec::new(),
+        }
     }
 
     /// What a command that changes a value starts from.

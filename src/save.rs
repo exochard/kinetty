@@ -10,6 +10,7 @@ use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::command::Choice;
 use crate::png;
 use crate::text::{clean, clock_name, fit_end, from_home, to_path};
 
@@ -61,16 +62,7 @@ pub fn target(
     (room, ascii): (usize, bool),
 ) -> Result<PathBuf, String> {
     let shown = |path: &Path| shown(path, room, ascii);
-    let path = match typed
-        .strip_prefix('~')
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-    {
-        Some(rest) => {
-            let home = PathBuf::from(std::env::var_os("HOME").ok_or("no home folder")?);
-            home.join(to_path(rest.trim_start_matches('/')))
-        }
-        None => to_path(typed),
-    };
+    let path = way(typed)?;
     let ours = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind.ending()));
     if ours && path.is_symlink() && path.is_dir() {
         return Err(format!("{} leads to a folder", shown(&path)));
@@ -90,6 +82,50 @@ pub fn target(
         Ok(_) if !over => Err(format!("{} exists ({} replaces it)", shown(&path), kind.over())),
         _ => Ok(path),
     }
+}
+
+/// A typed path, with `~` for the home folder.
+fn way(typed: &str) -> Result<PathBuf, String> {
+    let home = typed.strip_prefix('~');
+    match home.filter(|rest| rest.is_empty() || rest.starts_with('/')) {
+        Some(rest) => {
+            let home = PathBuf::from(std::env::var_os("HOME").ok_or("no home folder")?);
+            Ok(home.join(to_path(rest.trim_start_matches('/'))))
+        }
+        None => Ok(to_path(typed)),
+    }
+}
+
+/// How a typed path could go on: folders, and files of this kind. Names that
+/// the command line cannot hold as they are stay out.
+pub fn names_after(kind: Kind, typed: &str) -> Vec<Choice> {
+    let (folder, begun) = typed.split_at(typed.rfind('/').map_or(0, |at| at + 1));
+    let place = way(if folder.is_empty() { "./" } else { folder });
+    let entries = place.ok().and_then(|place| fs::read_dir(place).ok());
+    let mut names: Vec<String> = entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let plain = clean(&name) == name && name.trim() == name;
+            if !plain || name.starts_with('.') && !begun.starts_with('.') {
+                return None;
+            }
+            if entry.path().is_dir() {
+                return Some(name + "/");
+            }
+            let ours = Path::new(&name).extension();
+            ours.is_some_and(|e| e.eq_ignore_ascii_case(kind.ending()))
+                .then_some(name)
+        })
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    let choice = |name: String| Choice {
+        word: format!("{folder}{name}"),
+        label: name,
+    };
+    names.into_iter().map(choice).collect()
 }
 
 /// A file as every message names it: from the home folder on, without steps

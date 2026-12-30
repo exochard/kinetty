@@ -451,7 +451,17 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, c: Plac
     let room = usize::from(c.right().saturating_sub(x));
     let mut hint: Spans = Vec::new();
     let wrong = app.ui.message.as_ref().filter(|m| m.tone == Tone::Error);
-    if let Some(wrong) = wrong.filter(|_| room >= 6) {
+    let tab: Spans = vec![("   Tab ".into(), Role::Text), ("complete".into(), Role::Muted)];
+    let more = tab.iter().map(|(t, _)| width(t)).sum::<usize>();
+    let found = app.ui.choices.as_ref().filter(|(text, _)| *text == ed.text);
+    if let Some((_, choices)) = found.filter(|_| room >= 6 && !app.ui.searching) {
+        let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
+        let text = match labels.as_slice() {
+            [] => "nothing begins so".into(),
+            labels => labels.join("  "),
+        };
+        hint.push((fit(&own(g, text), room, g.ell), Role::Muted));
+    } else if let Some(wrong) = wrong.filter(|_| room >= 6) {
         hint.push((fit(&own(g, wrong.text.clone()), room, g.ell), Role::Danger));
     } else if !app.ui.searching && room >= 6 {
         match app.preview(&ed.text) {
@@ -467,8 +477,6 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, c: Plac
                     ([_], [one]) => format!("{}{}", one.usage, app.now_at(one.name)),
                     _ => names.join("  "),
                 };
-                let tab = [("   Tab ".into(), Role::Text), ("complete".into(), Role::Muted)];
-                let more = tab.iter().map(|(t, _): &(String, _)| width(t)).sum::<usize>();
                 let some = !names.is_empty() && room > more + 6;
                 let left = if some { room - more } else { room };
                 hint.push((fit(&own(g, text), left, g.ell), Role::Muted));
@@ -482,6 +490,16 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, c: Plac
                 hint.push((fit(&own(g, msg), room, g.ell), Role::Muted));
             }
         }
+    }
+    // Nothing of the argument is typed yet, and there is a list of them.
+    let empty = |(name, arg): (&str, &str)| arg.is_empty() && crate::command::completes(name);
+    let used = hint.iter().map(|(text, _)| width(text)).sum::<usize>();
+    if found.is_none()
+        && !app.ui.searching
+        && used + more <= room
+        && crate::command::argument(&ed.text).is_some_and(empty)
+    {
+        hint.extend(tab);
     }
     if !hint.is_empty() {
         push(&mut l.items, x, y, hint, None, true);

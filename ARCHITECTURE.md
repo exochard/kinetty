@@ -30,7 +30,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `png.rs`: the PNG encoder. Strips of rows are compressed on several threads and joined into one stream.
 - `input.rs`: decodes what the terminal sends into crossterm's event types and the ids of answered graphics queries.
 - `term.rs`: process signals, terminal modes (`Session`), job control, size, the writer.
-- `save.rs`: files somebody asked for. It finds the name, writes under another one beside its place and renames at the end. For `:w` the render thread draws the picture at the size of the film.
+- `save.rs`: files somebody asked for. It finds the name, or the names Tab offers, writes under another one beside its place and renames at the end. For `:w` the render thread draws the picture at the size of the film.
 - `clip.rs`: a clip and its two ends, the window of its strip, and the silent mpv core that encodes it.
 - `text.rs`: display text. It cleans metadata, names streams and cuts credentials out of addresses. `from_bytes` and `to_path` carry file names that are not UTF-8.
 - `dialogue.rs` reads local subtitles on a worker and owns the optional FFmpeg extraction process, which hands SRT, ASS and WebVTT over as they are. A file and that output count up to 64 MiB.
@@ -51,7 +51,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `ui.rs`: the layout of the screen: the controls under the film, the panels and the view a clip is cut in. `Place` says where the timeline goes, and all else is laid out from that. An open panel is a split: the picture gets the cells beside or above it. `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
   - `ui/controls.rs`, `ui/menu.rs` and `ui/clip.rs` lay out the three of them. `ui/palette.rs` gives each part its colours.
 - `actions.rs`: the action registry used by bindings, help and the config sample.
-- `command.rs`: `:` command parsing, completion and the line editor.
+- `command.rs`: `:` command parsing, completion and the line editor. What an argument could be comes from the player: `App::choices`.
 - `playlist.rs`: standalone playlist snapshots, selection and edits through libmpv.
 - `config.rs`: settings layers (defaults, file, profile, command line), themes and key maps.
 - `session.rs`: the caller contract (manifest, events socket, result file).

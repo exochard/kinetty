@@ -265,7 +265,7 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
         push(&mut l.items, r.x, r.y, hint_spans(&keys.join("  ")), None, true);
         (keys, r.y) = (rest, r.y + 1);
     }
-    for spare in ["s subtitles", "H L second", "Tab other end", "h l frame"] {
+    for spare in ["y Y copy", "s subtitles", "H L second", "Tab other end", "h l frame"] {
         if width(&keys.join("  ")) <= whole {
             break;
         }

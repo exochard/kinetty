@@ -306,6 +306,8 @@ pub struct Settings {
     pub keys: Keymap,
     pub aliases: crate::command::Aliases,
     pub profile: Option<String>,
+    /// All that can be chosen.
+    pub profiles: Vec<String>,
     /// Dotted key -> layer that set it, for diagnostics.
     pub origins: BTreeMap<String, String>,
     /// A theme the settings name and no file defines.
@@ -323,6 +325,7 @@ impl Default for Settings {
             keys: Keymap::defaults(),
             aliases: Default::default(),
             profile: None,
+            profiles: Vec::new(),
             origins: BTreeMap::new(),
             missing_theme: None,
         }
@@ -631,6 +634,7 @@ pub fn resolve(layers: &[Layer], profile: Option<&str>, themes: &Path) -> Result
         keys,
         aliases: section(&merged, "aliases")?,
         profile: chosen,
+        profiles: profiles.keys().cloned().collect(),
         origins,
         missing_theme,
     };
