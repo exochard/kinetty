@@ -119,7 +119,7 @@ Press `c` and the film gives way to the first and last pictures of a clip, side 
 | Key | Action |
 | --- | --- |
 | h l, ← → | move the chosen end one frame |
-| H L | move it one second |
+| H L, Shift-← Shift-→ | move it one second |
 | Tab, Shift-Tab, j k, ↓ ↑ | choose the other end |
 | Space | play the clip, or stop |
 | s | subtitles in the clip or not |

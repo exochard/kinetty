@@ -351,10 +351,19 @@ fn encode(job: &Job, part: &Path, order: &Order, news: &mut impl FnMut()) -> Res
         // have few pictures or little sound too, so a short clip alone says
         // nothing.
         Ok(Some(shortest)) if broken && shortest < length - slack(length) => Err("the server broke off".into()),
+        // What fits on a full disk may still be a whole film.
+        Ok(Some(_)) if why.as_deref().is_some_and(full) => Err(why.unwrap_or_default()),
         Ok(Some(_)) => Ok(Sound::Written),
         Ok(None) => Err(why.unwrap_or("the encoder wrote no picture".into())),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Whether nothing more could be written.
+fn full(why: &str) -> bool {
+    ["No space left on device", "Disk quota exceeded"]
+        .iter()
+        .any(|said| why.contains(said))
 }
 
 /// What mpv complained of first, and whether a server went away.
@@ -445,7 +454,11 @@ fn run(mpv: &Mpv, job: &Job, order: &Order, news: &mut impl FnMut()) -> Result<O
             }
             Event::Log { prefix, level, text } if matches!(level.as_str(), "error" | "fatal") => {
                 broken |= far && READERS.contains(&prefix.as_str());
-                why.get_or_insert_with(|| text.trim_end().trim_end_matches('.').to_owned());
+                let text = text.trim_end().trim_end_matches('.');
+                // A full disk matters more than what went wrong before.
+                if why.is_none() || full(text) {
+                    why = Some(text.to_owned());
+                }
             }
             Event::EndFile(EndReason::Eof, _) => {
                 let short = reading.time.is_none_or(|time| time < job.ends[1] - slack(length));

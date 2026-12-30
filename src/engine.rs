@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use crate::mpv::{self, EndReason, Event, Mpv, PropKind, PropValue};
 use crate::opening::{Gate, Rules};
-use crate::text::{media_name, redact};
+use crate::text::{media_name, safe};
 
 /// A property the player watches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,7 +190,7 @@ fn track_title(title: &str, file: &str) -> String {
     let title = media_name(title, file);
     let caption = |ext: &str| ["ass", "srt", "ssa", "sub", "vtt"].contains(&ext.to_ascii_lowercase().as_str());
     match title.rsplit_once('.') {
-        _ if file.is_empty() => redact(&title),
+        _ if file.is_empty() => safe(&title),
         Some((stem, ext)) if caption(ext) && !stem.is_empty() => stem.into(),
         None if caption(&title) => crate::text::address_name(file),
         _ => title,
@@ -327,7 +327,7 @@ fn translate(which: Watched, value: PropValue) -> Option<Prop> {
         Watched::Chapter => Prop::Chapter(double(&value).filter(|c| *c >= 0.0).map(|c| c as usize)),
         Watched::Chapters => {
             let mut chapters: Vec<Chapter> = serde_json::from_str(&text(value)).unwrap_or_default();
-            chapters.iter_mut().for_each(|c| c.title = redact(&c.title));
+            chapters.iter_mut().for_each(|c| c.title = safe(&c.title));
             Prop::Chapters(chapters)
         }
         Watched::Tracks => Prop::Tracks(parse_tracks(&text(value))),
@@ -336,7 +336,7 @@ fn translate(which: Watched, value: PropValue) -> Option<Prop> {
         Watched::Cache => Prop::Cached(parse_cache(&text(value))),
         Watched::Width => Prop::Width(double(&value)),
         Watched::Height => Prop::Height(double(&value)),
-        Watched::Turned => Prop::Turned(double(&value).is_some_and(|degrees| degrees % 180.0 == 90.0)),
+        Watched::Turned => Prop::Turned(double(&value).is_some_and(|degrees| degrees.rem_euclid(180.0) == 90.0)),
         Watched::Idle => Prop::Idle(flag(&value)),
         Watched::PlaylistPos => Prop::PlaylistPos(double(&value).filter(|p| *p >= 0.0).map(|p| p as usize)),
         Watched::PlaylistCount => Prop::PlaylistCount(double(&value).unwrap_or(0.0).max(0.0) as usize),

@@ -277,7 +277,7 @@ impl Context {
                 .chapters
                 .into_iter()
                 .map(|c| Chapter {
-                    title: crate::text::redact(&c.title),
+                    title: crate::text::safe(&c.title),
                     time: c.time,
                 })
                 .collect(),
@@ -458,6 +458,8 @@ pub struct App {
     between_renderers: bool,
     /// The video track to choose again when it is there, and its item.
     aside: Option<(String, Option<i64>)>,
+    /// What waits for a track mpv has yet to take.
+    later: Option<Then>,
     dialogue: Option<crate::dialogue::Load>,
 }
 
@@ -654,6 +656,7 @@ impl App {
             on_gpu,
             between_renderers: false,
             aside: None,
+            later: None,
             dialogue: None,
         }
     }
@@ -705,9 +708,7 @@ impl App {
             quality: self.quality_pick.clone(),
             episode: self.episode_pick.clone(),
             marks: self.nav.changed.clone(),
-            error: error
-                .or_else(|| self.last_error.clone())
-                .map(|e| crate::text::redact(&e)),
+            error: error.or_else(|| self.last_error.clone()).map(|e| crate::text::safe(&e)),
         }
     }
 

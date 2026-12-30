@@ -189,7 +189,7 @@ impl App {
     }
 
     /// Play the clip in the place of its chosen end, or stop.
-    fn play_clip(&mut self, play: bool) {
+    pub(super) fn play_clip(&mut self, play: bool) {
         let Some(clip) = self.ui.clip.as_mut().filter(|c| c.playing != play) else {
             return;
         };

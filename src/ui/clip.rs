@@ -251,7 +251,7 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
             &mut l.items,
             r.x,
             r.y,
-            vec![(fit(&note.text, whole, g.ell), note.role)],
+            vec![(note.fit(whole, g.ell), note.role)],
             None,
             true,
         );

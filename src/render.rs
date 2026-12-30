@@ -331,8 +331,10 @@ fn render_loop(
         let moving = fresh.elapsed() < out.standing();
         // Measured with nothing else on its way, the link may have room for more.
         let better = || out.plan(t.width, t.height, false).scale > shown;
-        let sharpen = shown < 1.0 && !moving && out.arrived() && out.quiet() && better();
-        if !started || !(new_frame || resized || sharpen) || !t.visible || t.width == 0 || t.height == 0 {
+        let there = t.visible && t.width > 0 && t.height > 0;
+        // The link learns from every plan, so there is none for no picture.
+        let sharpen = there && shown < 1.0 && !moving && out.arrived() && out.quiet() && better();
+        if !started || !(new_frame || resized || sharpen) || !there {
             if resized {
                 seen_gen = generation;
             }

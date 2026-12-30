@@ -68,9 +68,8 @@ impl App {
         io.renderer.redraw();
         // One that waits for its first picture starts with that.
         if self.held.is_none() {
-            let _ = self
-                .engine
-                .command(&["set", "pause", if was_paused { "yes" } else { "no" }]);
+            // Behind a key pressed right before, which mpv may still have to hear.
+            self.set_prop("pause", if was_paused { "yes" } else { "no" }.into());
         }
         // Not `clear`: it asks for the cursor position through stdout, which
         // may be a file or a caller's pipe.

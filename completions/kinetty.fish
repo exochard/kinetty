@@ -18,7 +18,7 @@ function __kinetty_recent
 end
 
 set -l recent '__fish_seen_argument -s r -l recent'
-set -l plain 'not __fish_seen_argument -s r -l recent -l resume -l session'
+set -l plain 'not __fish_seen_argument -s r -l recent -l resume -l session -l no-history'
 
 complete -c kinetty -n $plain -s r -l recent -x -k -a '(__kinetty_recent)' -d 'List the films played before, or play one'
 complete -c kinetty -n $recent -f -k -a '(__kinetty_recent)'

@@ -218,7 +218,7 @@ fn end_with_the_pipe() {
 /// Tell the caller why nothing was played.
 fn report_failure(result: Option<&std::path::Path>, error: &anyhow::Error) {
     let Some(path) = result else { return };
-    let failed = session::Outcome::unplayed(session::EndKind::Error, Some(text::redact(&format!("{error:#}"))));
+    let failed = session::Outcome::unplayed(session::EndKind::Error, Some(text::safe(&format!("{error:#}"))));
     if let Err(e) = session::write_result(path, &failed) {
         text::complain(&format!("could not write the result: {e}"));
     }

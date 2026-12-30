@@ -197,6 +197,8 @@ impl App {
         {
             self.nav.prefix = None;
             if let Some(cmd) = self.ui.last_command.clone() {
+                // No command line spoke of a file.
+                self.ui.cancels = None;
                 self.execute(cmd, None, io);
             } else {
                 self.say(Tone::Info, "No command to repeat");

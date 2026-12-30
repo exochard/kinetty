@@ -18,7 +18,7 @@ use crate::app::App;
 use crate::config::{Glyphs, TimeFormat};
 use crate::kitty::Placement;
 use crate::term::Size;
-use crate::text::{clock, fit, width};
+use crate::text::{clock, width};
 
 pub use self::clip::{ClipPlace, clip_fits};
 pub use self::controls::skip_offer;
@@ -443,11 +443,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
                 true,
             );
         }
-        let text = match note.short {
-            Some(short) if width(&note.text) > whole => short,
-            _ => note.text,
-        };
-        let text = format!(" {} ", fit(&text, whole, g.ell));
+        let text = format!(" {} ", note.fit(whole, g.ell));
         push(&mut l.items, c.x, c.y + 1, vec![(text, note.role)], None, true);
     }
     if let (Some(menu), Some(pane)) = (app.ui.menus.last(), pane) {

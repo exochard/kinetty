@@ -96,9 +96,9 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - mpv finds the second file of picture captions by cutting four bytes off the whole path. `opening::second` does the same, and only a plain file in the same folder may open.
 - A caller's options are accepted by exact name. mpv has options under the same prefixes that run commands, load libraries and write files.
 - mpv gets the absolute path that was checked, for a caller's source, a track and every item nobody typed. It reads schemes, home folders and standard input into names, and `loadfile` turns `file://-` into a dash.
-- mpv can hold the main thread inside a call for good. The rescue watches from the start: a signal or Ctrl-C that stays unseen for five seconds, or a close that takes four, ends the process. The main loop leaves it the outcome and the local history once a second.
-- Nothing asks the disk of a film for its history on the main thread. `kinetty -r` asks each file system on a thread of its own for half a second, and completion reads the records alone.
-- Teardown order: thumbnails, input, render context, event thread, mpv core, then the screen. The render context holds an `Arc<Mpv>`, so it can never outlive the core.
+- mpv can hold the main thread inside a call for good. The rescue watches from the start: a signal or Ctrl-C that stays unseen for five seconds, or a close that takes five, ends the process. The main loop leaves it the outcome and the local history once a second.
+- `kinetty -r` never waits for the disk of a film: it asks each file system on a thread of its own for half a second, and completion reads the records alone.
+- Teardown order: thumbnails, render context, files being saved, input, event thread, mpv core, then the screen. The render context holds an `Arc<Mpv>`, so it can never outlive the core.
 - A question to mpv overtakes the commands that wait in its queue. Whether the film stands still is therefore asked of `App::paused`, which knows the last pause that was sent. A clip takes its tracks and the subtitle delay from `App::asked` first, for the same reason.
 - mpv begins with the top of its list once its scripts are loaded, whatever it was told before. A saved queue therefore opens its film first, and the ones above it are inserted when that one has begun.
 - Whoever leaves while a file is being saved waits for it with the film held still. Until then only leaving at once and staying can be chosen.

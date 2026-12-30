@@ -704,8 +704,14 @@ pub fn engine_option_conflict(name: &str) -> Option<&'static str> {
         // Without that thread a server that stops answering stops the player.
         "demuxer-thread",
     ];
+    // mpv takes a list with what to do to it in the name, and a flag with a no.
+    const LISTS: [&str; 8] = ["add", "append", "clr", "del", "pre", "remove", "set", "toggle"];
+    let name = name.strip_prefix("no-").unwrap_or(name);
+    let list = name.rsplit_once('-').filter(|(_, how)| LISTS.contains(how));
+    let whole = [Some(name), list.map(|(list, _)| list)];
     let families = ["input-", "vo-", "load-", "osd-"];
-    if owned.contains(&name) || families.iter().any(|family| name.starts_with(family)) {
+    if whole.iter().flatten().any(|name| owned.contains(name)) || families.iter().any(|family| name.starts_with(family))
+    {
         Some("is owned by the player")
     } else {
         None
@@ -1445,5 +1451,22 @@ mod tests {
         let err = save(Some(&broken), "ui.glyphs", Some("ascii".into())).unwrap_err();
         assert!(err.contains("line 2"), "{err}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_other_name_of_an_option_gets_past_the_player() {
+        for name in [
+            "scripts",
+            "scripts-append",
+            "script-append",
+            "reset-on-next-file-append",
+            "no-idle",
+            "no-demuxer-thread",
+        ] {
+            assert!(engine_option_conflict(name).is_some(), "{name}");
+        }
+        for name in ["glsl-shaders-append", "no-sub-visibility", "sub-font", "script-opts"] {
+            assert!(engine_option_conflict(name).is_none(), "{name}");
+        }
     }
 }

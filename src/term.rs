@@ -149,15 +149,16 @@ impl QuietStderr {
             }
             libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3)
         };
+        if kept < 0 {
+            return QuietStderr(None);
+        }
+        // SAFETY: the copy is open, and ours alone.
+        let kept = unsafe { OwnedFd::from_raw_fd(kept) };
         let Ok(null) = OpenOptions::new().write(true).open("/dev/null") else {
             return QuietStderr(None);
         };
-        // SAFETY: both descriptors are open; the copy is ours alone.
+        // SAFETY: both descriptors are open.
         unsafe {
-            if kept < 0 {
-                return QuietStderr(None);
-            }
-            let kept = OwnedFd::from_raw_fd(kept);
             libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO);
             QuietStderr(Some(kept))
         }
@@ -179,7 +180,8 @@ impl Drop for QuietStderr {
 pub struct Session {
     tty: File,
     saved: libc::termios,
-    active: bool,
+    /// Shared with [`Rescue`], which must leave a shell in front alone.
+    active: Arc<AtomicBool>,
     /// Whether the player has the screen or the shell still does.
     taken: Arc<AtomicBool>,
     /// Suspended while it had the screen.
@@ -197,7 +199,7 @@ impl Session {
         let mut session = Session {
             tty,
             saved,
-            active: false,
+            active: Default::default(),
             taken: Arc::default(),
             left: false,
         };
@@ -223,7 +225,7 @@ impl Session {
 
     pub fn resume(&mut self) -> io::Result<()> {
         self.raw()?;
-        self.active = true;
+        self.active.store(true, Ordering::SeqCst);
         if !std::mem::take(&mut self.left) {
             return Ok(());
         }
@@ -235,7 +237,7 @@ impl Session {
     /// Give the terminal back, as on exit, but keep the session for resume.
     /// When the terminal takes no output the session stays as it is.
     pub fn suspend(&mut self) -> io::Result<()> {
-        if !self.active {
+        if !self.active.load(Ordering::SeqCst) {
             return Ok(());
         }
         if self.taken() {
@@ -246,7 +248,7 @@ impl Session {
             self.taken.store(false, Ordering::SeqCst);
             self.left = true;
         }
-        self.active = false;
+        self.active.store(false, Ordering::SeqCst);
         self.restore()
     }
 
@@ -255,7 +257,7 @@ impl Session {
         Ok(Session {
             tty: self.tty.try_clone()?,
             saved: self.saved,
-            active: self.active,
+            active: self.active.clone(),
             taken: self.taken.clone(),
             left: false,
         })
@@ -432,7 +434,11 @@ impl Drop for Session {
     fn drop(&mut self) {
         let Err(e) = self.suspend() else { return };
         // The screen could not be reset; the modes still can.
-        let modes = if self.active { self.restore() } else { Ok(()) };
+        let modes = if self.active.swap(false, Ordering::SeqCst) {
+            self.restore()
+        } else {
+            Ok(())
+        };
         // stderr may be the same stalled tty, so do not write to it.
         if e.kind() == io::ErrorKind::WouldBlock {
             crate::text::trace("terminal output blocked during screen reset");

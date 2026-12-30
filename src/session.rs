@@ -466,6 +466,9 @@ pub struct Events {
     sent: usize,
 }
 
+/// How long the end of the player waits for a caller to read.
+const LAST_LINES: std::time::Duration = std::time::Duration::from_millis(500);
+
 struct Line {
     text: String,
     progress: bool,
@@ -538,6 +541,18 @@ impl Events {
         }
         if self.stream.is_none() {
             self.waiting.clear();
+        }
+    }
+}
+
+/// A caller that is only slow gets its last lines whole.
+impl Drop for Events {
+    fn drop(&mut self) {
+        let start = std::time::Instant::now();
+        self.flush();
+        while !self.waiting.is_empty() && start.elapsed() < LAST_LINES {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.flush();
         }
     }
 }
@@ -707,5 +722,27 @@ mod tests {
             error.contains("unknown field, expected") && !error.contains("SECRET"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_slow_caller_gets_the_last_line_whole() {
+        use std::io::Read as _;
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut events = Events::to(Some(ours));
+        let long = "x".repeat(1 << 20);
+        events.send(&serde_json::json!({"event": "last", "text": long}));
+        assert!(
+            events.sent > 0 && !events.waiting.is_empty(),
+            "it was to stop in the middle"
+        );
+        let caller = std::thread::spawn(move || {
+            let mut text = String::new();
+            theirs.read_to_string(&mut text).unwrap();
+            text
+        });
+        drop(events);
+        let text = caller.join().unwrap();
+        assert!(text.ends_with("\n") && text.len() > 1 << 20, "{} bytes", text.len());
     }
 }

@@ -284,8 +284,8 @@ impl App {
                     if store.finish(left, &self.nav.marks, &self.nav.changed).is_err() {
                         self.say(Tone::Error, "Cannot save local history");
                     }
-                    self.media.time = None;
                 }
+                self.media.time = None;
                 match reason {
                     EndReason::Error(e) | EndReason::NotOpened(e) => {
                         let refused = self.refused.take();
@@ -346,11 +346,11 @@ impl App {
                 let refused_seek = ["Cannot seek in this stream", "--force-seekable"];
                 let failed = ["] error: ", "] fatal: "].iter().any(|level| line.contains(level));
                 if failed && !refused_seek.iter().any(|s| line.contains(s)) {
-                    self.last_error = Some(crate::text::redact(&line));
+                    self.last_error = Some(crate::text::safe(&line));
                 }
                 let broken = |from: &str| line.strip_prefix(from).filter(|_| opening::network(&self.media.path));
                 if let Some(why) = broken("[curl] error: ").or_else(|| broken("[ffmpeg] error: ")) {
-                    self.torn = Some(crate::text::redact(why));
+                    self.torn = Some(crate::text::safe(why));
                 }
                 false
             }
@@ -374,6 +374,10 @@ impl App {
             self.ui.prompt = None;
         }
         self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
+        for menu in self.ui.menus.iter_mut().filter(|m| m.kind == MenuKind::Tracks) {
+            (menu.cursor, menu.scroll) = (0, 0);
+        }
+        self.later = None;
         self.ui.kept_filter = None;
         self.ui.prompt_target = None;
         self.ui.choices = None;
@@ -508,7 +512,7 @@ impl App {
         };
         self.ui.asked.remove(property);
         if !done {
-            return;
+            return self.ask_again();
         }
         let slot = match property {
             "sub-delay" => return self.media.sub_delay = v,
@@ -530,6 +534,7 @@ impl App {
         if slot != Slot::Audio {
             self.read_clip_lines();
             self.clip_reads();
+            self.ask_again();
         }
     }
 

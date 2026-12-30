@@ -362,7 +362,8 @@ fn begin(part: &Path) -> Result<fs::File, String> {
 fn place(part: &Path, file: &Path, over: bool) -> std::io::Result<()> {
     if over {
         if let Some(old) = fs::symlink_metadata(file).ok().filter(|old| old.is_file()) {
-            fs::set_permissions(part, old.permissions())?;
+            // Not every file system has them.
+            let _ = fs::set_permissions(part, old.permissions());
         }
         return fs::rename(part, file);
     }
@@ -372,7 +373,11 @@ fn place(part: &Path, file: &Path, over: bool) -> std::io::Result<()> {
         return Ok(());
     }
     match fs::hard_link(part, file) {
-        Ok(()) => fs::remove_file(part),
+        // The file is there, whatever becomes of the other name.
+        Ok(()) => {
+            let _ = fs::remove_file(part);
+            Ok(())
+        }
         Err(e) if e.kind() == ErrorKind::AlreadyExists || fs::symlink_metadata(file).is_ok() => {
             Err(ErrorKind::AlreadyExists.into())
         }
@@ -394,10 +399,13 @@ fn claimed(part: &Path, file: &Path) -> std::io::Result<()> {
         out.metadata()
             .is_ok_and(|m| (m.dev(), m.ino()) == (other.dev(), other.ino()))
     };
-    if filled.is_err() && fs::symlink_metadata(file).is_ok_and(own) {
+    let own = fs::symlink_metadata(file).is_ok_and(own);
+    // Some file systems let nobody remove an open file.
+    drop(out);
+    if filled.is_err() && own {
         let _ = fs::remove_file(file);
     }
-    filled.and_then(|()| fs::remove_file(part))
+    filled.map(|()| drop(fs::remove_file(part)))
 }
 
 /// Rename unless there is a file of that name. False where the file system has

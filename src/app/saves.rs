@@ -177,6 +177,7 @@ impl App {
     /// Asked to leave with something still on its way.
     pub(super) fn wait_for_files(&mut self) {
         if self.leaving.is_none() {
+            self.play_clip(false);
             self.leaving = Some(self.paused());
             self.set_prop("pause", "yes".into());
             self.say_saving();
@@ -204,7 +205,12 @@ impl App {
             (self.quality_pick, self.episode_pick) = (None, None);
             self.set_prop("pause", if paused { "yes" } else { "no" }.into());
             self.reveal();
-            self.say_saving();
+            // Its keys have the row in the clip view, with the badge beside them.
+            if self.ui.clip.is_some() {
+                self.ui.message = None;
+            } else {
+                self.say_saving();
+            }
         }
     }
 

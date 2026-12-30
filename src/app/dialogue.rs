@@ -26,6 +26,10 @@ impl App {
             self.say(Tone::Info, "Waiting for media");
             return;
         }
+        if self.asked(then.slot().property()).is_some() {
+            self.later = Some(then);
+            return;
+        }
         let Some(source) = Source::of(&self.engine, then.slot()) else {
             let none = self.offered(Slot::Subtitles).next().is_none();
             let nothing = match self.chosen(Slot::Subtitles) {
@@ -143,7 +147,21 @@ impl App {
                 return;
             }
         };
-        self.replay_from(slot, lines, self.cue_time());
+        let now = self.cue_time();
+        if self.asked(slot.property()).is_some() {
+            self.later = Some(Then::Replay { slot, lines, now });
+            return;
+        }
+        self.replay_from(slot, lines, now);
+    }
+
+    /// mpv has answered for a track: what was asked of its lines meanwhile.
+    pub(super) fn ask_again(&mut self) {
+        match self.later.take() {
+            Some(Then::Replay { slot, lines, now }) => self.replay_from(slot, lines, now),
+            Some(then) => self.dialogue(then),
+            None => {}
+        }
     }
 
     /// `now` is when somebody asked, in the track's own clock.

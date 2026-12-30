@@ -299,24 +299,13 @@ pub fn redact(text: &str) -> String {
                     scheme_of(&rest[..inner - 3])
                 };
                 let behind = named && near && behind_domain(above, head) && rest[inner + head.len()..end].contains(':');
-                if password || number || split || behind || name() {
+                // A password that begins like a port and a path, with one space.
+                let through = named && path && near && last.contains(':');
+                if password || number || split || behind || through || name() {
                     end = ends(at);
                     break;
                 }
             }
-        }
-        // No host has such a port, so this is a password whose `@` is not there:
-        // written in another way, or cut off.
-        let host = &rest[..rest[..end].find(['/', '?', '#']).unwrap_or(end)];
-        // For yt-dlp a colon stands before the words to look for.
-        if scheme != "ytdl"
-            && crate::opening::network(&format!("{scheme}://"))
-            && !rest[..end].contains('@')
-            && beside(host).is_some_and(|beside| !port_and_more(beside))
-        {
-            out.push('…');
-            rest = &rest[end..];
-            continue;
         }
         redact_address(&rest[..end], &mut out);
         rest = &rest[end..];
@@ -430,11 +419,15 @@ fn login(word: &str) -> Option<(usize, usize)> {
         let after = &word[skip + at + 1..];
         if broken {
             // The first may be that of a scheme.
-            let scheme = after.starts_with(['/', '\\']) && scheme_of(&word[..skip + at]).len() == skip + at;
+            let name = &word[..skip + at];
+            let known = hosted(name) || name.eq_ignore_ascii_case("file") || !word.contains('@');
+            let scheme = known && after.starts_with(['/', '\\']) && scheme_of(name).len() == name.len();
             return (!scheme).then_some(skip + at);
         }
         let after = after.trim_start_matches(|c: char| c.is_ascii_digit());
-        let port = after.is_empty() || after.starts_with('/') || scheme.is_some() && after.starts_with(['?', '#']);
+        let port = after.is_empty()
+            || after.starts_with('/') && !after.contains('@')
+            || scheme.is_some() && after.starts_with(['?', '#']);
         (!port).then_some(skip + at)
     };
     let colon = word[skip..].match_indices(':').find_map(beside).or_else(|| {
@@ -492,6 +485,23 @@ fn disguised(word: &str) -> std::borrow::Cow<'_, str> {
 
 fn port(text: &str) -> bool {
     text.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Whether a host follows the scheme. For yt-dlp a colon stands before the words
+/// to look for.
+fn hosted(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("tls") || scheme != "ytdl" && crate::opening::network(&format!("{scheme}://"))
+}
+
+/// A host without what closes the sentence around it.
+fn whole_host(host: &str) -> &str {
+    let host = host.trim_end_matches([':', '.', ',', ';', ')', '\'', '"', '…']);
+    // The bracket may be the one of IPv6.
+    if host.contains('[') {
+        host
+    } else {
+        host.trim_end_matches(']')
+    }
 }
 
 /// Whether the user may stand behind the first slash, as in `smb://DOMAIN/me:`.
@@ -567,7 +577,17 @@ fn redact_address(address: &str, out: &mut String) {
         }
         // A user behind a domain, whose password may hold anything. The path of a
         // server may hold a colon and an `@` as well.
-        let windows = behind_domain(scheme_of(out.strip_suffix("://").unwrap_or_default()), head);
+        // No host has such a port, so this is a password whose `@` is not there:
+        // written in another way, or cut off.
+        let scheme_here = scheme_of(out.strip_suffix("://").unwrap_or_default());
+        if hosted(scheme_here)
+            && user(from) == address.len()
+            && beside(whole_host(&head[..cut])).is_some_and(|beside| !port_and_more(beside))
+        {
+            out.push('…');
+            return;
+        }
+        let windows = behind_domain(scheme_here, head);
         // The slash may be the one of another address, which has its turn.
         let another_one = scheme_after(from) < slash;
         let next = scheme_after(slash).min(address.len());
@@ -673,20 +693,24 @@ pub fn unescape(s: &str) -> String {
 /// A short name for an address: the file when it names one, else the host.
 pub fn address_name(address: &str) -> String {
     let Some((scheme, rest)) = address.split_once("://") else {
-        return clean(address.rsplit('/').next().unwrap_or(address));
+        // A path on this machine may hold anything. The rest was mistyped.
+        let path = address.starts_with(['/', '.', '~']);
+        let address = if path { clean(address) } else { safe(address) };
+        return address.rsplit('/').next().unwrap_or(&address).to_owned();
     };
     if scheme == "file" {
         return clean(&unescape(rest.rsplit('/').next().unwrap_or(rest)));
     }
-    let mut shown = String::new();
+    let mut shown = format!("{scheme}://");
     redact_address(rest, &mut shown);
+    let shown = &shown[scheme.len() + 3..];
     // Where host and password cannot be told apart, what follows both can.
     let after = rest.rsplit('@').next().unwrap_or(rest);
     let query = rest[..rest.len() - after.len()].contains(['?', '#']);
     let after = &after[..after.find(['?', '#']).unwrap_or(after.len())];
     let rest = match shown.strip_suffix('…') {
         Some(known) if !known.ends_with('?') => after.find('/').filter(|_| !query).map_or("", |at| &after[at..]),
-        _ => &shown,
+        _ => shown,
     };
     let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -727,10 +751,7 @@ pub fn media_name(title: &str, path: &str) -> String {
         return safe(title);
     }
     // A list may give a file the address it came from as its title.
-    if title.contains("://") {
-        return safe(title);
-    }
-    clean(title)
+    safe(title)
 }
 
 /// Append a diagnostic line to `$KINETTY_TRACE` when it is set.
@@ -956,6 +977,27 @@ mod tests {
     }
 
     #[test]
+    fn a_mistyped_address_has_no_name_with_a_secret() {
+        for address in [
+            "http:/me:ZZ@cam.example",
+            "http:/cdn.example/a.mkv?token=ZZ",
+            "me:ZZ@cam.example",
+        ] {
+            assert!(!address_name(address).contains("ZZ"), "{}", address_name(address));
+        }
+        for title in [
+            "http:\u{200b}//me:ZZ@host/v",
+            "me:ZZ@host/v",
+            "https%3A%2F%2Fme%3AZZ%40host/v",
+        ] {
+            let name = media_name(title, "/films/a.mkv");
+            assert!(!name.contains("ZZ"), "{title} shows as {name}");
+        }
+        assert_eq!(address_name("/films/Show:Pilot@home.mkv"), "Show:Pilot@home.mkv");
+        assert_eq!(address_name("Show:Pilot@home.mkv"), "Show:Pilot@home.mkv");
+    }
+
+    #[test]
     fn a_name_is_cut_between_letters() {
         for (address, name) in [
             ("http://127.0.0.1:8000/@me?title=日本", "Stream"),
@@ -973,6 +1015,16 @@ mod tests {
     fn a_password_somebody_mistyped_does_not_show() {
         for address in [
             "http:/me:ZZ @host/film.mkv",
+            "http://proxy/https://me:ZZ%40host/film.mkv",
+            "http://proxy/https://me:ZZ",
+            "edl://https://me:ZZ%40host/film.mkv",
+            "tls://me:ZZ",
+            "https%3A%2F%2Fme%3AZZ%2540host%2Fv",
+            "https://proxy/https%3A%2F%2Fme%3AZZ",
+            "https://me:123/ZZ ZZ@host/file",
+            "'https://me:123/ZZ', ZZ@host/file'",
+            "me:1234/ZZ@cam.example/film.mkv",
+            "me:/ZZ@cam.example/film.mkv",
             "http:\\me:ZZ@host",
             "me:ZZ@10.0.0.1",
             "me:ZZ@cam.example:554",

@@ -34,6 +34,14 @@ fn prompt_spans(ed: &crate::command::Editor, cols: usize, ascii: bool, searching
     ]
 }
 
+impl Note {
+    /// The words, or the few of them, cut where even those have no room.
+    pub(super) fn fit(&self, room: usize, ascii: bool) -> String {
+        let short = self.short.as_ref().filter(|_| width(&self.text) > room);
+        fit(short.unwrap_or(&self.text), room, ascii)
+    }
+}
+
 pub(super) fn status_note(app: &App, g: &Glyph) -> Option<Note> {
     use crate::navigation::Prefix;
     if let Some(prefix) = &app.nav.prefix {
@@ -230,15 +238,11 @@ pub(super) fn layout_foot(app: &App, l: &mut Layout, c: Place, t: f64, note: Opt
             right.pop();
         }
         let whole = whole.saturating_sub(wide(&right));
-        let text = match note.short {
-            Some(short) if width(&note.text) > whole => short,
-            _ => note.text,
-        };
         push(
             &mut l.items,
             c.x,
             y,
-            vec![(fit(&text, whole, g.ell), note.role)],
+            vec![(note.fit(whole, g.ell), note.role)],
             None,
             true,
         );
@@ -477,10 +481,13 @@ pub(super) fn layout_one_row(app: &App, l: &mut Layout, visible: bool, t: f64, n
             put(text, role, hit);
         }
     }
-    let (text, role) = note.map_or_else(|| (app.display_title(), Role::Muted), |note| (note.text, note.role));
     let room = usize::from(end.saturating_sub(x));
     if room >= 6 {
-        push(&mut l.items, x, y, vec![(fit(&text, room, g.ell), role)], None, true);
+        let (text, role) = match note {
+            Some(note) => (note.fit(room, g.ell), note.role),
+            None => (fit(&app.display_title(), room, g.ell), Role::Muted),
+        };
+        push(&mut l.items, x, y, vec![(text, role)], None, true);
     }
 }
 

@@ -274,6 +274,13 @@ fn a_clip_on_its_way_stays_in_sight_until_it_is_cancelled() {
     foot(&t, "a message in the clip view", &|r| {
         r.contains("Copy requested") && r.contains("saving ")
     });
+    // Who stays after all has the keys of the view again.
+    t.send(b"q");
+    foot(&t, "the question", &|r| r.contains("Esc stays"));
+    t.send(b"\x1b[27u");
+    foot(&t, "the keys again", &|r| {
+        r.contains("Esc back") && r.contains("saving ")
+    });
     t.escape();
     // And beside a precise seek, and a message in a narrow window.
     t.send(b"p");
