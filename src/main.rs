@@ -9,6 +9,8 @@ mod config;
 mod cues;
 mod dialogue;
 mod engine;
+#[cfg(test)]
+mod fuzz;
 mod gl;
 mod input;
 mod inspector;

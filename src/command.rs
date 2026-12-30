@@ -700,4 +700,52 @@ mod tests {
         e.complete(&Aliases::new());
         assert_eq!(e.text, "sub");
     }
+
+    #[test]
+    fn made_up_commands_hold_numbers_the_player_can_use() {
+        let seeds = [
+            "seek +1:30",
+            "speed 1.25x",
+            "set volume=80",
+            "sub-delay -0.5",
+            "50%",
+            "ch 3",
+            "w! a b.png",
+            "sub en",
+            "2x",
+        ];
+        let words = [
+            "seek ",
+            "speed ",
+            "vol ",
+            "ch ",
+            "sub2 ",
+            "set ",
+            "=",
+            "+",
+            "-",
+            "%",
+            "x",
+            "!",
+            ":",
+            ".",
+            "1e999",
+            "NaN",
+            "inf",
+            "999999999999999999999",
+            "é",
+        ];
+        crate::fuzz::written(8000, &seeds, &words, |line, _| {
+            let numbers = match parse(line) {
+                Ok(Command::Seek(SeekTarget::Relative(v) | SeekTarget::Absolute(v) | SeekTarget::Percent(v))) => v,
+                Ok(Command::Speed(a) | Command::Volume(a) | Command::SubDelay(a)) => a.apply(1.0),
+                Ok(Command::Chapter(ChapterPick::Number(n))) => {
+                    assert!(n > 0);
+                    return;
+                }
+                _ => return,
+            };
+            assert!(numbers.is_finite(), "{line:?} gives {numbers}");
+        });
+    }
 }

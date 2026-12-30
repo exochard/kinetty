@@ -1094,4 +1094,64 @@ mod tests {
             .collect();
         assert_eq!(next, [key(KeyCode::Esc, KeyModifiers::NONE)]);
     }
+
+    /// The text of every paste, and the keys beside them.
+    fn pasted(inputs: &[Input]) -> (String, Vec<&Input>) {
+        let text = inputs.iter().filter_map(|input| match input {
+            Input::Event(Event::Paste(text)) => Some(text.as_str()),
+            _ => None,
+        });
+        let rest = |i: &&Input| !matches!(i, Input::Event(Event::Paste(_)) | Input::Pasted);
+        (text.collect(), inputs.iter().filter(rest).collect())
+    }
+
+    fn whole_paste(input: &[u8]) -> Vec<Input> {
+        let (mut decoder, mut out) = (Decoder::default(), Vec::new());
+        decoder.feed(input, &mut out);
+        for _ in 0..3 {
+            decoder.give_up(&mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn made_up_input_reads_the_same_in_any_pieces_and_a_paste_is_no_key() {
+        let seeds: [&[u8]; 6] = [
+            b"abc \x1b[A\x1b[1;5C\x1bOP",
+            b"\x1b[200~two words\n\x1b[201~q",
+            b"\x1b[<35;60;39M\x1b[<0;1;1m",
+            b"\x1b_Gi=3000001;OK\x1b\\j",
+            "ä漢 é".as_bytes(),
+            b"\x1b[27;5;99~\x1b[97;5u",
+        ];
+        let words: [&[u8]; 9] = [
+            PASTE,
+            PASTED,
+            b"\x1b",
+            b"\x1b[",
+            b"\x1b[<",
+            b"\x1b_G",
+            b";OK\x1b\\",
+            b"\r",
+            b"9999999999",
+        ];
+        crate::fuzz::grown(6000, &seeds, &words, |input, dice| {
+            // Ctrl-C gets through whatever has begun, so there the pieces count.
+            let input: Vec<u8> = input.iter().copied().filter(|b| *b != 3).collect();
+            let (mut decoder, mut out) = (Decoder::default(), Vec::new());
+            for piece in dice.pieces(&input) {
+                decoder.feed(piece, &mut out);
+            }
+            // Whatever has begun is given up in the end.
+            for _ in 0..3 {
+                decoder.give_up(&mut out);
+            }
+            assert!(
+                decoder.held.is_empty(),
+                "{:?} is held",
+                decoder.held.escape_ascii().to_string()
+            );
+            assert_eq!(pasted(&out), pasted(&whole_paste(&input)));
+        });
+    }
 }

@@ -1261,4 +1261,48 @@ mod tests {
         assert!(rules.again(&mpv, "/the/film/before.mkv").is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn no_spelling_of_an_address_hides_that_it_waits() {
+        let seeds = [
+            "srt://cdn.x:9000?latency=9",
+            "tcp://1.2.3.4:80",
+            "rtmp://cdn.x/live?a=b#c",
+            "SRT://[::1]:1",
+        ];
+        let words = [
+            "?",
+            "&",
+            "#",
+            ";",
+            "=",
+            "%",
+            "%3d",
+            "://",
+            "@",
+            "mode=caller",
+            "listen",
+            " ",
+        ];
+        crate::fuzz::written(4000, &seeds, &words, |address, dice| {
+            let _ = openable(address);
+            if !is(address, &["srt", "tcp", "rtmp"]) {
+                return;
+            }
+            // The word is spelt in one of the ways a library reads.
+            let mut word = dice
+                .pick(&["listen", "listen=1", "mode=listener", "mode=rendezvous"])
+                .to_owned();
+            let at = dice.below(word.find('=').unwrap_or(word.len()));
+            let letter = word.as_bytes()[at];
+            let spelt = [
+                format!("%{letter:02x}"),
+                format!("%25{letter:02X}"),
+                (letter as char).to_uppercase().collect(),
+            ];
+            word.replace_range(at..=at, &spelt[dice.below(3)]);
+            let address = format!("{address}{}{word}", dice.pick(&["?", "&", "#", ";"]));
+            assert!(waits(&address) && !openable(&address), "{address}");
+        });
+    }
 }

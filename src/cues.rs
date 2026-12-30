@@ -546,4 +546,48 @@ mod tests {
         assert_eq!(t.back(6.0, 1, f64::MIN), Some(4.0));
         assert_eq!(t.find("CLOSED"), [0, 2]);
     }
+
+    #[test]
+    fn made_up_captions_have_rows_in_order_with_words_in_them() {
+        let seeds = [
+            "1\n00:00:03,000 --> 00:00:08,000\nMeet me <i>there</i>\n\n2\n00:00:08,250 --> 00:00:10,000\nIf 2 < 3\n",
+            "WEBVTT\n\nNOTE x\n\n00:01.000 --> 00:02.500 line:0\n<v Ann>Hello &amp; bye\n",
+            "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(1,2)}One\\NTwo\nDialogue: 0,0:00:01.50,0:00:09.00,D,,0,0,0,,Three",
+        ];
+        let words = [
+            "-->",
+            "\n\n",
+            "{",
+            "}",
+            "<",
+            ">",
+            "&",
+            "\\N",
+            "Dialogue:",
+            ",",
+            "99:99:99",
+            "-1",
+            "1e308",
+            "NaN",
+            "\x1b[2J",
+            "\u{202e}",
+        ];
+        crate::fuzz::written(4000, &seeds, &words, |text, dice| {
+            let t = Transcript::parse(text);
+            for cue in &t.cues {
+                assert!(
+                    cue.start.is_finite() && cue.end.is_finite() && cue.start < cue.end,
+                    "{cue:?}"
+                );
+                assert!(!cue.text.is_empty() && !cue.text.contains(char::is_control), "{cue:?}");
+            }
+            assert!(t.cues.is_sorted_by(|a, b| a.start <= b.start));
+            let now = dice.below(12_000) as f64 / 1000.0;
+            assert!(t.spoken(now).iter().all(|c| c.start <= now && now < c.end));
+            assert!(
+                t.back(now, 1 + dice.below(3), f64::MIN)
+                    .is_none_or(|start| start <= now)
+            );
+        });
+    }
 }

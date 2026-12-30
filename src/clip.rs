@@ -849,4 +849,26 @@ mod tests {
         assert_eq!((pictures.ends[0].as_deref(), pictures.news[0]), (Some(&[3][..]), 2));
         assert!(pictures.take(0, 3.0, large, vec![5]));
     }
+
+    #[test]
+    fn made_up_indexes_give_a_length_or_none() {
+        let sized = |name: &[u8], body: &[u8]| [&(body.len() as u32 + 8).to_be_bytes(), name, body].concat();
+        let mut times = [0; 24];
+        times[14..16].copy_from_slice(&1000u16.to_be_bytes());
+        times[22..24].copy_from_slice(&2500u16.to_be_bytes());
+        let track = sized(b"trak", &sized(b"tkhd", &times));
+        let index = sized(b"moov", &[sized(b"mvhd", &times), track].concat());
+        let film = [sized(b"ftyp", b"isom"), sized(b"mdat", &[0; 9]), index].concat();
+        let file = std::env::temp_dir().join(format!("kinetty-index-{}.mp4", std::process::id()));
+        let words: [&[u8]; 6] = [&[0; 4], &[0, 0, 0, 1], &[0xff; 8], b"moov", b"trak", &[1]];
+        crate::fuzz::grown(1500, &[&film], &words, |bytes, _| {
+            std::fs::write(&file, bytes).unwrap();
+            let length = playing_time(&file).unwrap();
+            assert!(length.is_none_or(|s| s.is_finite() && s >= 0.0), "{length:?}");
+            if bytes == film {
+                assert_eq!(length, Some(2.5));
+            }
+        });
+        std::fs::remove_file(file).unwrap();
+    }
 }
