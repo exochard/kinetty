@@ -150,12 +150,13 @@ impl Layout {
     pub fn hit(&self, col: u16, row: u16) -> Option<Hit> {
         let beside = self.bar.is_some_and(|bar| bar.y != row);
         let words = |i: &&Item| beside && i.panel && !i.spans.is_empty();
+        let panel = self.menu.is_some_and(|menu| menu.contains((col, row).into()));
         self.items
             .iter()
             .rev()
             .filter(|i| i.hit.is_some() || words(i))
             .find(|i| i.rect.contains((col, row).into()))
-            .map(|i| i.hit.clone().unwrap_or(Hit::Video))
+            .map(|i| i.hit.clone().unwrap_or(if panel { Hit::Panel } else { Hit::Video }))
             .or_else(|| {
                 let v = self.video_cells?;
                 (col >= v.x && col < v.x + v.width && row >= v.y && row < v.y + v.height).then_some(Hit::Video)
@@ -530,16 +531,19 @@ fn layout_clip(app: &App, clip: &crate::clip::Clip, l: &mut Layout, aspect: f64,
         (pw, ph) = ((f64::from(most) * aspect).round() as u32, most);
     }
     // Whole cells across, so that text and pictures share their left edges.
-    let wide = (pw.div_ceil(cw) as u16).min(half).max(ends_wide());
+    // An end the clip plays over runs through the times between the two.
+    let times = clip.ends.map(|time| crate::timeline::timestamp(time).len());
+    let (named, least, gap) = clip_heads(times[0].max(times[1]), cols);
+    let wide = (pw.div_ceil(cw) as u16).min(half).max(least);
     let picture = ph.div_ceil(ch) as u16;
     let top = (rows - (text + picture + strip).min(rows)) / 2;
-    let left = (cols - (2 * wide + 3).min(cols)) / 2;
+    let left = (cols - (2 * wide + gap).min(cols)) / 2;
     let x = (cols - w) / 2;
     let mut place = ClipPlace::default();
     let under = top + 1 + air;
     let delay = app.subtitle_delay();
     for end in 0..2 {
-        let at = left + end as u16 * (wide + 3);
+        let at = left + end as u16 * (wide + gap);
         let chosen = clip.end == end;
         let (name, time) = match chosen {
             true => (Role::Title, Role::Heading),
@@ -549,7 +553,8 @@ fn layout_clip(app: &App, clip: &crate::clip::Clip, l: &mut Layout, aspect: f64,
         let running = app.media.time.filter(|_| clip.playing && chosen);
         let title = if running.is_some() { "Play" } else { ENDS[end] };
         let shown = running.map_or(clip.ends[end], |now| now.clamp(clip.ends[0], clip.ends[1]));
-        let mut head = vec![(format!("{title}  "), name), (crate::timeline::timestamp(shown), time)];
+        let title = if named { format!("{title}  ") } else { String::new() };
+        let mut head = vec![(title, name), (crate::timeline::timestamp(shown), time)];
         head.insert(0, (if chosen { g.edge } else { " " }.into(), Role::Accent));
         head.insert(1, (" ".into(), Role::Text));
         push(&mut l.items, at, top, head, Some(Hit::ClipEnd(end)), true);
@@ -633,9 +638,16 @@ fn layout_clip(app: &App, clip: &crate::clip::Clip, l: &mut Layout, aspect: f64,
     l.clip = Some(place);
 }
 
-/// The least a picture's column is wide: its name and time.
-fn ends_wide() -> u16 {
-    18
+/// How the times over the two pictures of a clip fit side by side, `time` of
+/// them wide: whether each has its name, the least width of a column, and the
+/// gap between the two.
+fn clip_heads(time: usize, cols: u16) -> (bool, u16, u16) {
+    let bare = 2 + time as u16;
+    let named = (bare + "Start  ".len() as u16).max(18);
+    match 2 * named + 3 <= cols {
+        true => (true, named, 3),
+        false => (false, bare, 3),
+    }
 }
 
 /// Under the line: the times of both ends with the length between them, and
@@ -732,7 +744,7 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
     let mut facts: Spans = Vec::new();
     if let Some(track) = chosen {
         let name = if clip.captions {
-            short_lang(track.id, &track.lang, &track.title)
+            short_lang(track.id, &track.lang, &track.title, g.ell)
         } else {
             "off".into()
         };
@@ -746,7 +758,7 @@ fn layout_clip_foot(app: &App, clip: &crate::clip::Clip, l: &mut Layout, r: Rect
     // The name it gets by itself is told when it is saved.
     let named = !clip.typed.0.is_empty() && room >= used + 16;
     if let Some(file) = app.clip_file().ok().filter(|_| named) {
-        let name = crate::save::shown(&file, room - used);
+        let name = crate::save::shown(&file, room - used, g.ell);
         facts.push((format!("   {name}"), Role::Muted));
     }
     let wide = facts.iter().map(|(text, _)| width(text) as u16).sum::<u16>();
@@ -1088,7 +1100,7 @@ fn layout_plate(app: &App, l: &mut Layout, columns: Rect, c: Place, g: &Glyph) {
     let tracks = Some(Hit::Button(ActionId::Tracks));
     let name = |slot| {
         let track = app.media.track(slot)?;
-        Some(short_lang(track.id, &track.lang, &track.title))
+        Some(short_lang(track.id, &track.lang, &track.title, g.ell))
     };
     let mut facts: Vec<(&str, String)> = Vec::new();
     let mut audio = app.media.tracks.iter().filter(|t| t.kind == TrackKind::Audio);
@@ -1115,7 +1127,7 @@ fn layout_plate(app: &App, l: &mut Layout, columns: Rect, c: Place, g: &Glyph) {
             .iter()
             .map(|(what, which)| what.len() + 1 + width(which) + 2)
             .sum::<usize>()
-            + usize::from(!facts.is_empty()) * 3
+            + usize::from(!facts.is_empty()) * (width(&dot) + 2)
     };
     let whole = usize::from(c.w);
     // The name keeps enough of itself to be known by.
@@ -1327,12 +1339,12 @@ fn layout_timeline(app: &App, l: &mut Layout, c: Place, columns: Rect, t: f64, g
     });
 }
 
-fn short_lang(id: i64, lang: &str, title: &str) -> String {
+fn short_lang(id: i64, lang: &str, title: &str, ascii: bool) -> String {
     let lang = crate::text::language(lang);
     if !lang.is_empty() {
         crate::text::clean(lang)
     } else if !title.is_empty() {
-        fit(&crate::text::clean(title), 10, false)
+        fit(&crate::text::clean(title), 10, ascii)
     } else {
         format!("#{id}")
     }
@@ -1904,57 +1916,80 @@ fn key_columns(rows: &[Row]) -> Vec<usize> {
         .collect()
 }
 
-/// A line of dialogue with what the search found in it marked.
-fn found_spans(text: &str, query: &str, role: Role) -> Spans {
+/// The lines a text was wrapped into, with what the search found in it marked,
+/// also where a line ends in the middle of that. Letters are marked whole.
+fn found_spans(text: &str, lines: &[String], query: &str, role: Role) -> Vec<Spans> {
     let mark = if matches!(role, Role::Row | Role::RowAccent) {
         Role::RowMatch
     } else {
         Role::Match
     };
-    let same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
-    let query: Vec<char> = query.chars().collect();
-    let chars: Vec<char> = text.chars().collect();
-    let mut spans: Spans = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let end = i + query.len();
-        let hit =
-            !query.is_empty() && end <= chars.len() && chars[i..end].iter().zip(&query).all(|(a, b)| same(*a, *b));
-        let (piece, role) = if hit {
-            (&chars[i..end], mark)
+    let small = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<Vec<_>>();
+    let letters_of: Vec<&str> = letters(text).map(|(letter, _)| letter).collect();
+    // Every small letter with the place of the one it belongs to.
+    let whole: Vec<(char, usize)> = letters_of
+        .iter()
+        .enumerate()
+        .flat_map(|(i, letter)| small(letter).into_iter().map(move |c| (c, i)))
+        .collect();
+    let query = small(query);
+    let mut found = vec![false; letters_of.len()];
+    let mut at = 0;
+    while !query.is_empty() && at + query.len() <= whole.len() {
+        let part = &whole[at..at + query.len()];
+        if part.iter().map(|(c, _)| c).eq(&query) {
+            part.iter().for_each(|(_, i)| found[*i] = true);
+            at += query.len();
         } else {
-            (&chars[i..=i], role)
-        };
-        match spans.last_mut() {
-            Some(last) if last.1 == role => last.0.extend(piece),
-            _ => spans.push((piece.iter().collect(), role)),
+            at += 1;
         }
-        i += piece.len();
     }
-    spans
+    let mut next = 0;
+    let mut spans = |line: &String| {
+        let mut spans: Spans = Vec::new();
+        for (letter, _) in letters(line) {
+            // The space a line was broken at is in none.
+            while letters_of.get(next).is_some_and(|other| *other != letter) {
+                next += 1;
+            }
+            let role = if found.get(next) == Some(&true) { mark } else { role };
+            next += 1;
+            match spans.last_mut() {
+                Some(last) if last.1 == role => last.0.push_str(letter),
+                _ => spans.push((letter.to_owned(), role)),
+            }
+        }
+        spans
+    };
+    lines.iter().map(&mut spans).collect()
 }
 
 /// Break text into lines of at most `w` columns, between words where it can.
 fn wrap(text: &str, w: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
+    // Columns taken in the last one.
+    let mut used = 0;
     for word in text.split_whitespace() {
         let line = lines.last_mut().expect("starts with one line");
-        if !line.is_empty() && width(line) + 1 + width(word) <= w {
+        let wide = width(word);
+        if !line.is_empty() && used + 1 + wide <= w {
             line.push(' ');
             line.push_str(word);
+            used += 1 + wide;
             continue;
         }
         if !line.is_empty() {
             lines.push(String::new());
+            used = 0;
         }
         // Languages without spaces, and long words, break anywhere.
         for (letter, wide) in letters(word) {
-            let line = lines.last_mut().expect("starts with one line");
-            if width(line) + wide > w && !line.is_empty() {
-                lines.push(letter.into());
-            } else {
-                line.push_str(letter);
+            if used + wide > w && used > 0 {
+                lines.push(String::new());
+                used = 0;
             }
+            lines.last_mut().expect("starts with one line").push_str(letter);
+            used += wide;
         }
     }
     lines
@@ -2160,7 +2195,8 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, pane: Rect, b
             let Some(cue) = app.nav.cue(i) else { break };
             if let Some(chapter) = shown.chapter {
                 line += usize::from(line > 0);
-                if line >= body {
+                // Not without the first of its lines.
+                if line + 1 >= body {
                     break;
                 }
                 let role = if now.as_ref() == Some(&chapter) {
@@ -2186,14 +2222,15 @@ fn layout_menu(app: &App, menu: &crate::app::Menu, l: &mut Layout, pane: Rect, b
                 i if i == spoken => (" ", Role::Accent, Role::Accent),
                 _ => (" ", Role::Muted, Role::Text),
             };
-            for (n, text) in shown.lines.into_iter().enumerate() {
+            let marked = found_spans(&cue.text, &shown.lines, &app.nav.query, role);
+            for (n, (text, marked)) in shown.lines.iter().zip(marked).enumerate() {
                 if line >= body {
                     break;
                 }
                 let time = if n == 0 { at.as_str() } else { "" };
-                let pad = " ".repeat(text_w.saturating_sub(width(&text)));
+                let pad = " ".repeat(text_w.saturating_sub(width(text)));
                 let mut spans = vec![(format!("{edge}{time:>clock_w$}  "), time_role)];
-                spans.extend(found_spans(&text, &app.nav.query, role));
+                spans.extend(marked);
                 spans.push((format!("{pad} "), role));
                 let yy = y + line as u16;
                 push(&mut l.items, x, yy, spans, Some(Hit::MenuRow(i)), true);
@@ -2342,20 +2379,20 @@ fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {
     if nc {
         let plain = Style::default();
         return match role {
-            Role::Row | Role::RowAccent | Role::RowDanger | Role::RowSwatch(_) | Role::Mark => {
-                plain.add_modifier(Modifier::REVERSED)
-            }
+            Role::Row | Role::RowAccent | Role::RowSwatch(_) | Role::Mark => plain.add_modifier(Modifier::REVERSED),
             Role::RowMatch => plain.add_modifier(Modifier::REVERSED | Modifier::BOLD | Modifier::UNDERLINED),
             Role::Match => plain.add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             Role::Title
             | Role::Accent
             | Role::Warning
-            | Role::Danger
             | Role::Heading
             | Role::Head
             | Role::Chosen
             | Role::Line(Part::Played | Part::Loop)
             | Role::Tick(Part::Played | Part::Loop) => plain.add_modifier(Modifier::BOLD),
+            Role::Danger => plain.add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            Role::RowDanger => plain.add_modifier(Modifier::REVERSED | Modifier::UNDERLINED),
+            Role::Line(Part::Rest) => plain.add_modifier(Modifier::DIM),
             Role::Text | Role::Muted | Role::Edge | Role::Line(_) | Role::Tick(_) | Role::Swatch(_) => plain,
         };
     }
@@ -2531,7 +2568,9 @@ mod tests {
     #[test]
     fn what_a_search_found_is_marked_in_any_case() {
         let marked = |text: &str, query: &str| -> String {
-            let spans = found_spans(text, query, Role::Text).into_iter();
+            let spans = found_spans(text, &[text.to_owned()], query, Role::Text)
+                .remove(0)
+                .into_iter();
             spans
                 .map(|(t, role)| if role == Role::Match { format!("[{t}]") } else { t })
                 .collect()
@@ -2540,7 +2579,10 @@ mod tests {
         assert_eq!(marked("葬送のフリーレン", "フリー"), "葬送の[フリー]レン");
         assert_eq!(marked("tide", ""), "tide");
         assert_eq!(marked("ti", "tide"), "ti");
-        assert_eq!(found_spans("tide", "tide", Role::Row)[0].1, Role::RowMatch);
+        assert_eq!(
+            found_spans("tide", &["tide".into()], "tide", Role::Row)[0][0].1,
+            Role::RowMatch
+        );
     }
 
     #[test]
@@ -2605,5 +2647,91 @@ mod tests {
         assert_eq!(l.hit(3, 0), Some(Hit::Button(ActionId::Mute)));
         assert_eq!(l.hit(10, 0), Some(Hit::Panel));
         assert_eq!(l.hit(10, 3), None);
+    }
+
+    #[test]
+    fn a_click_on_the_words_of_a_panel_stays_in_the_panel() {
+        let pane = Rect::new(60, 0, 40, 30);
+        let mut l = Layout {
+            menu: Some(pane),
+            video_cells: Some(Rect::new(0, 0, 59, 30)),
+            bar: Some(Rect::new(0, 32, 100, 1)),
+            ..Layout::default()
+        };
+        l.items.push(Item {
+            hit: Some(Hit::Panel),
+            ..blank(pane)
+        });
+        push(&mut l.items, 61, 5, vec![("Seek".into(), Role::Text)], None, true);
+        push(
+            &mut l.items,
+            61,
+            6,
+            vec![("Volume".into(), Role::Text)],
+            Some(Hit::MenuRow(1)),
+            true,
+        );
+        push(&mut l.items, 10, 20, vec![("Film".into(), Role::Text)], None, true);
+        assert!(matches!(l.hit(62, 5), Some(Hit::Panel)));
+        assert!(matches!(l.hit(62, 6), Some(Hit::MenuRow(1))));
+        assert!(matches!(l.hit(62, 9), Some(Hit::Panel)));
+        assert!(matches!(l.hit(11, 20), Some(Hit::Video)));
+    }
+
+    #[test]
+    fn both_times_of_a_clip_fit_the_smallest_window() {
+        for time in ["0:10.000", "1:23:45.678", "10:23:45.678"] {
+            for cols in 40..60 {
+                let (named, least, gap) = clip_heads(time.len(), cols);
+                assert!(2 * least + gap <= cols, "{time} in {cols}");
+                let head = 2 + time.len() + if named { 7 } else { 0 };
+                assert!(head <= least.into(), "{time} in {cols}");
+            }
+        }
+        assert_eq!(clip_heads(8, 40), (true, 18, 3));
+    }
+
+    #[test]
+    fn without_colour_what_differs_still_looks_different() {
+        let p = crate::config::Theme::default().palette(None, None);
+        let look = |role| style(&p, true, role, false);
+        assert_ne!(look(Role::Line(Part::Buffered)), look(Role::Line(Part::Rest)));
+        for other in [Role::Accent, Role::Warning, Role::Text, Role::Match, Role::Row] {
+            assert_ne!(look(Role::Danger), look(other));
+        }
+        for other in [Role::Row, Role::RowMatch, Role::RowAccent] {
+            assert_ne!(look(Role::RowDanger), look(other));
+        }
+    }
+
+    #[test]
+    fn a_search_marks_whole_letters_and_goes_on_in_the_next_line() {
+        let marked = |text: &str, w: usize, query: &str| {
+            let lines = wrap(text, w);
+            let spans = found_spans(text, &lines, query, Role::Text);
+            for (line, spans) in lines.iter().zip(&spans) {
+                assert_eq!(*line, spans.iter().map(|(t, _)| t.as_str()).collect::<String>());
+            }
+            let found = spans.into_iter().flatten().filter(|(_, role)| *role == Role::Match);
+            found.map(|(t, _)| t).collect::<Vec<_>>()
+        };
+        assert_eq!(marked("The Quick brown fox", 9, "quick BROWN"), ["Quick", "brown"]);
+        assert_eq!(marked("cafe\u{301} noir", 20, "e"), ["e\u{301}"]);
+        assert_eq!(marked("cafe\u{301} noir", 20, "e\u{301} n"), ["e\u{301} n"]);
+        assert_eq!(marked("葬送のフリーレン", 6, "のフ"), ["の", "フ"]);
+        assert_eq!(marked("nothing", 20, ""), Vec::<String>::new());
+        assert_eq!(short_lang(1, "", "A long name of a track", true), "A long ...");
+    }
+
+    #[test]
+    fn long_lines_are_wrapped_in_no_time() {
+        let start = std::time::Instant::now();
+        let lines = wrap(&"é".repeat(300_000), 60);
+        assert_eq!(lines.len(), 5000);
+        assert_eq!(
+            wrap(&"a b ".repeat(50_000), 199_999),
+            [("a b ".repeat(50_000)).trim_end()]
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }

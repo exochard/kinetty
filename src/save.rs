@@ -49,8 +49,15 @@ impl Kind {
 
 /// The file to write. No name, or a folder, gets a name from the film and the
 /// times it shows. `over` allows a file that is already there.
-pub fn target(kind: Kind, typed: &str, film: &str, times: &[f64], over: bool, room: usize) -> Result<PathBuf, String> {
-    let shown = |path: &Path| shown(path, room);
+pub fn target(
+    kind: Kind,
+    typed: &str,
+    film: &str,
+    times: &[f64],
+    over: bool,
+    (room, ascii): (usize, bool),
+) -> Result<PathBuf, String> {
+    let shown = |path: &Path| shown(path, room, ascii);
     let path = match typed
         .strip_prefix('~')
         .filter(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -84,7 +91,7 @@ pub fn target(kind: Kind, typed: &str, film: &str, times: &[f64], over: bool, ro
 
 /// A file as every message names it: from the home folder on, without steps
 /// back. Of a way longer than `room` it has the end.
-pub fn shown(path: &Path, room: usize) -> String {
+pub fn shown(path: &Path, room: usize, ascii: bool) -> String {
     let whole = std::path::absolute(path).unwrap_or(path.into());
     let back = |p: &Path| p.components().any(|c| c == Component::ParentDir);
     let straight = || Some(whole.parent()?.canonicalize().ok()?.join(whole.file_name()?));
@@ -92,7 +99,7 @@ pub fn shown(path: &Path, room: usize) -> String {
         .filter(|p| back(p))
         .and_then(|_| straight())
         .unwrap_or(whole);
-    fit_end(&from_home(&whole), room, false)
+    fit_end(&from_home(&whole), room, ascii)
 }
 
 fn named(kind: Kind, path: PathBuf) -> Result<PathBuf, String> {
@@ -219,7 +226,7 @@ impl Saving {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let part = format!(".kinetty-{}-{}.part", std::process::id(), now.as_nanos());
         let part = file.with_file_name(part);
-        let whole = shown(&file, usize::MAX);
+        let whole = shown(&file, usize::MAX, false);
         let (order, done) = (Order::default(), Arc::new(AtomicBool::new(false)));
         let thread = {
             let (part, order, done) = (part.clone(), order.clone(), done.clone());
@@ -350,7 +357,7 @@ mod tests {
 
     #[test]
     fn a_picture_is_named_after_the_film_and_the_time() {
-        let to = |typed: &str| target(Kind::Picture, typed, "A/B: part 1", &[754.5], false, 40);
+        let to = |typed: &str| target(Kind::Picture, typed, "A/B: part 1", &[754.5], false, (40, false));
         assert_eq!(to(""), Ok("A-B: part 1-00.12.34.500.png".into()));
         assert_eq!(to("/tmp"), Ok("/tmp/A-B: part 1-00.12.34.500.png".into()));
         assert_eq!(to("kinetty-none"), Ok("kinetty-none.png".into()));
@@ -360,17 +367,17 @@ mod tests {
         assert_eq!(to("x.jpg"), Err("kinetty writes only PNG".into()));
         assert_eq!(to("/no/such/x"), Err("no folder /no/such".into()));
         assert_eq!(
-            target(Kind::Picture, "", &"é".repeat(300), &[0.0], false, 40)
+            target(Kind::Picture, "", &"é".repeat(300), &[0.0], false, (40, false))
                 .unwrap()
                 .as_os_str()
                 .len(),
             217
         );
         assert_eq!(
-            target(Kind::Picture, "", "...", &[0.0], false, 40),
+            target(Kind::Picture, "", "...", &[0.0], false, (40, false)),
             Ok("picture-00.00.00.000.png".into())
         );
-        let clip = |typed: &str| target(Kind::Clip, typed, "film", &[208.75, 214.417], false, 40);
+        let clip = |typed: &str| target(Kind::Clip, typed, "film", &[208.75, 214.417], false, (40, false));
         assert_eq!(clip(""), Ok("film-00.03.28.750-00.03.34.417.mp4".into()));
         assert_eq!(clip("kinetty-none"), Ok("kinetty-none.mp4".into()));
         assert_eq!(clip("x.webm"), Err("kinetty writes only MP4".into()));
@@ -378,10 +385,10 @@ mod tests {
 
     #[test]
     fn every_message_names_a_file_alike() {
-        assert_eq!(shown(Path::new("/usr/share/../lib/x.png"), 40), "/usr/lib/x.png");
-        assert_eq!(shown(Path::new("/tmp/x.png"), 40), "/tmp/x.png");
-        assert!(shown(Path::new("x.png"), 400).ends_with("/x.png"));
-        let long = shown(&Path::new("/tmp").join("folder/".repeat(9)).join("x.png"), 40);
+        assert_eq!(shown(Path::new("/usr/share/../lib/x.png"), 40, false), "/usr/lib/x.png");
+        assert_eq!(shown(Path::new("/tmp/x.png"), 40, false), "/tmp/x.png");
+        assert!(shown(Path::new("x.png"), 400, false).ends_with("/x.png"));
+        let long = shown(&Path::new("/tmp").join("folder/".repeat(9)).join("x.png"), 40, false);
         assert!(long.starts_with('…') && long.ends_with("/folder/x.png"), "{long}");
     }
 
@@ -469,27 +476,33 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         let typed = file.to_str().unwrap();
         assert!(
-            target(Kind::Picture, typed, "", &[0.0], false, 40)
+            target(Kind::Picture, typed, "", &[0.0], false, (40, false))
                 .unwrap_err()
                 .contains("w! replaces it")
         );
-        assert_eq!(target(Kind::Picture, typed, "", &[0.0], true, 40), Ok(file.clone()));
+        assert_eq!(
+            target(Kind::Picture, typed, "", &[0.0], true, (40, false)),
+            Ok(file.clone())
+        );
         std::fs::remove_file(&file).unwrap();
         // One that leads nowhere is there all the same.
         std::os::unix::fs::symlink("/no/such/picture", typed).unwrap();
         assert!(
-            target(Kind::Picture, typed, "", &[0.0], false, 40)
+            target(Kind::Picture, typed, "", &[0.0], false, (40, false))
                 .unwrap_err()
                 .contains("w! replaces it")
         );
-        assert_eq!(target(Kind::Picture, typed, "", &[0.0], true, 40), Ok(file.clone()));
+        assert_eq!(
+            target(Kind::Picture, typed, "", &[0.0], true, (40, false)),
+            Ok(file.clone())
+        );
         std::fs::remove_file(typed).unwrap();
-        assert!(target(Kind::Picture, "/dev/null.png/..", "", &[0.0], true, 40).is_err());
+        assert!(target(Kind::Picture, "/dev/null.png/..", "", &[0.0], true, (40, false)).is_err());
         // Nor does one with the name of a picture lead into another folder.
         std::os::unix::fs::symlink("/tmp", typed).unwrap();
         for over in [false, true] {
             assert!(
-                target(Kind::Picture, typed, "film", &[0.0], over, 40)
+                target(Kind::Picture, typed, "film", &[0.0], over, (40, false))
                     .unwrap_err()
                     .contains("leads to a folder")
             );

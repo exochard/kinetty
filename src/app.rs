@@ -2532,7 +2532,11 @@ impl App {
         let file = Some(&self.media.path).filter(|p| **p != "-" && !p.contains("://"));
         let stem = file.and_then(|p| Some(crate::text::to_path(p).file_stem()?.to_string_lossy().into_owned()));
         let film = self.ctx.title.clone().or(stem).unwrap_or_else(|| self.display_title());
-        crate::save::target(kind, typed, &film, times, over, self.path_room())
+        crate::save::target(kind, typed, &film, times, over, (self.path_room(), self.ascii()))
+    }
+
+    fn ascii(&self) -> bool {
+        self.settings.ui.glyphs == config::Glyphs::Ascii
     }
 
     /// How much of a path a message shows: there are words beside it.
@@ -2543,7 +2547,7 @@ impl App {
     fn save_picture(&mut self, typed: &str, over: bool, renderer: &Renderer) -> Result<(), String> {
         let file = self.picture_file(typed, over)?;
         let shown = |v: Option<f64>| v.unwrap_or_default();
-        let name = crate::save::shown(&file, self.path_room());
+        let name = crate::save::shown(&file, self.path_room(), self.ascii());
         let (mut width, mut height) = render::still_size(shown(self.media.width), shown(self.media.height));
         if self.media.turned {
             std::mem::swap(&mut width, &mut height);
@@ -3102,7 +3106,10 @@ impl App {
             }
             Command::Write(name, over) => {
                 let file = self.picture_file(&name, over)?;
-                (format!("save {}", crate::save::shown(&file, self.path_room())), None)
+                (
+                    format!("save {}", crate::save::shown(&file, self.path_room(), self.ascii())),
+                    None,
+                )
             }
             Command::Clip(name, over) => {
                 self.can_clip()?;
@@ -4344,8 +4351,10 @@ impl App {
         match self.ui.layout.bar.filter(|_| waves) {
             Some(bar) => {
                 moves = self.ui.wave.step(self.ui.layout.cursor, now);
-                let line = ui::line_colours(self);
-                swell = self.ui.wave.picture(&line, cell).map(|swell| (bar, swell));
+                if !self.ui.wave.at_rest() {
+                    let line = ui::line_colours(self);
+                    swell = self.ui.wave.picture(&line, cell).map(|swell| (bar, swell));
+                }
             }
             None => self.ui.wave = Default::default(),
         }

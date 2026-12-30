@@ -316,7 +316,7 @@ impl App {
             early: crate::clip::early(&read("file-format").unwrap_or_default()),
         };
         let over = clip.typed.1;
-        let name = crate::save::shown(&file, self.path_room());
+        let name = crate::save::shown(&file, self.path_room(), self.ascii());
         let (tx, news) = (self.previews.tx.clone(), self.previews.tx.clone());
         let make = move |part: &std::path::Path, order: &crate::save::Order| {
             crate::clip::write(job, part, order, || drop(news.send(AppEvent::Saved)))
