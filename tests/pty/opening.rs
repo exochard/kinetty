@@ -2,13 +2,13 @@
 
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::harness::{
-    BIN, LINK, PATIENCE, QUIET, SHELL_JOB, TAKEN, Term, args, clip, ffmpeg, manifest, scratch, serve, termios,
+    BIN, LINK, PATIENCE, QUIET, SHELL_JOB, Scratch, TAKEN, Term, args, clip, ffmpeg, manifest, scratch, serve, termios,
     wait_for_trace, ytdlp,
 };
 
@@ -552,14 +552,6 @@ fn a_caller_reaches_nothing_through_a_file_or_a_server() {
     let mut sources = files.clone();
     sources.push(format!("{base}/far.m3u8"));
     sources.push(format!("tls://127.0.0.1:9?cafile={}", part.display()));
-    let tracks = |files: &[String]| {
-        let subs: Vec<_> = files.iter().map(|f| serde_json::json!({"path": f})).collect();
-        format!(
-            r#","sub_files":{},"audio_files":{}"#,
-            serde_json::json!(subs),
-            serde_json::json!(files)
-        )
-    };
     for (i, source) in sources.iter().enumerate() {
         let (session, result) = manifest(&dir, source, "", None);
         let session = ["--session", session.to_str().unwrap()];
@@ -574,6 +566,23 @@ fn a_caller_reaches_nothing_through_a_file_or_a_server() {
         hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
         "the server was never asked"
     );
+}
+
+#[test]
+fn a_callers_tracks_reach_nothing_through_a_file_or_a_server() {
+    let (dir, other) = (scratch("beside-caller"), scratch("beside-caller-other"));
+    let part = other.join("part.ts");
+    let mut pipe = Marked::at(&part);
+    let files = reaching(&dir, "x", &part);
+    let (base, _) = serve(&dir);
+    let tracks = |files: &[String]| {
+        let subs: Vec<_> = files.iter().map(|f| serde_json::json!({"path": f})).collect();
+        format!(
+            r#","sub_files":{},"audio_files":{}"#,
+            serde_json::json!(subs),
+            serde_json::json!(files)
+        )
+    };
     let film = clip(30);
     std::fs::copy(&film, dir.join("film.mkv")).unwrap();
     for (i, source) in [film, format!("{base}/film.mkv")].iter().enumerate() {
@@ -592,55 +601,80 @@ fn a_caller_reaches_nothing_through_a_file_or_a_server() {
 /// The names under which mpv looks for a disc in a folder.
 const DISCS: [&str; 3] = ["VIDEO_TS.IFO", "VIDEO_TS/VIDEO_TS.IFO", "BDMV/MovieObject.bdmv"];
 
-#[test]
-fn a_folder_opens_nothing_under_the_names_of_a_disc() {
-    let (dir, other) = (scratch("folders"), scratch("folders-other"));
-    let part = other.join("part.ts");
-    let mut pipe = Marked::at(&part);
-    let mut count = 0;
-    let mut plays = |args: &[&str], what: &str| {
-        count += 1;
-        let mut t = Term::spawn(&format!("folders-{count}"), true, args, Stdio::null(), &[]);
+/// A film's folder, and what plays in it without a look at the pipe that lies
+/// under the names of a disc.
+struct Discs {
+    dir: Scratch,
+    _other: Scratch,
+    part: PathBuf,
+    pipe: Marked,
+}
+
+impl Discs {
+    fn new(name: &str) -> Self {
+        let (dir, other) = (scratch(name), scratch(&format!("{name}-other")));
+        let part = other.join("part.ts");
+        let pipe = Marked::at(&part);
+        Discs {
+            dir,
+            _other: other,
+            part,
+            pipe,
+        }
+    }
+
+    fn linked(&self, folder: &Path, name: &str) {
+        let place = folder.join(name);
+        std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&self.part, place).unwrap();
+    }
+
+    fn plays(&mut self, args: &[&str], what: &str) {
+        let mut t = Term::spawn("folders", true, args, Stdio::null(), &[]);
         let log = t.trace.clone();
         let trace = || std::fs::read_to_string(&log).unwrap();
         assert!(t.playing(), "{what}: {}", trace());
         t.send(b"q");
         assert_eq!(t.wait_exit(), Some(0), "{what}");
-        assert!(pipe.untouched(), "{what} read the pipe");
-        pipe.fill();
-    };
-    let linked = |folder: &Path, name: &str| {
-        let place = folder.join(name);
-        std::fs::create_dir_all(place.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&part, place).unwrap();
-    };
-    // Folders with the names of captions and of sound beside a film.
+        assert!(self.pipe.untouched(), "{what} read the pipe");
+        self.pipe.fill();
+    }
+}
+
+#[test]
+fn a_folder_with_the_name_of_captions_is_no_disc() {
+    let mut d = Discs::new("beside");
     for (i, (beside, disc)) in ["film.srt", "film.en.idx", "film.mka"]
         .into_iter()
         .zip(DISCS)
         .enumerate()
     {
-        let home = dir.join(format!("beside-{i}"));
-        linked(&home.join(beside), disc);
+        let home = d.dir.join(format!("beside-{i}"));
+        d.linked(&home.join(beside), disc);
         let film = home.join("film.mkv");
         std::fs::copy(clip(30), &film).unwrap();
         let film = film.to_str().unwrap();
         let sound = ["--set", "engine.options.audio-file-auto=exact"];
-        plays(&args(&[&[film][..], &sound].concat()), beside);
+        d.plays(&args(&[&[film][..], &sound].concat()), beside);
         let list = home.join("list.m3u");
         std::fs::write(&list, film).unwrap();
-        plays(&args(&[&[list.to_str().unwrap()][..], &sound].concat()), beside);
-        let (session, _) = manifest(&dir, film, "", None);
-        plays(&["--session", session.to_str().unwrap()], beside);
+        d.plays(&args(&[&[list.to_str().unwrap()][..], &sound].concat()), beside);
+        let (session, _) = manifest(&d.dir, film, "", None);
+        d.plays(&["--session", session.to_str().unwrap()], beside);
     }
-    // The folder itself, typed or named by a caller. With files alone under
-    // these names it plays what lies in it.
+}
+
+/// Typed, or named by a caller.
+#[test]
+fn a_folder_opens_nothing_under_the_names_of_a_disc() {
+    let mut d = Discs::new("folders");
+    // With files alone under these names it plays what lies in it.
     for (i, disc) in DISCS.into_iter().enumerate() {
-        let home = dir.join(format!("disc-{i}"));
-        linked(&home, disc);
+        let home = d.dir.join(format!("disc-{i}"));
+        d.linked(&home, disc);
         std::fs::copy(clip(30), home.join("film.mkv")).unwrap();
         let folder = home.to_str().unwrap();
-        let (session, result) = manifest(&dir, folder, "", None);
+        let (session, result) = manifest(&d.dir, folder, "", None);
         let session = ["--session", session.to_str().unwrap()];
         for args in [args(&[folder]), session.to_vec()] {
             let mut t = Term::spawn(&format!("disc-refused-{i}"), true, &args, Stdio::null(), &[]);
@@ -650,21 +684,16 @@ fn a_folder_opens_nothing_under_the_names_of_a_disc() {
         assert!(ended.contains("is not a media file"), "{ended}");
         std::fs::remove_file(home.join(disc)).unwrap();
         std::fs::write(home.join(disc), "nothing of a disc").unwrap();
-        plays(&args(&[folder]), disc);
-        plays(&session, disc);
+        d.plays(&args(&[folder]), disc);
+        d.plays(&session, disc);
     }
     // Behind mpv the name of an image leads to the same names in any case.
-    let image = dir.join("disc.iso");
-    linked(&image, "video_ts/video_ts.ifo");
-    let mut t = Term::spawn(
-        "disc-image",
-        true,
-        &args(&[image.to_str().unwrap()]),
-        Stdio::null(),
-        &[],
-    );
+    let image = d.dir.join("disc.iso");
+    d.linked(&image, "video_ts/video_ts.ifo");
+    let image = [image.to_str().unwrap()];
+    let mut t = Term::spawn("disc-image", true, &args(&image), Stdio::null(), &[]);
     assert_eq!(t.wait_exit(), Some(1));
-    assert!(pipe.untouched(), "the image read the pipe");
+    assert!(d.pipe.untouched(), "the image read the pipe");
 }
 
 #[test]
@@ -917,13 +946,17 @@ fn a_callers_tracks_do_not_share_the_limits_of_the_film() {
         ],
         &dir.join("sound.m3u8"),
     );
+    // Parts from there are its own; a part on this machine is not.
+    let here = format!("file://{}/sound0.ts", dir.display());
+    let list = format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n{here}\n#EXT-X-ENDLIST\n");
+    std::fs::write(dir.join("away.m3u8"), list).unwrap();
     let (base, _) = serve(&dir);
     let pictures = format!(r#","sub_files":[{{"path":"{}"}}]"#, dir.join("side.idx").display());
-    let sound = format!(r#","audio_files":["{base}/sound.m3u8"]"#);
-    let address = base.trim_start_matches("http://");
-    for (i, (source, extra, shows)) in [
+    let sound = |name: &str| format!(r#","audio_files":["{base}/{name}.m3u8"]"#);
+    for (i, (source, extra, line)) in [
         (format!("{base}/film.mkv"), pictures, "pictures"),
-        (film.to_str().unwrap().into(), sound, address),
+        (film.to_str().unwrap().into(), sound("sound"), "* 127.0.0.1:"),
+        (film.to_str().unwrap().into(), sound("away"), ""),
     ]
     .iter()
     .enumerate()
@@ -932,8 +965,12 @@ fn a_callers_tracks_do_not_share_the_limits_of_the_film() {
         let session = ["--session", session.to_str().unwrap()];
         let mut t = Term::spawn(&format!("mixed-{i}"), true, &session, Stdio::null(), &[]);
         assert!(t.playing(), "{source}");
-        t.send(b" t");
-        t.sees(shows);
+        if line.is_empty() {
+            wait_for_trace(&t.trace, "say Tracks not opened: 127.0.0.1", 1);
+        } else {
+            t.send(b" t");
+            t.sees(line);
+        }
         t.send(b"q");
         assert_eq!(t.wait_exit(), Some(0));
     }

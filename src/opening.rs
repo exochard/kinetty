@@ -81,10 +81,11 @@ impl Rules {
 
     pub fn origin(&self, mpv: &Mpv, index: &str, path: &str) -> Origin {
         let entry = |key: &str| mpv.property(&format!("playlist/{index}/{key}"));
+        let name = entry("filename").unwrap_or_default();
+        let listed = |name: &str| self.listed.contains(name);
         // mpv notes the list or folder an item came out of. The queue may have
         // moved on since the index was read.
-        if entry("playlist-path").is_some() || self.listed.contains(path) || entry("filename").as_deref() != Some(path)
-        {
+        if entry("playlist-path").is_some() || listed(path) || listed(&name) || !same(&name, path) {
             Origin::Listed
         } else if self.session {
             Origin::Caller
@@ -92,6 +93,14 @@ impl Rules {
             Origin::Typed
         }
     }
+}
+
+/// Whether the name of an entry and the path mpv plays are one. Before 0.42 mpv
+/// makes a path whole that was typed in part.
+fn same(name: &str, path: &str) -> bool {
+    let whole = |name: &str| std::fs::canonicalize(to_path(name)).ok();
+    let part = || scheme(name).is_none() && !name.starts_with('/') && name != "-";
+    name == path || part() && whole(name).is_some_and(|name| whole(path) == Some(name))
 }
 
 /// Decides about each item while mpv waits, in the order mpv asks.
@@ -189,9 +198,10 @@ impl Gate {
             .filter(|c| !network(&c.path) && add(mpv, c).is_err())
             .map(|c| c.name.clone())
             .collect();
-        // Those on the network follow while the film plays. They name nothing
-        // further, but the parts of a film made of several may open as late as
-        // they do, and so may those of sound from the network that came with it.
+        // Those on the network follow while the film plays, and may be made of
+        // parts, as a film from there may. The parts of a film made of several
+        // may open as late as they do, and so may those of sound from the
+        // network that came with it.
         let rtsp = extras.iter().any(|c| is_rtsp(&c.path));
         let waiting = extras.iter().any(|c| waits_by_nature(&c.path)) || rtsp && in_packets(mpv);
         let whole = mpv.property("current-demuxer").is_some_and(|d| d != "timeline");
@@ -203,6 +213,9 @@ impl Gate {
         let follow = || {
             limit(mpv, reach, false)?;
             streams(mpv, reach)?;
+            if reach == Reach::Network && !opening.given.is_empty() {
+                put(mpv, "access-references", &opening.given)?;
+            }
             match rtsp {
                 true => hold(
                     mpv,
@@ -524,6 +537,8 @@ const BESIDE: [&str; 3] = ["sub-auto", "audio-file-auto", "cover-art-auto"];
 pub struct Opening {
     formats: Limits,
     references: String,
+    /// The viewer's own setting for those.
+    given: String,
     /// Those of [`BESIDE`] that wait, and the values they had.
     later: Vec<(&'static str, String)>,
 }
@@ -574,7 +589,8 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
         streams(mpv, if waiting { Reach::Waiting } else { Reach::Network })?;
     }
 
-    let mut references = option(mpv, "access-references");
+    let given = option(mpv, "access-references");
+    let mut references = given.clone();
     match file.as_deref() {
         _ if alone => {
             references = "no".into();
@@ -614,6 +630,7 @@ pub fn enter(mpv: &Mpv, path: &str, origin: Origin, sound: &[String]) -> Result<
     Ok(Opening {
         formats,
         references,
+        given,
         later,
     })
 }
