@@ -12,13 +12,19 @@ type EglDisplay = *mut c_void;
 type EglContext = *mut c_void;
 type EglConfig = *mut c_void;
 type EglDevice = *mut c_void;
+type EglSurface = *mut c_void;
 
 const EGL_NONE: c_int = 0x3038;
 const EGL_RENDERABLE_TYPE: c_int = 0x3040;
 const EGL_OPENGL_BIT: c_int = 0x0008;
 const EGL_SURFACE_TYPE: c_int = 0x3033;
 const EGL_PBUFFER_BIT: c_int = 0x0001;
+const EGL_OPENGL_ES3_BIT: c_int = 0x0040;
 const EGL_OPENGL_API: c_uint = 0x30A2;
+const EGL_OPENGL_ES_API: c_uint = 0x30A0;
+const EGL_CONTEXT_MAJOR_VERSION: c_int = 0x3098;
+const EGL_WIDTH: c_int = 0x3057;
+const EGL_HEIGHT: c_int = 0x3056;
 const EGL_PLATFORM_DEVICE_EXT: c_uint = 0x313F;
 const EGL_PLATFORM_SURFACELESS_MESA: c_uint = 0x31DD;
 
@@ -53,7 +59,9 @@ unsafe extern "C" {
     ) -> c_uint;
     fn eglCreateContext(dpy: EglDisplay, config: EglConfig, share: EglContext, attribs: *const c_int) -> EglContext;
     fn eglDestroyContext(dpy: EglDisplay, ctx: EglContext) -> c_uint;
-    fn eglMakeCurrent(dpy: EglDisplay, draw: *mut c_void, read: *mut c_void, ctx: EglContext) -> c_uint;
+    fn eglMakeCurrent(dpy: EglDisplay, draw: EglSurface, read: EglSurface, ctx: EglContext) -> c_uint;
+    fn eglCreatePbufferSurface(dpy: EglDisplay, config: EglConfig, attribs: *const c_int) -> EglSurface;
+    fn eglDestroySurface(dpy: EglDisplay, surface: EglSurface) -> c_uint;
     fn eglGetError() -> c_int;
 }
 
@@ -121,10 +129,29 @@ pub unsafe extern "C" fn get_proc_address(_ctx: *mut c_void, name: *const c_char
     unsafe { eglGetProcAddress(name) }
 }
 
+/// The kinds of OpenGL mpv draws with, best first. Drivers of small machines
+/// often have only the second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Api {
+    Desktop,
+    Es3,
+}
+
+/// What a context is made current with. Pictures go to a framebuffer of their
+/// own, so it needs no surface, but not every driver allows that. The other is
+/// a small one nobody draws on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ground {
+    None,
+    Pbuffer,
+}
+
 /// A current OpenGL context with an offscreen framebuffer sized to the video.
 pub struct Surface {
     display: EglDisplay,
     context: EglContext,
+    /// Null, or what the context had to be made current with.
+    ground: EglSurface,
     gl: Gl,
     fbo: c_uint,
     texture: c_uint,
@@ -165,6 +192,24 @@ fn without_gpu(renderer: &str) -> bool {
     let name = renderer.to_ascii_lowercase();
     let known = ["llvmpipe", "softpipe", "swrast", "swiftshader", "software rasterizer"];
     known.iter().any(|software| name.contains(software))
+}
+
+/// Let go of a context and what it was current with; either may be null.
+///
+/// # Safety
+/// Both belong to `display`, which is initialized, and nobody uses them after.
+unsafe fn release_egl(display: EglDisplay, context: EglContext, ground: EglSurface) {
+    let none = std::ptr::null_mut();
+    // SAFETY: as the caller promises.
+    unsafe {
+        eglMakeCurrent(display, none, none, none);
+        if !context.is_null() {
+            eglDestroyContext(display, context);
+        }
+        if !ground.is_null() {
+            eglDestroySurface(display, ground);
+        }
+    }
 }
 
 /// The failure message for `what`, from the last EGL error.
@@ -210,58 +255,78 @@ impl Surface {
 
     /// A context on an initialized display; the display is terminated on failure.
     fn on(display: EglDisplay) -> Result<Self, String> {
-        let fail = |what: &str| {
-            // SAFETY: display was initialized above.
-            let code = unsafe { eglGetError() };
-            unsafe { eglTerminate(display) };
-            format!("{what} failed (EGL error {code:#x})")
+        let mut first = None;
+        for api in [Api::Desktop, Api::Es3] {
+            for ground in [Ground::None, Ground::Pbuffer] {
+                match Self::with(display, api, ground) {
+                    Ok(surface) => return Ok(surface),
+                    Err(e) => {
+                        crate::text::trace(&format!("{api:?} on {ground:?}: {e}"));
+                        // The rest are makeshifts, and fail for their own reasons.
+                        first.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        // SAFETY: display is initialized, and no context is left on it.
+        unsafe { eglTerminate(display) };
+        Err(first.unwrap_or_default())
+    }
+
+    /// One way to a context. A failure leaves the display as it was.
+    fn with(display: EglDisplay, api: Api, ground: Ground) -> Result<Self, String> {
+        let (name, bit, version): (_, _, &[c_int]) = match api {
+            Api::Desktop => (EGL_OPENGL_API, EGL_OPENGL_BIT, &[EGL_NONE]),
+            Api::Es3 => (
+                EGL_OPENGL_ES_API,
+                EGL_OPENGL_ES3_BIT,
+                &[EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE],
+            ),
         };
         // SAFETY: display is initialized; attribute lists end with EGL_NONE.
+        // What was made goes again on every way out that fails.
         unsafe {
-            if eglBindAPI(EGL_OPENGL_API) == 0 {
-                return Err(fail("selecting OpenGL"));
+            if eglBindAPI(name) == 0 {
+                return Err(egl_failure("selecting OpenGL"));
             }
             // A headless display has no window surfaces; ask for offscreen ones.
-            let attribs = [
-                EGL_RENDERABLE_TYPE,
-                EGL_OPENGL_BIT,
-                EGL_SURFACE_TYPE,
-                EGL_PBUFFER_BIT,
-                EGL_NONE,
-            ];
+            let attribs = [EGL_RENDERABLE_TYPE, bit, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE];
             let mut config = std::ptr::null_mut();
             let mut count = 0;
             if eglChooseConfig(display, attribs.as_ptr(), &mut config, 1, &mut count) == 0 || count < 1 {
-                return Err(fail("choosing a GL config"));
+                return Err(egl_failure("choosing a GL config"));
             }
-            let context = eglCreateContext(display, config, std::ptr::null_mut(), [EGL_NONE].as_ptr());
+            let mut under = std::ptr::null_mut();
+            if ground == Ground::Pbuffer {
+                let size = [EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE];
+                under = eglCreatePbufferSurface(display, config, size.as_ptr());
+                if under.is_null() {
+                    return Err(egl_failure("creating an offscreen surface"));
+                }
+            }
+            let context = eglCreateContext(display, config, std::ptr::null_mut(), version.as_ptr());
+            // The error is read before anything goes, which would reset it.
             if context.is_null() {
-                return Err(fail("creating a GL context"));
+                let why = egl_failure("creating a GL context");
+                release_egl(display, context, under);
+                return Err(why);
             }
-            if eglMakeCurrent(display, std::ptr::null_mut(), std::ptr::null_mut(), context) == 0 {
-                // The error is read before the context goes, which would reset it.
+            if eglMakeCurrent(display, under, under, context) == 0 {
                 let why = egl_failure("activating the GL context");
-                eglDestroyContext(display, context);
-                eglTerminate(display);
+                release_egl(display, context, under);
                 return Err(why);
             }
             let gl = match Gl::load() {
                 Ok(gl) => gl,
                 Err(e) => {
-                    eglMakeCurrent(
-                        display,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    );
-                    eglDestroyContext(display, context);
-                    eglTerminate(display);
+                    release_egl(display, context, under);
                     return Err(e);
                 }
             };
             Ok(Surface {
                 display,
                 context,
+                ground: under,
                 gl,
                 fbo: 0,
                 texture: 0,
@@ -359,15 +424,9 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         self.release();
-        // SAFETY: release the context from this thread, then destroy it.
+        // SAFETY: all three were made together and go together.
         unsafe {
-            eglMakeCurrent(
-                self.display,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            eglDestroyContext(self.display, self.context);
+            release_egl(self.display, self.context, self.ground);
             eglTerminate(self.display);
         }
     }
@@ -387,5 +446,53 @@ mod tests {
             !without_gpu("NVIDIA GeForce RTX 4070/PCIe/SSE2")
                 && !without_gpu("Mesa Intel(R) UHD Graphics 620 (KBL GT2)")
         );
+    }
+
+    /// Every way to a context draws and reads back, wherever the driver has it.
+    #[test]
+    fn a_picture_comes_back_from_every_kind_of_context() {
+        let mut drawn = Vec::new();
+        for display in displays() {
+            for api in [Api::Desktop, Api::Es3] {
+                for ground in [Ground::None, Ground::Pbuffer] {
+                    let (mut major, mut minor) = (0, 0);
+                    // SAFETY: display came from the driver.
+                    if unsafe { eglInitialize(display, &mut major, &mut minor) } == 0 {
+                        continue;
+                    }
+                    let Ok(mut surface) = Surface::with(display, api, ground) else {
+                        // SAFETY: initialized above, and nothing is left on it.
+                        unsafe { eglTerminate(display) };
+                        continue;
+                    };
+                    assert_eq!(surface.ground.is_null(), ground == Ground::None);
+                    let fbo = surface.framebuffer(6, 4).unwrap();
+                    // SAFETY: the context is current on this thread.
+                    unsafe {
+                        (surface.gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+                        (surface.gl.clear_color)(1.0, 0.0, 1.0, 0.0);
+                        (surface.gl.clear)(GL_COLOR_BUFFER_BIT);
+                    }
+                    let mut pixels = vec![7; 32 * 4];
+                    surface.read(32, &mut pixels).unwrap();
+                    for row in pixels.chunks(32) {
+                        assert_eq!(row[..24], [255, 0, 255, 255].repeat(6), "{api:?} on {ground:?}");
+                        assert_eq!(row[24..], [7; 8], "beside the picture");
+                    }
+                    drawn.push((api, ground));
+                }
+            }
+        }
+        // CI has the drivers of Mesa, which can do all four.
+        if std::env::var_os("CI").is_some() {
+            for way in [
+                (Api::Desktop, Ground::None),
+                (Api::Desktop, Ground::Pbuffer),
+                (Api::Es3, Ground::None),
+                (Api::Es3, Ground::Pbuffer),
+            ] {
+                assert!(drawn.contains(&way), "{way:?} drew nothing: {drawn:?}");
+            }
+        }
     }
 }
