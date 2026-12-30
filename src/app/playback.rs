@@ -284,8 +284,8 @@ impl App {
                     if store.finish(left, &self.nav.marks, &self.nav.changed).is_err() {
                         self.say(Tone::Error, "Cannot save local history");
                     }
+                    self.media.time = None;
                 }
-                self.media.time = None;
                 match reason {
                     EndReason::Error(e) | EndReason::NotOpened(e) => {
                         let refused = self.refused.take();
