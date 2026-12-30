@@ -29,7 +29,7 @@ Use a local fixture server and a controllable fake mpv peer for out-of-order rep
 
 For a bug, reproduce the failing behavior first. Make the smallest correction that addresses the cause and run the same case again. Test the adjacent route that shares the code. Review snapshots at the intended size. Reject tests that merely search implementation text or stop at an unrelated failure.
 
-Run the following on the player package once it exists. CI and local verification should use the same commands.
+Run `make check` before a commit. CI runs the same on Ubuntu 26.04, whose mpv and FFmpeg are older than those on Arch. It stands for:
 
 ```sh
 cargo fmt --all -- --check
@@ -38,7 +38,7 @@ cargo test --locked --all-targets
 cargo build --locked --release
 ```
 
-Exercise supported optional features in CI when they arrive. Real-terminal checks (pixels, responsiveness, restoration in kitty) cannot run in CI; record them in the pull request.
+A parser of outside data has a test with made-up input as well; `src/fuzz.rs` makes it. A test that needs a program CI installs may skip without it here, but never there. Real-terminal checks (pixels, responsiveness, restoration in kitty) cannot run in CI; record them in the pull request.
 
 ## Review before merging
 

@@ -55,6 +55,8 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `playlist.rs`: standalone playlist snapshots, selection and edits through libmpv.
 - `config.rs`: settings layers (defaults, file, profile, command line), themes and key maps.
 - `session.rs`: the caller contract (manifest, events socket, result file).
+- `fuzz.rs`, in tests only: made-up input for the parsers, the same in each run. `KINETTY_FUZZ` and `KINETTY_FUZZ_SEED` go further and elsewhere.
+- `tests/pty/`: the player in a simulated terminal, one subject to a file. `harness.rs` holds the terminal, the clips and the servers they come from.
 
 ## Invariants
 
@@ -66,7 +68,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - A preview goes along with the cursor by its placement alone; the pixels are sent once. A picture under way is finished when another is wanted, for a quarter of a second at most. Otherwise a cursor on the move would never see one.
 - A preview decoder counts only what mpv tells after the answer to its own seek. A seek given up for a newer one still reports its end, and by that the old picture would pass for the new.
 - Previews and the clip encoder open the film through a `Door`, with the `Rules` of the player. A second core knows no list the item came out of and no page yt-dlp found, so `Rules::again` tells it. The item is judged once more all the same, since the file may be another one by now, and a pipe or a device is never read twice.
-- The core that encodes a clip runs at a lower priority, and its file gets its name only when every box of the MP4 is there. A broken connection looks like the end of the film, so a clip shorter than asked is given up when mpv's network reader has reported an error.
+- The core that encodes a clip runs at a lower priority, and its file gets its name only when every box of the MP4 is there. A broken connection looks like the end of the film, so a clip shorter than asked is given up when mpv's network reader has reported an error. FFmpeg 8 reports none. There the clip is given up when reading stopped before its end and with more than a tenth of the film's bytes to go.
 - mpv's encoder writes the last picture without a length, and players drop it. A filter therefore repeats that picture once, just behind the end: the repeat is lost and the clip has every frame.
 - The encoder core has no clock, so a sound delay is a filter there. FFmpeg's AAC encoder never comes to an end when a channel gets more bits than it can use, so `clip::bits` follows the channels and the sample rate.
 - mpv's encoder waits for the first sound of a track, for ever when the track ended before the clip begins. `clip::silent` notices, and the clip is written once more without sound.
@@ -84,7 +86,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - An item counts as typed when mpv knows no list or folder it came out of, and a saved queue remembers which of its files were. Any other item has to be a file or a network address, and yt-dlp sees only typed pages and what it found on them.
 - `opening::enter` keeps an item to itself, for the player and for previews. It sets mpv's `access-references` and `demuxer` and FFmpeg's format and protocol whitelists, which nested files inherit. An item whose limits cannot be set does not open. The player never reads a list to judge what mpv would make of it.
 - One set of limits holds for all that opens at the same time, so an item opens in two steps. What reaches further than captions may opens alone, and what lies beside it follows in mpv's `on_preloaded` hook. Cover art always waits, because no mpv option names its reader. Other captions and sound open together with the film: mpv compares the tracks with those of the film before to keep the viewer's choice, and does so before that hook.
-- mpv opens the parts of an edit list with its own streams, wherever the list came from, so `stream-lavf-o` holds the same protocols as `demuxer-lavf-o`. No protocol that waits for a sender is among them unless the address of the item itself waits. What a caller adds beside a film may wait only when the film is in one piece, since late parts would open with that permission.
+- mpv opens the parts of an edit list with its own streams, wherever the list came from, so `stream-lavf-o` holds the same protocols as `demuxer-lavf-o`. No protocol that waits for a sender is among them unless the address of the item itself waits. What a caller adds beside a film may wait only when the film is in one piece, since late parts would open with that permission. A track from the network that does not wait may be made of parts, such as an HLS playlist, and they come from the network as well.
 - For RTSP to a group the server names the port, so only a typed address may use it. `one_to_one` holds the others to UDP and TCP.
 - A viewer's own `demuxer-lavf-o` and `stream-lavf-o` are extended from the text they were set with, because mpv drops the quoting from what it hands back. The limits stand before and after it: one separator too many makes mpv lose the pair that follows.
 - Nothing on the main thread waits for a preview decoder. It ends on its own and is joined when the player closes.
@@ -95,7 +97,8 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - mpv can hold the main thread inside a call for good. The rescue watches from the start: a signal or Ctrl-C that stays unseen for five seconds, or a close that takes four, ends the process. The main loop leaves it the outcome and the local history once a second.
 - Nothing asks the disk of a film for its history on the main thread. `kinetty -r` asks each file system on a thread of its own for half a second, and completion reads the records alone.
 - Teardown order: thumbnails, input, render context, event thread, mpv core, then the screen. The render context holds an `Arc<Mpv>`, so it can never outlive the core.
-- A question to mpv overtakes the commands that wait in its queue. Whether the film stands still is therefore asked of `App::paused`, which knows the last pause that was sent.
+- A question to mpv overtakes the commands that wait in its queue. Whether the film stands still is therefore asked of `App::paused`, which knows the last pause that was sent. A clip takes its tracks and the subtitle delay from `App::asked` first, for the same reason.
+- mpv begins with the top of its list once its scripts are loaded, whatever it was told before. A saved queue therefore opens its film first, and the ones above it are inserted when that one has begun.
 - Whoever leaves while a file is being saved waits for it with the film held still. Until then only leaving at once and staying can be chosen.
 - mpv owns the clock. The UI shows the last observed time, or a pending seek target that is cleared when mpv confirms or rejects the seek.
 - Paste and typed text in the command line never reach key bindings. A paste goes on to its end, however long it pauses; Esc, Ctrl-C and any other key end one whose end never came, while reports, the mouse and released keys do not. One over 1 MiB is refused whole. The answers inside go to the link.

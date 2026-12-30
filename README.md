@@ -20,7 +20,7 @@ With `yt-dlp` installed, the address of a video page works as well. `kinetty -` 
 
 You need a terminal that speaks the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). kinetty is developed on Linux and tested in kitty 0.51. Other terminals and macOS are untested. tmux, Zellij and GNU Screen keep the pictures to themselves, so play outside them.
 
-To build it, install Rust 1.88 or later and libmpv from mpv 0.38 or later. On Arch, libmpv is in the `mpv` package. Debian 13 has it in `libmpv-dev`, but its Rust is too old, so get that from [rustup](https://rustup.rs).
+To build it, install Rust 1.88 or later and libmpv from mpv 0.38 or later. On Arch, libmpv is in the `mpv` package. Ubuntu 26.04 and Debian 13 have it in `libmpv-dev`. Debian's Rust is too old, so get that from [rustup](https://rustup.rs).
 
 ```sh
 cargo install --locked --git https://github.com/exochard/kinetty
@@ -124,7 +124,7 @@ Another program can start kinetty from a manifest file, follow it over a Unix so
 make check
 ```
 
-This runs the formatter, Clippy and the tests. The terminal tests play generated clips in a simulated terminal, so they need FFmpeg. `make bench` counts the frames that reach the terminal, with the time between them and the processor time and memory they cost. `make dist` packs a release build for another Linux machine; the manual has the [install steps](docs/manual.md#install-from-an-archive).
+This runs the formatter, Clippy and the tests. The terminal tests play generated clips in a simulated terminal, so they need FFmpeg. Those for Tab completion run in bash, zsh and fish, and skip a shell you don't have. GitHub runs the same checks on Ubuntu 26.04, and compiles with Rust 1.88. `make bench` counts the frames that reach the terminal, with the time between them and the processor time and memory they cost. `make dist` packs a release build for another Linux machine; the manual has the [install steps](docs/manual.md#install-from-an-archive).
 
 Read [ARCHITECTURE.md](ARCHITECTURE.md) for the map and [CONVENTIONS.md](CONVENTIONS.md) before a change.
 
