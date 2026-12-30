@@ -244,11 +244,10 @@ pub fn redact(text: &str) -> String {
         };
         let mut end = ends(0);
         // With an `@` in the same word the quote belongs to a password.
-        while rest[..end].contains(':')
-            && let Some(at) = rest[end..]
-                .split(char::is_whitespace)
-                .next()
-                .and_then(|word| word.find('@'))
+        let colon = rest.find(':').unwrap_or(rest.len());
+        while colon < end
+            && let Some(at) = rest[end..].find(|c: char| c == '@' || c.is_whitespace())
+            && rest[end + at..].starts_with('@')
         {
             end = ends(end + at);
         }
@@ -256,23 +255,53 @@ pub fn redact(text: &str) -> String {
         // the space or the quote in it.
         // An address inside this one has a password of its own.
         let nested = |at: &usize| {
-            let scheme = rest[..*at].trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "+.-".contains(c));
-            crate::opening::network(&rest[scheme.len()..*at + 3])
+            let scheme = scheme_of(&rest[..*at]).len();
+            crate::opening::network(&rest[*at - scheme..*at + 3])
         };
-        let inner = rest[..end].rfind("://").filter(nested).map_or(0, |at| at + 3);
-        let head = &rest[inner..rest[inner..end].find('/').map_or(end, |at| inner + at)];
-        let start = text.len() - rest.len() + inner;
-        let at = user(start + head.rfind('@').map_or(0, |at| at + 1)) - start + inner;
-        if end < at && at < rest.len() {
-            let last = head.rsplit('@').next().unwrap_or(head);
-            let password = beside(last).is_some_and(|p| p.is_empty() || !port(p));
-            // The name of the user may hold a space as well.
-            // A number is a password when a user is named further on.
-            let number = inner + head.len() == end && last.contains(':');
-            let name = || inner + head.len() == end && rest[end..at].contains(':') && !rest[end..at].contains('/');
-            if password || number || name() {
-                end = ends(at);
+        let last_one = rest[..end].rfind("://");
+        let known = last_one.filter(nested).map_or(0, |at| at + 3);
+        // A scheme nobody knows may begin an address or belong to a password.
+        for inner in [Some(known), last_one.map(|at| at + 3).filter(|at| *at != known)] {
+            let Some(inner) = inner else { continue };
+            let head = &rest[inner..rest[inner..end].find('/').map_or(end, |at| inner + at)];
+            let start = text.len() - rest.len() + inner;
+            let at = user(start + head.rfind('@').map_or(0, |at| at + 1)) - start + inner;
+            // Behind the end of a word an address of its own may begin.
+            let own = || rest[end..at].contains("://");
+            if end < at && at < rest.len() && !own() {
+                let last = head.rsplit('@').next().unwrap_or(head);
+                let password = beside(last).is_some_and(|p| p.is_empty() || !port(p));
+                // The name of the user may hold a space as well.
+                // A number is a password when a user is named further on.
+                // Without a path behind it, that is only the next word.
+                let named = rest[end..at].ends_with(|c: char| !c.is_whitespace());
+                let path = rest[at..ends(at)].contains('/');
+                let near = path || rest[end..at].trim_start().find(char::is_whitespace).is_none();
+                let number = inner + head.len() == end && last.contains(':') && named && near;
+                let name = || inner + head.len() == end && rest[end..at].contains(':') && !rest[end..at].contains('/');
+                // The password has an `@` and a space.
+                let split = inner + head.len() == end && named && near && head.contains('@') && {
+                    let user = head.split('@').next().unwrap_or(head);
+                    beside(user).is_some()
+                };
+                if password || number || split || name() {
+                    end = ends(at);
+                    break;
+                }
             }
+        }
+        // No host has such a port, so this is a password whose `@` is not there:
+        // written in another way, or cut off.
+        let host = &rest[..rest[..end].find(['/', '?', '#']).unwrap_or(end)];
+        let host = host.trim_end_matches([':', '.', ',', ';', ')', ']', '\'', '"', '…']);
+        let whole = format!("{}://", scheme_of(&out[..out.len() - 3]));
+        if crate::opening::network(&whole)
+            && !rest[..end].contains('@')
+            && beside(host).is_some_and(|beside| !port(beside))
+        {
+            out.push('…');
+            rest = &rest[end..];
+            continue;
         }
         redact_address(&rest[..end], &mut out);
         rest = &rest[end..];
@@ -300,21 +329,31 @@ pub fn redact(text: &str) -> String {
         .replace(|c| raw(c).is_some(), "\u{fffd}")
 }
 
+/// What stands before a `://` and can be a scheme.
+fn scheme_of(before: &str) -> &str {
+    let rest = before.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "+.-".contains(c));
+    &before[rest.len()..]
+}
+
 /// A message without what looks like a user and a password, wherever it stands:
 /// an address somebody mistyped shows them in places where none has any.
 fn without_logins(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut user = ahead(text, "@");
     let mut from = 0;
+    // The word before ends like the beginning of an address.
+    let mut begun = false;
     while from < text.len() {
         let rest = &text[from..];
         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let word = &rest[..end];
         if let Some((start, colon)) = login(word) {
             let same = word[colon..].rfind('@').map(|at| from + colon + at);
-            // The password may go on behind a space.
-            let address = ["//", ":/", "\\\\"].iter().any(|s| word.contains(s));
-            let later = || Some(user(from + end)).filter(|at| address && *at < text.len());
+            let same = same
+                .filter(|at| begun || marked(word) || addressed(&text[from + start..from + end], *at - from - start));
+            // The password may go on behind a space, and ends where the `@` is.
+            let ends = |at: &usize| !text[..*at].ends_with(char::is_whitespace);
+            let later = || Some(user(from + end)).filter(|at| marked(word) && *at < text.len() && ends(at));
             if let Some(at) = same.or_else(later) {
                 out.push_str(&word[..start]);
                 out.push('…');
@@ -322,6 +361,7 @@ fn without_logins(text: &str) -> String {
                 continue;
             }
         }
+        begun = word.ends_with(":/");
         let space = rest[end..].chars().next().map_or(0, char::len_utf8);
         out.push_str(&rest[..end + space]);
         from += end + space;
@@ -329,21 +369,58 @@ fn without_logins(text: &str) -> String {
     out
 }
 
+/// Whether a word has what only addresses have, right or mistyped.
+fn marked(word: &str) -> bool {
+    ["//", ":/", "\\\\"].iter().any(|s| word.contains(s))
+}
+
+/// Whether a word without a mark is an address all the same, given its `@`. A
+/// path, a title and `16:9@60Hz` are not.
+fn addressed(word: &str, at: usize) -> bool {
+    let host = &word[at + 1..];
+    if word.starts_with(['/', '~', '.']) || word.starts_with("mailto:") {
+        return false;
+    }
+    let host = host.trim_end_matches([':', '.', ',', ';', ')', '\'', '"']);
+    let film = |(_, ext): (&str, &str)| MEDIA.contains(&ext.to_ascii_lowercase().as_str());
+    host.contains('/') || host.rsplit_once('.').is_some_and(|name| !film(name))
+}
+
 /// Where a user may begin in a word, and the first colon that is not the one of
 /// a scheme or a port.
 fn login(word: &str) -> Option<(usize, usize)> {
+    let whole = word;
     let word = word.trim_end_matches([':', '.', ',', ';', ')', '\'', '"']);
-    let start = word.find("://").map_or(0, |at| at + 3);
+    let scheme = word.find("://").filter(|at| scheme_of(&word[..*at]).len() == *at);
+    let start = scheme.map_or(0, |at| at + 3);
     let host = &word[start..];
     let v6 = host.strip_prefix('[').and_then(|h| h.split_once(']'));
     let v6 = v6.filter(|(host, _)| host.parse::<std::net::Ipv6Addr>().is_ok());
     let skip = start + v6.map_or(0, |(host, _)| host.len() + 2);
+    // A mistyped address has no port worth keeping.
+    let broken = scheme.is_none() && marked(word);
     let beside = |(at, _): (usize, &str)| {
-        let after = word[skip + at + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
-        (!after.is_empty() && !after.starts_with(['/', '?', '#'])).then_some(skip + at)
+        let after = &word[skip + at + 1..];
+        if broken {
+            // The first may be that of a scheme.
+            let scheme = after.starts_with(['/', '\\']) && scheme_of(&word[..skip + at]).len() == skip + at;
+            return (!scheme).then_some(skip + at);
+        }
+        let after = after.trim_start_matches(|c: char| c.is_ascii_digit());
+        let port = after.is_empty() || after.starts_with('/') || scheme.is_some() && after.starts_with(['?', '#']);
+        (!port).then_some(skip + at)
     };
-    let colon = word[skip..].match_indices(':').find_map(beside)?;
-    Some((start, colon))
+    let colon = word[skip..].match_indices(':').find_map(beside).or_else(|| {
+        // A password that begins with a space, and no name of a file.
+        let user = word
+            .rsplit('/')
+            .next()
+            .filter(|user| !user.is_empty() && !user.contains('.'));
+        let open = broken && !word.starts_with('/') && whole[word.len()..].starts_with(':');
+        user.filter(|_| open).map(|_| word.len())
+    })?;
+    let first = word.find("://").map_or(0, |at| at + 3);
+    Some((if colon >= first { first } else { start }, colon))
 }
 
 /// Whether the question mark at `at` ends the name of a file, as in `a.mkv?key`.
@@ -424,6 +501,9 @@ fn redact_address(address: &str, out: &mut String) {
     let (mut mark, mut hash) = (ahead(address, "?"), ahead(address, "#"));
     let mut query = |from| mark(from).min(hash(from));
     let (mut user, mut another) = (ahead(address, "@"), ahead(address, "@"));
+    // Each looks from its own place on, further ahead than the ones above.
+    let (mut mark_after, mut hash_after) = (ahead(address, "?"), ahead(address, "#"));
+    let (mut user_after, mut scheme_after) = (ahead(address, "@"), ahead(address, "://"));
     let mut scheme = ahead(address, "://");
     let mut from = 0;
     loop {
@@ -440,6 +520,18 @@ fn redact_address(address: &str, out: &mut String) {
                 out.push('…');
                 return;
             }
+        }
+        // A user behind a domain, whose password may hold anything.
+        // The slash may be the one of another address, which has its turn.
+        let another_one = scheme_after(from) < slash;
+        let next = scheme_after(slash).min(address.len());
+        let path = &address[slash..mark_after(slash).min(hash_after(slash)).clamp(slash, next)];
+        if !another_one
+            && let Some(colon) = path.find(':').filter(|colon| slash + colon < next)
+            && user_after(slash + colon) < next
+        {
+            out.push('…');
+            return;
         }
         // A password with an `@` and a `/`, or an `@` in the path or the query.
         if head.contains('@') && head[..cut].contains(':') {
@@ -540,12 +632,10 @@ pub fn address_name(address: &str) -> String {
     redact_address(rest, &mut shown);
     // Where host and password cannot be told apart, what follows both can.
     let after = rest.rsplit('@').next().unwrap_or(rest);
+    let query = rest[..rest.len() - after.len()].contains(['?', '#']);
     let after = &after[..after.find(['?', '#']).unwrap_or(after.len())];
     let rest = match shown.strip_suffix('…') {
-        Some(known) if !known.ends_with('?') => {
-            let query = rest[..rest.len() - after.len()].contains(['?', '#']);
-            after.find('/').filter(|_| !query).map_or("", |at| &after[at..])
-        }
+        Some(known) if !known.ends_with('?') => after.find('/').filter(|_| !query).map_or("", |at| &after[at..]),
         _ => &shown,
     };
     let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
@@ -684,8 +774,10 @@ mod tests {
             "u:p@h/://",
             "u:p/#@x/://",
             "u:p/?@x/://",
+            "@',",
+            ":a@',",
         ] {
-            let long = format!("see https://{}end?key=secret", piece.repeat(200_000));
+            let long = format!("see 'https://{}end?key=secret", piece.repeat(200_000));
             let start = spent();
             let shown = redact(&long);
             assert!(spent() - start < std::time::Duration::from_secs(2), "{piece}");
@@ -797,6 +889,73 @@ mod tests {
             assert_eq!(safe(name), name);
         }
         assert_eq!(address_name("https://h.example:80/@me/film.mkv"), "film.mkv");
+    }
+
+    #[test]
+    fn a_name_is_cut_between_letters() {
+        for (address, name) in [
+            ("http://127.0.0.1:8000/@me?title=日本", "Stream"),
+            ("http://h:80/a@b?é", "Stream"),
+            ("http://h:80/a@b#é", "Stream"),
+            ("http://me:1?@h?日", "Stream"),
+            ("http://h:80/@me/film.mkv?token=abcdefghijklmnopqrstuvwxyz", "film.mkv"),
+            ("http://127.0.0.1:8000/live/me@x.com/1.ts?name=Télé", "1.ts"),
+        ] {
+            assert_eq!(address_name(address), name, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_password_somebody_mistyped_does_not_show() {
+        for address in [
+            "smb://WORKGROUP/john:ZZ#ZZ@nas/share/film.mkv",
+            "smb://WORKGROUP/john:ZZ?ZZ@nas/share/film.mkv",
+            "smb://WORKGROUP/john:2026/ZZ@nas/share/film.mkv",
+            "http:/me:ZZ@proxy/http://origin/film.mkv",
+            "https//me:ZZ@host/play?next=https://other/x",
+            "http:/me:#ZZ@host/film.mkv",
+            "http:/me:?ZZ@host/film.mkv",
+            "http:/me:/ZZ@host/film.mkv",
+            "me:#ZZ@host/film.mkv",
+            "https//me:#ZZ@host/film.mkv",
+            "http:/me:12#ZZ@host/film.mkv",
+            "http:/me:2026/ZZ@host/film.mkv",
+            "http:/me:1234 ZZ@host/film.mkv",
+            "http:/me: ZZ@host/film.mkv",
+            "http://me:P@ZZ ZZ@host/film.mkv",
+            "smb://me:P@ZZ ZZ@nas/share/film.mkv",
+            "http://proxy/tls://me:12 ZZ@cam/live",
+            "http://proxy/?url=tls://me:1234 ZZ@cam",
+            "file:///a,tls://me@x:ZZ ZZ@h",
+            "http://nas:80 failed http://me@x.org:ZZ ZZ@h/film.mkv",
+            "http://me:ZZ%40host/film.mkv",
+            "http://me:ZZ\u{ff20}host/film.mkv",
+            "http://me:ZZ",
+            "me:ZZ@cam.example",
+        ] {
+            for text in [address.to_owned(), format!("[ffmpeg] {address}: failed")] {
+                let shown = redact(&text);
+                assert!(!shown.contains("ZZ"), "{text} shows as {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_a_password_stays() {
+        for text in [
+            "Act 1:Rise@Dawn",
+            "Interview:@jack",
+            "16:9@60Hz",
+            "mailto:info@example.com",
+            "/films/Show:Pilot@home.mkv: no such file",
+            "Clip saved to /home/u/Show:Pilot@home 00.01.02.000.mp4",
+            "https://en.wikipedia.org/wiki/File:Foo.jpg failed, see @help",
+            "http://nas:80 failed for /films/Me @home.mkv",
+            "http://h:80 refused the connection, see admin@example.com",
+            "(see http://h:80), or http://[::1]:80: no",
+        ] {
+            assert_eq!(redact(text), text);
+        }
     }
 
     #[test]
