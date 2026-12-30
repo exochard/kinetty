@@ -52,6 +52,8 @@ pub enum AppEvent {
     NotSaved,
     /// A picture or a clip is further on its way to its file.
     Saved,
+    /// The first picture has been drawn.
+    Drawn,
 }
 
 impl From<EngineEvent> for AppEvent {
@@ -382,6 +384,8 @@ pub struct App {
     /// The player ends once they are there, or at once.
     leaving: bool,
     hurried: bool,
+    /// The film waits for its first picture.
+    held: Option<Held>,
     /// The last command that pauses or plays, until mpv has answered it, and
     /// what it leads to.
     pausing: Option<(u64, bool)>,
@@ -433,6 +437,15 @@ pub struct App {
     /// The video track to choose again when it is there, and its item.
     aside: Option<(String, Option<i64>)>,
     dialogue: Option<crate::dialogue::Load>,
+}
+
+/// A film that has yet to start.
+#[derive(Default)]
+struct Held {
+    /// Somebody paused it meanwhile.
+    paused: bool,
+    /// When it was open.
+    loaded: Option<Instant>,
 }
 
 /// The preview decoder, started on the first hover over the timeline and
@@ -641,6 +654,12 @@ pub fn run(
         let own = own.map(String::as_str).unwrap_or_default();
         options.push(("script-opts".into(), opening::script_options(own)));
     }
+    // The first picture has shaders to compile, and the clock of the film would
+    // run on meanwhile.
+    let held = !options.iter().any(|(name, _)| name == "pause");
+    if held {
+        options.push(("pause".into(), "yes".into()));
+    }
     let mut engine =
         Engine::start(&options, rules.clone(), tx.clone()).map_err(|e| anyhow::anyhow!("mpv could not start: {e}"))?;
     let mpv = engine.mpv.clone();
@@ -668,8 +687,11 @@ pub fn run(
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     // The file opens while the GPU starts. It waits in `Opening` for its picture's place.
-    let mut renderer = Renderer::spawn(mpv.clone(), screen, writer.frames())
-        .map_err(|e| anyhow::anyhow!("video output could not start: {e}"))?;
+    let drawn = tx.clone();
+    let mut renderer = Renderer::spawn(mpv.clone(), screen, writer.frames(), move || {
+        drop(drawn.send(AppEvent::Drawn))
+    })
+    .map_err(|e| anyhow::anyhow!("video output could not start: {e}"))?;
     // Drawn by the GPU, a picture decoded there need not visit main memory.
     // Filters run in main memory and need the copy.
     let chosen = |name: &str| {
@@ -726,6 +748,10 @@ pub fn run(
         options: options.clone(),
         tx,
     };
+    app.held = held.then(Held::default);
+    if !renderer.stats.gpu.load(Ordering::SeqCst) {
+        app.let_go();
+    }
     app.rules = rules;
     app.last = last.clone();
     app.config_file = config_file;
@@ -1167,6 +1193,7 @@ impl App {
             saving_next: false,
             leaving: false,
             hurried: false,
+            held: None,
             pausing: None,
             replaying: None,
             saver: None,
@@ -1536,6 +1563,11 @@ impl App {
             self.leave_renderer();
             self.renderer_stats.released.store(true, Ordering::SeqCst);
         }
+        // A picture that nobody draws is not waited for.
+        let late = |held: &Held| held.loaded.is_some_and(|t| t.elapsed() >= PATIENCE);
+        if self.held.as_ref().is_some_and(late) && !self.renderer_stats.drawing.load(Ordering::SeqCst) {
+            self.let_go();
+        }
         if self.between_renderers && !self.renderer_stats.gpu.load(Ordering::SeqCst) {
             self.between_renderers = false;
             self.show_in_software();
@@ -1760,6 +1792,10 @@ impl App {
                 self.show_thumb(t, io);
                 self.ui.layout.cursor.is_some()
             }
+            AppEvent::Drawn => {
+                self.let_go();
+                false
+            }
             AppEvent::DialogueRead | AppEvent::NotSaved | AppEvent::Saved => false,
         }
     }
@@ -1770,6 +1806,8 @@ impl App {
                 let relayout = matches!(p, Prop::Width(_) | Prop::Height(_) | Prop::Turned(_));
                 let m = &mut self.media;
                 match p {
+                    // It only waits for its first picture.
+                    Prop::Pause(_) if self.held.is_some() => return false,
                     Prop::Pause(v) => {
                         let changed = m.paused != v;
                         m.paused = v;
@@ -1869,6 +1907,7 @@ impl App {
             }
             EngineEvent::FileLoaded => {
                 crate::text::trace("file loaded");
+                self.hold_only_a_film();
                 self.media.opening = None;
                 if self.dialogue.take().is_some() {
                     self.ui.message = None;
@@ -2050,16 +2089,42 @@ impl App {
             ["cycle", "pause"] => Some(!self.paused()),
             _ => None,
         };
+        if let (Some(held), Some(paused)) = (&mut self.held, pauses) {
+            crate::text::trace(&args.join(" "));
+            held.paused = paused;
+            self.media.paused = paused;
+            return;
+        }
         let id = self.send_cmd(args);
         self.pausing = id.zip(pauses).or(self.pausing);
+    }
+
+    /// A stream goes on without the player, and sound has no picture to wait for.
+    fn hold_only_a_film(&mut self) {
+        let read = |name: &str| self.engine.property(name);
+        let local = read("path").is_some_and(|path| path != "-" && !path.contains("://"));
+        let film = read("vid").is_some_and(|id| id != "no") && read("seekable").as_deref() == Some("yes");
+        match &mut self.held {
+            Some(held) if local && film => held.loaded = Some(Instant::now()),
+            _ => self.let_go(),
+        }
+    }
+
+    /// The first picture is there, or there is nothing to wait for.
+    fn let_go(&mut self) {
+        if self.held.take().is_some_and(|held| !held.paused) {
+            self.next_request += 1;
+            let _ = self.engine.command_async(self.next_request, &["set", "pause", "no"]);
+        }
     }
 
     /// Whether the film stands still, or will once mpv has done what it was
     /// asked: a question to mpv overtakes the commands that wait.
     fn paused(&self) -> bool {
-        match self.pausing {
-            Some((_, paused)) => paused,
-            None => self.engine.property("pause").as_deref() == Some("yes"),
+        match (&self.held, self.pausing) {
+            (Some(held), _) => held.paused,
+            (None, Some((_, paused))) => paused,
+            (None, None) => self.engine.property("pause").as_deref() == Some("yes"),
         }
     }
 

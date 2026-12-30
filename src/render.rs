@@ -105,6 +105,8 @@ pub struct Stats {
     pub fell_back: AtomicBool,
     /// A persistent render failure the viewer must hear about.
     pub failure: Mutex<Option<String>>,
+    /// mpv is drawing. The first time that takes long: shaders are compiled.
+    pub drawing: AtomicBool,
     /// Rendering on the GPU through OpenGL.
     pub gpu: AtomicBool,
     /// The GPU renderer cannot draw and waits for `released` before it goes.
@@ -130,7 +132,12 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn spawn(mpv: Arc<Mpv>, screen: kitty::Answers, out: FrameSender) -> Result<Self, crate::mpv::Error> {
+    pub fn spawn(
+        mpv: Arc<Mpv>,
+        screen: kitty::Answers,
+        out: FrameSender,
+        first: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, crate::mpv::Error> {
         let target = Arc::new(Mutex::new((Target::default(), 0u64)));
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
@@ -154,7 +161,7 @@ impl Renderer {
                         }
                     };
                     let _ = ready_tx.send(Ok(()));
-                    render_loop(ctx, signal, screen, out, target, asked, stop, stats)
+                    render_loop(ctx, signal, screen, out, target, asked, stop, stats, first)
                 })
                 .map_err(|e| crate::mpv::Error {
                     context: "render thread".into(),
@@ -274,7 +281,10 @@ fn render_loop(
     stills: Receiver<Still>,
     stop: Arc<AtomicBool>,
     stats: Arc<Stats>,
+    // Runs once a picture was drawn and handed over.
+    first: impl FnOnce(),
 ) {
+    let mut first = Some(first);
     let mut transport = screen.transport;
     let mut seen_gen = 0u64;
     let mut failures = 0u32;
@@ -333,6 +343,7 @@ fn render_loop(
         let stride = shape.width as usize * 4;
         let len = stride * shape.height as usize;
         let began = Instant::now();
+        stats.drawing.store(true, Ordering::SeqCst);
         let pixels = match transport {
             Transport::SharedMemory => match render_shared(&mut ctx, t, stride, len) {
                 Ok(p) => Ok(p),
@@ -356,6 +367,7 @@ fn render_loop(
                 }
             }
         };
+        stats.drawing.store(false, Ordering::SeqCst);
         let pixels = match fault(&ctx, &stats).map_or(pixels, Err) {
             Ok(p) => {
                 if failures >= FAILURES_BEFORE_REPORT {
@@ -436,6 +448,9 @@ fn render_loop(
         };
         if !out.put(frame) {
             break;
+        }
+        if let Some(first) = first.take() {
+            first();
         }
     }
 }
