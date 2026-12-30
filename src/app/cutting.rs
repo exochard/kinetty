@@ -200,7 +200,7 @@ impl App {
             "l" | "right" => self.cut(|c| c.shift(frame)),
             "H" | "shift-left" => self.cut(|c| c.shift(-1.0)),
             "L" | "shift-right" => self.cut(|c| c.shift(1.0)),
-            "tab" | "shift-tab" | "backtab" | "j" | "k" | "up" | "down" => self.cut(|c| c.end = 1 - c.end),
+            "tab" | "shift-backtab" | "j" | "k" | "up" | "down" => self.cut(|c| c.end = 1 - c.end),
             "space" => self.play_clip(!playing),
             "s" if self.clip_slot().is_none() => self.say(Tone::Info, "No subtitles selected"),
             "s" => self.cut(|c| c.captions = !c.captions),

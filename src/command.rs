@@ -357,7 +357,8 @@ pub fn parse(line: &str) -> Result<Command, String> {
         }
     } else if name == "settings" && !arg.is_empty() {
         let (key, value) = arg.split_once('=').ok_or("expected set option=value")?;
-        match canonical(key) {
+        let value = value.trim();
+        match canonical(key.trim()) {
             opt @ ("volume" | "speed" | "sub-delay" | "delay" | "sub" | "sub2" | "audio") if !value.is_empty() => {
                 (opt, value)
             }
@@ -405,7 +406,8 @@ pub fn parse(line: &str) -> Result<Command, String> {
             }
         }
         "speed" => {
-            let a = adjust(need()?)?;
+            let a = need()?;
+            let a = adjust(a.strip_suffix('x').unwrap_or(a))?;
             if let Adjust::To(v) = a
                 && !(0.1..=8.0).contains(&v)
             {
@@ -473,11 +475,11 @@ pub struct Editor {
 
 impl Editor {
     pub fn insert(&mut self, s: &str) {
-        for c in s.chars().filter(|c| !c.is_control()) {
-            let at = self.byte_at(self.cursor);
-            self.text.insert(at, c);
-            self.cursor += 1;
-        }
+        // Marks that turn the direction of a text could reorder what is around it.
+        let turns = |c: char| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        let text: String = s.chars().filter(|c| !c.is_control() && !turns(*c)).collect();
+        self.text.insert_str(self.byte_at(self.cursor), &text);
+        self.cursor += text.chars().count();
     }
 
     fn byte_at(&self, char_idx: usize) -> usize {
@@ -522,18 +524,21 @@ impl Editor {
     }
 
     pub fn clear_word(&mut self) {
-        while self.cursor > 0 && self.text.chars().nth(self.cursor - 1) == Some(' ') {
-            self.backspace();
-        }
-        while self.cursor > 0 && self.text.chars().nth(self.cursor - 1) != Some(' ') {
-            self.backspace();
-        }
+        let end = self.byte_at(self.cursor);
+        let start = self.text[..end].trim_end_matches(' ').rfind(' ').map_or(0, |at| at + 1);
+        self.cursor -= self.text[start..end].chars().count();
+        self.text.replace_range(start..end, "");
     }
 
     /// Complete the command name when exactly one matches.
     pub fn complete(&mut self, aliases: &Aliases) {
-        if self.text.contains(' ') {
+        let word = self.text.trim_start();
+        if word.contains(' ') {
             return;
+        }
+        if word.len() < self.text.len() {
+            self.text = word.to_owned();
+            self.end();
         }
         let matches = names(&self.text, aliases);
         if let [only] = matches.as_slice() {
@@ -591,6 +596,11 @@ mod tests {
             ("50%", "seek 50%"),
             ("1x", "speed 1"),
             ("+0.1x", "speed +0.1"),
+            ("speed 1.25x", "speed 1.25"),
+            ("sp +0.1x", "speed +0.1"),
+            ("set speed=1.5x", "speed 1.5"),
+            ("set vol = 80", "volume 80"),
+            ("set sub = eng", "sub eng"),
             ("set vol=80", "volume 80"),
             ("sd +0.2", "sub-delay +0.2"),
             ("n", "next"),
@@ -604,7 +614,17 @@ mod tests {
             assert_eq!(parse(short).unwrap(), parse(long).unwrap());
         }
         assert_eq!(parse("b 3.5"), Ok(Command::Episode("3.5".into())));
-        for bad in ["b", "99x", "130%", "set quit=yes", "set sub=", "1x extra", "nonsense"] {
+        for bad in [
+            "b",
+            "99x",
+            "130%",
+            "set quit=yes",
+            "set sub=",
+            "set sub = ",
+            "speed x",
+            "1x extra",
+            "nonsense",
+        ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
         let aliases = Aliases::from([("n".into(), "1x".into())]);
@@ -628,6 +648,29 @@ mod tests {
         assert!(parse("speed 99").is_err());
         assert!(parse("quit now").is_err());
         assert!(parse("rm -rf").is_err());
+    }
+
+    #[test]
+    fn a_long_paste_takes_no_time() {
+        let start = std::time::Instant::now();
+        let mut e = Editor::default();
+        e.insert("é end");
+        e.home();
+        e.insert(&"è\u{202e} ".repeat(400_000));
+        assert_eq!(e.cursor, 800_000);
+        assert!(e.text.ends_with("è é end"));
+        e.insert(&"à".repeat(400_000));
+        e.clear_word();
+        assert_eq!((e.cursor, e.text.chars().count()), (800_000, 800_005));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn spaces_in_front_do_not_keep_a_name_from_completion() {
+        let mut e = Editor::default();
+        e.insert("  chap");
+        e.complete(&Aliases::new());
+        assert_eq!((e.text.as_str(), e.cursor), ("chapter ", 8));
     }
 
     #[test]

@@ -410,11 +410,10 @@ const NAMED_KEYS: &[&str] = &[
 ];
 
 fn valid_key_name(key: &str) -> bool {
-    let base = key
-        .strip_prefix("ctrl-")
-        .or_else(|| key.strip_prefix("alt-"))
-        .or_else(|| key.strip_prefix("shift-"))
-        .unwrap_or(key);
+    let mut base = key;
+    for modifier in ["super-", "ctrl-", "alt-", "shift-"] {
+        base = base.strip_prefix(modifier).unwrap_or(base);
+    }
     base.chars().count() == 1
         || NAMED_KEYS.contains(&base)
         || (base.starts_with('f') && base[1..].parse::<u8>().is_ok())

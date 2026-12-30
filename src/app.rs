@@ -54,6 +54,8 @@ pub enum AppEvent {
     Saved,
     /// The first picture has been drawn.
     Drawn,
+    /// A paste was too long to be taken.
+    TooLong,
 }
 
 impl From<EngineEvent> for AppEvent {
@@ -329,6 +331,8 @@ pub struct ActiveSkip {
 pub struct Ui {
     pub size: term::Size,
     pub prompt: Option<Editor>,
+    /// The command line as it was before the paste that arrives.
+    before_paste: Option<Editor>,
     pub searching: bool,
     last_command: Option<Command>,
     history: crate::navigation::History,
@@ -994,6 +998,7 @@ impl InputThread {
                 for input in inputs {
                     match input {
                         Input::Read(id) => frames.read(id, now),
+                        Input::TooLong => drop(tx.send(AppEvent::TooLong)),
                         Input::Event(ev) => {
                             if matches!(&ev, TermEvent::Key(k) if key_name(k).as_deref() == Some("ctrl-c")) {
                                 asked.ask();
@@ -1020,16 +1025,30 @@ impl InputThread {
 
 /// Turn a key event into the name used by bindings ("space", "shift-left").
 pub fn key_name(k: &KeyEvent) -> Option<String> {
+    const ALONE: KeyModifiers = KeyModifiers::ALT.union(KeyModifiers::SUPER);
+    let held = |any: KeyModifiers| k.modifiers.intersects(any);
+    let with = |shift: bool, name: String| {
+        let mut name = if shift { format!("shift-{name}") } else { name };
+        for (modifier, word) in [
+            (KeyModifiers::ALT, "alt"),
+            (KeyModifiers::CONTROL, "ctrl"),
+            (KeyModifiers::SUPER, "super"),
+        ] {
+            if held(modifier) {
+                name = format!("{word}-{name}");
+            }
+        }
+        name
+    };
     let base = match k.code {
         KeyCode::Char(' ') => "space".to_string(),
         KeyCode::Char(c) => {
-            if k.modifiers.contains(KeyModifiers::CONTROL) {
-                return Some(format!("ctrl-{}", c.to_ascii_lowercase()));
-            }
-            if k.modifiers.contains(KeyModifiers::ALT) {
-                return Some(format!("alt-{c}"));
-            }
-            return Some(c.to_string());
+            let (ctrl, shift) = (held(KeyModifiers::CONTROL), held(KeyModifiers::SHIFT));
+            // A letter says by itself whether Shift was held, but not with Ctrl.
+            return Some(match c {
+                c if ctrl => with(shift, c.to_lowercase().to_string()),
+                c => with(shift && !c.is_alphabetic() && held(ALONE), c.to_string()),
+            });
         }
         KeyCode::Tab => "tab".into(),
         KeyCode::BackTab => "backtab".into(),
@@ -1049,17 +1068,7 @@ pub fn key_name(k: &KeyEvent) -> Option<String> {
         KeyCode::F(n) => format!("f{n}"),
         _ => return None,
     };
-    let mut name = base;
-    if k.modifiers.contains(KeyModifiers::SHIFT) {
-        name = format!("shift-{name}");
-    }
-    if k.modifiers.contains(KeyModifiers::ALT) {
-        name = format!("alt-{name}");
-    }
-    if k.modifiers.contains(KeyModifiers::CONTROL) {
-        name = format!("ctrl-{name}");
-    }
-    Some(name)
+    Some(with(held(KeyModifiers::SHIFT), base))
 }
 
 /// The caller's captions, and sound that is on this machine when the source is
@@ -1211,6 +1220,7 @@ impl App {
             ui: Ui {
                 size,
                 prompt: None,
+                before_paste: None,
                 searching: false,
                 last_command: None,
                 history: Default::default(),
@@ -1766,13 +1776,25 @@ impl App {
             AppEvent::Input(TermEvent::Mouse(m)) => self.on_mouse(m, io),
             AppEvent::Input(TermEvent::Paste(text)) => {
                 // Pasted text only ever edits; it never triggers bindings.
-                if let Some(ed) = self.ui.prompt.as_mut() {
-                    ed.insert(&text);
-                    self.follow_filter();
-                    true
-                } else {
-                    false
+                let Some(ed) = self.ui.prompt.as_mut() else {
+                    return false;
+                };
+                // A paste can come in parts, and be too long in the end.
+                self.ui.before_paste.get_or_insert_with(|| ed.clone());
+                ed.insert(&text);
+                self.follow_filter();
+                true
+            }
+            AppEvent::TooLong => {
+                if self.ui.prompt.is_none() {
+                    return false;
                 }
+                if let Some(before) = self.ui.before_paste.take() {
+                    self.ui.prompt = Some(before);
+                    self.follow_filter();
+                }
+                self.say(Tone::Error, "The paste is over 1 MiB and was left out");
+                true
             }
             AppEvent::Resized => {
                 self.refresh_layout(io);
@@ -3531,6 +3553,8 @@ impl App {
 
     fn prompt_key(&mut self, k: KeyEvent, io: &mut Io<'_>) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let command = ctrl || k.modifiers.contains(KeyModifiers::SUPER);
+        self.ui.before_paste = None;
         let Some(ed) = self.ui.prompt.as_mut() else { return };
         match k.code {
             KeyCode::Esc => {
@@ -3561,7 +3585,7 @@ impl App {
             KeyCode::Char('u') if ctrl => *ed = Editor::default(),
             KeyCode::Char('a') if ctrl => ed.home(),
             KeyCode::Char('e') if ctrl => ed.end(),
-            KeyCode::Char(c) if !ctrl => ed.insert(&c.to_string()),
+            KeyCode::Char(c) if !command => ed.insert(c.encode_utf8(&mut [0; 4])),
             _ => {}
         }
         self.follow_filter();
@@ -4483,6 +4507,21 @@ mod tests {
             key_name(&k(KeyCode::Char('C'), KeyModifiers::CONTROL)).unwrap(),
             "ctrl-c"
         );
+        let all = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER;
+        for (key, name) in [
+            (k(KeyCode::Char('q'), KeyModifiers::SUPER), "super-q"),
+            (
+                k(KeyCode::Char('a'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+                "ctrl-alt-a",
+            ),
+            (
+                k(KeyCode::Char('1'), KeyModifiers::SHIFT | KeyModifiers::ALT),
+                "alt-shift-1",
+            ),
+            (k(KeyCode::Up, all), "super-ctrl-alt-shift-up"),
+        ] {
+            assert_eq!(key_name(&key).unwrap(), name);
+        }
         assert_eq!(key_name(&k(KeyCode::Tab, KeyModifiers::NONE)).unwrap(), "tab");
     }
 
