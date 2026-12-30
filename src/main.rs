@@ -299,10 +299,10 @@ fn caught(run: impl FnOnce() -> anyhow::Result<session::Outcome>) -> anyhow::Res
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
     let _ = std::panic::take_hook();
     let message = MESSAGE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let message = message.map(|m| text::safe(&format!("internal error: {m}")));
     match (result, message) {
         (Ok(result), None) => result,
         (Ok(Ok(mut outcome)), Some(message)) => {
-            let message = text::redact(&format!("internal error: {message}"));
             let known = outcome.error.as_deref().is_some_and(|e| e != app::PANICKED);
             // Another thread failed while playback went on.
             if known || outcome.reason != session::EndKind::Error {
@@ -313,8 +313,8 @@ fn caught(run: impl FnOnce() -> anyhow::Result<session::Outcome>) -> anyhow::Res
             }
             Ok(outcome)
         }
-        (Ok(Err(e)), Some(message)) => Err(e.context(format!("internal error: {message}"))),
-        (Err(_), message) => anyhow::bail!("internal error: {}", message.unwrap_or_default()),
+        (Ok(Err(e)), Some(message)) => Err(e.context(message)),
+        (Err(_), message) => anyhow::bail!(message.unwrap_or_else(|| "internal error".into())),
     }
 }
 

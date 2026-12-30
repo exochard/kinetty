@@ -1683,7 +1683,7 @@ impl App {
     }
 
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
-        let text = crate::text::redact(&text.into());
+        let text = crate::text::safe(&text.into());
         crate::text::trace(&format!("say {text}"));
         let secs = if tone == Tone::Error { ERROR_SECS } else { 2 };
         self.ui.message = Some(Message {

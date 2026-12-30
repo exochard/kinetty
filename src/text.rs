@@ -50,15 +50,20 @@ pub fn to_path(text: &str) -> PathBuf {
 }
 
 /// Remove control characters (including ESC) so metadata cannot drive the
-/// terminal. Tabs and newlines become spaces.
+/// terminal, and those that show nothing, so it cannot hide text. Tabs and
+/// newlines become spaces.
 pub fn clean(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '\t' | '\n' | '\r' => out.push(' '),
+            '\t' | '\n' | '\r' | '\u{2028}' | '\u{2029}' => out.push(' '),
             c if c.is_control() => {}
-            // Bidi overrides and isolates can reorder surrounding UI text.
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
+            // Bidi marks, overrides and isolates can reorder surrounding UI text.
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
+            // Persian and the scripts of India spell with it; elsewhere it hides.
+            '\u{200c}' if out.ends_with(|c| matches!(c, '\u{0600}'..='\u{0dff}')) => out.push(c),
+            '\u{00ad}' | '\u{180e}' | '\u{200b}' | '\u{200c}' | '\u{2060}'..='\u{2065}' => {}
+            '\u{206a}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}' => {}
             c if raw(c).is_some() => out.push(char::REPLACEMENT_CHARACTER),
             c => out.push(c),
         }
@@ -217,6 +222,7 @@ pub fn parse_clock(s: &str) -> Option<f64> {
 pub fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    let mut user = ahead(text, "@");
     while let Some(body) = rest.find("://").map(|at| at + 3) {
         let before = rest[..body - 3]
             .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "+.-".contains(c))
@@ -229,13 +235,24 @@ pub fn redact(text: &str) -> String {
             let after = rest[i + 1..].chars().next();
             after.is_none_or(|c| c.is_whitespace() || ".,:;)".contains(c))
         };
-        let end = rest
-            .char_indices()
-            .find(|&(i, c)| match quote {
-                Some(q) => c == q && closes(i),
+        let ends = |from: usize| {
+            let end = rest[from..].char_indices().find(|&(i, c)| match quote {
+                Some(q) => c == q && closes(from + i),
                 None => c.is_whitespace(),
-            })
-            .map_or(rest.len(), |(i, _)| i);
+            });
+            end.map_or(rest.len(), |(i, _)| from + i)
+        };
+        let mut end = ends(0);
+        // What follows the colon is no port, so the password goes on behind
+        // the space or the quote in it.
+        let head = &rest[..rest[..end].find('/').unwrap_or(end)];
+        if !head.contains('@') && beside(head).is_some_and(|p| !port(p)) {
+            let start = text.len() - rest.len();
+            let at = user(start) - start;
+            if end < at && at < rest.len() {
+                end = ends(at);
+            }
+        }
         redact_address(&rest[..end], &mut out);
         rest = &rest[end..];
     }
@@ -246,9 +263,10 @@ pub fn redact(text: &str) -> String {
     let mut query = text.contains("://");
     out.split_inclusive(char::is_whitespace)
         .map(|word| {
+            let word = &*disguised(word);
             let starts = |c: char| c == '?' || query && c == '&';
             match word.find(starts) {
-                Some(at) if word[at..].contains('=') => {
+                Some(at) if word[at..].contains('=') || file_query(word, at) => {
                     query = true;
                     format!("{}?…{}", &word[..at], &word[word.trim_end().len()..])
                 }
@@ -257,6 +275,62 @@ pub fn redact(text: &str) -> String {
         })
         .collect::<String>()
         .replace(|c| raw(c).is_some(), "\u{fffd}")
+}
+
+/// Whether the question mark at `at` ends the name of a file, as in `a.mkv?key`.
+fn file_query(word: &str, at: usize) -> bool {
+    let ext = word[..at].rsplit_once('.').map_or("", |(_, ext)| ext);
+    let known = !ext.is_empty() && ext.len() < 6 && ext.chars().all(|c| c.is_ascii_alphanumeric());
+    known && word[at + 1..].starts_with(|c: char| c.is_alphanumeric())
+}
+
+/// A word without the credentials of an address that does not look like one:
+/// it lost its scheme, or it is the value of a query in another address.
+fn disguised(word: &str) -> std::borrow::Cow<'_, str> {
+    let lower = word.to_ascii_lowercase();
+    if let Some(at) = lower.find("%3a%2f%2f") {
+        let plain = unescape(&word[at..]);
+        let inner = plain.to_ascii_lowercase();
+        // Whoever wraps an address more than twice hides something.
+        if inner.contains("%3a%2f%2f") || inner.contains("%253a") {
+            return format!("{}://…", &word[..at]).into();
+        }
+        let mut out = format!("{}://", &word[..at]);
+        redact_address(&plain[3..], &mut out);
+        return out.into();
+    }
+    if lower.contains("%253a%252f") {
+        return "…".into();
+    }
+    if let Some(at) = word.find("//")
+        && !word[..at].ends_with(|c: char| c == ':' || c == '/' || c.is_alphanumeric())
+        && let Some(user) = word[at..].find('@')
+        && word[at..at + user].contains(':')
+    {
+        let mut out = word[..at + 2].to_owned();
+        redact_address(&word[at + 2..], &mut out);
+        return out.into();
+    }
+    word.into()
+}
+
+fn port(text: &str) -> bool {
+    text.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// What stands beside the host after a colon: a port, or the password of a user.
+fn beside(head: &str) -> Option<&str> {
+    let v6 = head.strip_prefix('[').and_then(|h| h.split_once(']'));
+    let v6 = v6.filter(|(host, _)| {
+        host.split('%')
+            .next()
+            .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
+    });
+    match v6 {
+        // No user is called that, so this is the host.
+        Some((_, rest)) => rest.strip_prefix(':').filter(|beside| !port(beside)),
+        None => head.split_once(':').map(|(_, beside)| beside),
+    }
 }
 
 /// `find` for starts that only move forward, so a text is read once however
@@ -276,14 +350,13 @@ fn redact_address(address: &str, out: &mut String) {
     let mut slash = ahead(address, "/");
     let (mut mark, mut hash) = (ahead(address, "?"), ahead(address, "#"));
     let mut query = |from| mark(from).min(hash(from));
-    let mut user = ahead(address, "@");
+    let (mut user, mut another) = (ahead(address, "@"), ahead(address, "@"));
     let mut scheme = ahead(address, "://");
     let mut from = 0;
     loop {
         let slash = slash(from);
         let head = &address[from..slash];
         let cut = query(from).min(slash) - from;
-        let port = |text: &str| text.chars().all(|c| c.is_ascii_digit());
         let past = head[cut..].matches('@').count();
         if let Some((before, last)) = head[..cut].rsplit_once(':')
             && past > 0
@@ -297,14 +370,19 @@ fn redact_address(address: &str, out: &mut String) {
         }
         let host = if past > 0 && head[..cut].contains(':') || head[..cut].contains('@') {
             head.rfind('@').map(|at| from + at)
-        } else if !head.starts_with('[')
-            && head[..cut]
-                .trim_end_matches(':')
-                .rsplit_once(':')
-                .is_some_and(|(_, p)| !port(p))
+        } else if let Some(beside) = beside(&head[..cut])
+            && user(from) < address.len()
+            // A scheme, or a port before an address with a user of its own.
+            && !(port(beside) && scheme(from) < user(from))
         {
-            // What follows the colon is no port, so it is a password with a `/`.
-            Some(user(from)).filter(|at| *at < address.len())
+            // A port and an `@` in the path, or a password with a `/` in it.
+            // Only what is no port, with one `@` after it, can be told apart.
+            let at = user(from);
+            if port(beside) || beside.contains(':') || another(at + 1) < address.len() {
+                out.push('…');
+                return;
+            }
+            Some(at)
         } else {
             None
         };
@@ -333,7 +411,13 @@ pub fn complain(message: &str) {
 }
 
 pub fn complaint(message: &str) -> String {
-    format!("kinetty: {}\n", clean(&redact(message)))
+    format!("kinetty: {}\n", safe(message))
+}
+
+/// A message from outside, fit for the screen and for a log. What `clean` takes
+/// out could hide an address from `redact`, so it goes first.
+pub fn safe(message: &str) -> String {
+    redact(&clean(message))
 }
 
 const MEDIA: [&str; 21] = [
@@ -365,9 +449,16 @@ pub fn address_name(address: &str) -> String {
     if scheme == "file" {
         return clean(&unescape(rest.rsplit('/').next().unwrap_or(rest)));
     }
+    let mut shown = String::new();
+    redact_address(rest, &mut shown);
+    // Where host and password cannot be told apart, what follows both can.
+    let after = rest.rsplit('@').next().unwrap_or(rest);
+    let rest = match shown.strip_suffix('…') {
+        Some(known) if !known.ends_with('?') => after.find('/').map_or("", |at| &after[at..]),
+        _ => &shown,
+    };
     let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let host = host.rsplit('@').next().unwrap_or(host);
     let file = unescape(path.rsplit('/').next().unwrap_or(path));
     let media = |ext: &str| MEDIA.contains(&ext.to_ascii_lowercase().as_str());
     if file
@@ -402,11 +493,11 @@ pub fn media_name(title: &str, path: &str) -> String {
         if path.ends_with(title) || plain.ends_with(title) {
             return address_name(path);
         }
-        return clean(&redact(title));
+        return safe(title);
     }
     // A list may give a file the address it came from as its title.
     if title.contains("://") {
-        return clean(&redact(title));
+        return safe(title);
     }
     clean(title)
 }
@@ -418,7 +509,7 @@ pub fn trace(line: &str) {
     if let Some(path) = std::env::var_os("KINETTY_TRACE")
         && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
     {
-        let _ = writeln!(f, "{}", redact(line));
+        let _ = writeln!(f, "{}", safe(line));
     }
 }
 
@@ -508,6 +599,57 @@ mod tests {
             complaint("no \x1b]52;c;eA==\x07\u{202e}key"),
             "kinetty: no ]52;c;eA==key\n"
         );
+    }
+
+    #[test]
+    fn clean_leaves_nothing_that_hides() {
+        for c in "\u{61c}\u{200b}\u{200e}\u{200f}\u{2060}\u{2064}\u{feff}\u{ad}\u{e0001}\u{e0041}\u{e007f}".chars() {
+            assert_eq!(clean(&format!("a{c}b")), "ab", "{c:?}");
+        }
+        assert_eq!(clean("a\u{2028}b\u{2029}c\u{200c}d"), "a b cd");
+        let persian = "می\u{200c}خواهم";
+        assert_eq!(clean(persian), persian);
+        assert_eq!(safe("htt\u{200b}ps:\x07//me:p@cam/v"), "https://cam/v");
+    }
+
+    #[test]
+    fn a_password_with_anything_in_it_does_not_show() {
+        let addresses = [
+            "https://ZZ:123/ZZ@host/v",
+            "https://ZZ:/ZZ@host/v",
+            "https://ZZ:80:123/ZZ@host/v",
+            "https://[ZZ:ZZ]/ZZ@host/v",
+            "https://ZZ:ZZ/ZZ@ZZ@host/v",
+            "https://ZZ:80/ZZ?ZZ@host/v",
+            "'https://ZZ:ZZ' ZZ@host/file'",
+            "https://ZZ:ZZ ZZ@host/file",
+            "https%3A%2F%2FZZ%3AZZ%40host%2Fv",
+            "https://proxy/?u=x https%3a%2f%2fZZ%3aZZ%40host",
+            "https://proxy/https%3A%2F%2FZZ%3AZZ%40host",
+            "https%253A%252F%252FZZ%253AZZ%2540host",
+            "//ZZ:ZZ@host/v",
+            "a.mkv?ZZ0123456789",
+        ];
+        for address in addresses {
+            for text in [address.to_owned(), format!("Opening {address}: failed")] {
+                let shown = redact(&text);
+                assert!(!shown.contains("ZZ"), "{text} shows as {shown}");
+            }
+            let name = address_name(address.trim_matches('\''));
+            assert!(
+                !address.starts_with("https://") || !name.contains("ZZ"),
+                "{address} is named {name}"
+            );
+        }
+        for text in [
+            "av://lavfi:testsrc failed",
+            "http://[::1]:80/a@b",
+            "really?yes",
+            "https://h:80/a b@c",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+        assert_eq!(address_name("https://h.example:80/@me/film.mkv"), "film.mkv");
     }
 
     #[test]
@@ -624,7 +766,7 @@ mod tests {
             ("http://[::1]:80/live", "[::1]:80"),
             ("http://[::1]/live", "[::1]"),
             ("edl://%30%https://cdn.x/live?key=s", "Stream"),
-            ("http://me:p/w@cdn.x/live", "Stream"),
+            ("http://me:p/w@cdn.x/live", "cdn.x"),
             ("file:///films/a%20b.mkv", "a b.mkv"),
         ] {
             assert_eq!(address_name(address), name);

@@ -173,6 +173,15 @@ fn check(code: c_int, context: impl FnOnce() -> String) -> Result<(), Error> {
     }
 }
 
+/// What a message says about a setting. A header is a key to somebody's account.
+fn shown<'a>(words: impl IntoIterator<Item = &'a str>, between: &str) -> String {
+    let mut words: Vec<&str> = words.into_iter().collect();
+    if let Some(at) = words.iter().position(|w| w.contains("http-header-fields")) {
+        words.truncate(at + 1);
+    }
+    words.join(between)
+}
+
 fn cstring(text: &str) -> Result<CString, Error> {
     CString::new(crate::text::to_bytes(text)).map_err(|_| Error {
         context: format!("{:?}", text.replace('\0', "\\0")),
@@ -213,11 +222,14 @@ impl Mpv {
             options: options.to_vec(),
         };
         for (name, value) in options {
-            let n = cstring(name)?;
-            let v = cstring(value)?;
+            let known = |e| Error {
+                context: format!("option {}", name.replace('\0', "\\0")),
+                ..e
+            };
+            let (n, v) = (cstring(name).map_err(known)?, cstring(value).map_err(known)?);
             // SAFETY: the handle is live and both strings are NUL-terminated.
             let code = unsafe { ffi::mpv_set_option_string(mpv.raw(), n.as_ptr(), v.as_ptr()) };
-            check(code, || format!("option {name}={value}"))?;
+            check(code, || format!("option {}", shown([name.as_str(), value], "=")))?;
         }
         // SAFETY: the handle is live and not yet initialized.
         check(unsafe { ffi::mpv_initialize(mpv.raw()) }, || "mpv_initialize".into())?;
@@ -240,7 +252,11 @@ impl Mpv {
     }
 
     fn with_args<R>(args: &[&str], f: impl FnOnce(*mut *const c_char) -> R) -> Result<R, Error> {
-        let owned: Vec<CString> = args.iter().map(|a| cstring(a)).collect::<Result<_, _>>()?;
+        let owned = args.iter().map(|a| cstring(a)).collect::<Result<Vec<_>, _>>();
+        let owned = owned.map_err(|e| Error {
+            context: shown(args.iter().copied(), " ").replace('\0', "\\0"),
+            ..e
+        })?;
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         Ok(f(ptrs.as_mut_ptr()))
@@ -284,14 +300,14 @@ impl Mpv {
     pub fn command(&self, args: &[&str]) -> Result<(), Error> {
         // SAFETY: the array is NULL-terminated and outlives the call.
         let code = Self::with_args(args, |p| unsafe { ffi::mpv_command(self.raw(), p) })?;
-        check(code, || args.join(" "))
+        check(code, || shown(args.iter().copied(), " "))
     }
 
     /// Queue a command; the reply arrives as [`Event::CommandReply`].
     pub fn command_async(&self, id: u64, args: &[&str]) -> Result<(), Error> {
         // SAFETY: mpv copies the arguments before returning.
         let code = Self::with_args(args, |p| unsafe { ffi::mpv_command_async(self.raw(), id, p) })?;
-        check(code, || args.join(" "))
+        check(code, || shown(args.iter().copied(), " "))
     }
 
     /// Ask for change events on a property, delivered with the given kind.
@@ -773,5 +789,22 @@ mod tests {
         // Late frames and frames without a time are drawn at once.
         assert_eq!(left(4_990_000_000), None);
         assert_eq!(left(0), None);
+    }
+
+    #[test]
+    fn an_error_never_holds_a_header() {
+        let header = "Authorization: Bearer SECRET";
+        for (what, extra) in [("nonsense", header), ("append", "Cookie: SECRET\0")] {
+            let mpv = Mpv::new(&[]).unwrap();
+            let error = mpv
+                .command(&["change-list", "http-header-fields", what, extra])
+                .unwrap_err();
+            assert_eq!(error.context, "change-list http-header-fields");
+        }
+        for value in ["SECRET\0", "SECRET"] {
+            let name = "http-header-fields-nonsense".to_string();
+            let error = Mpv::new(&[(name, value.into())]).err().unwrap().to_string();
+            assert!(!error.contains("SECRET"), "{error}");
+        }
     }
 }
