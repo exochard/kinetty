@@ -1099,6 +1099,30 @@ fn an_archive_plays_for_who_typed_it() {
 }
 
 #[test]
+fn a_file_typed_the_long_way_round_is_still_typed() {
+    let dir = scratch("roundabout");
+    let film = clip(30);
+    let edits = format!("# mpv EDL v0\n{film},0,10\n");
+    std::fs::write(dir.join("list.edl"), edits).unwrap();
+    let packed = archive(&[("film.mkv", &std::fs::read(&film).unwrap())]);
+    std::fs::write(dir.join("films.zip"), packed).unwrap();
+    // From the folder the tests run in, up to the root and down again.
+    let here = std::env::current_dir().unwrap();
+    let up = "../".repeat(here.components().count() - 1);
+    let whole = dir.to_str().unwrap();
+    let part = format!("{up}{}", whole.trim_start_matches('/'));
+    for file in ["list.edl", "films.zip"] {
+        for folder in [format!("{whole}/"), format!("{whole}/."), part.clone()] {
+            let typed = format!("{folder}/{file}");
+            let mut t = Term::spawn("roundabout-tty", true, &args(&[&typed]), Stdio::null(), &[]);
+            assert!(t.playing(), "{typed}: {}", std::fs::read_to_string(&t.trace).unwrap());
+            t.send(b"q");
+            assert_eq!(t.wait_exit(), Some(0));
+        }
+    }
+}
+
+#[test]
 fn a_queue_keeps_no_file_a_server_named() {
     let (dir, private) = (scratch("served"), scratch("served-private"));
     let (named, typed) = (private.join("named.mkv"), dir.join("typed.mkv"));

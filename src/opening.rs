@@ -111,12 +111,12 @@ impl Rules {
     }
 }
 
-/// Whether the name of an entry and the path mpv plays are one. Before 0.42 mpv
-/// makes a path whole that was typed in part.
+/// Whether two names of a file are one. Before 0.42 mpv makes a path whole that
+/// was typed in part, and straightens one with `//` or `/./` in it.
 fn same(name: &str, path: &str) -> bool {
     let whole = |name: &str| std::fs::canonicalize(to_path(name)).ok();
-    let part = || scheme(name).is_none() && !name.starts_with('/') && name != "-";
-    name == path || part() && whole(name).is_some_and(|name| whole(path) == Some(name))
+    let file = || scheme(name).is_none() && name != "-";
+    name == path || file() && whole(name).is_some_and(|name| whole(path) == Some(name))
 }
 
 /// Decides about each item while mpv waits, in the order mpv asks.
@@ -257,7 +257,8 @@ impl Gate {
     /// Whether an item lies in an archive somebody typed. mpv makes a list of
     /// one, whose items name it once more.
     fn in_typed_archive(&self, item: &str, list: Option<&str>) -> bool {
-        archive(item).is_some_and(|file| list == Some(&file) && self.typed.contains(&file))
+        let typed = |file: &str| self.typed.iter().any(|typed| same(file, typed));
+        archive(item).is_some_and(|file| list.is_some_and(|list| same(list, &file)) && typed(&file))
     }
 }
 
