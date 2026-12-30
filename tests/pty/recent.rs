@@ -588,7 +588,8 @@ fn bash_completes_what_somebody_types() {
 #[test]
 fn zsh_completes_what_somebody_types() {
     let setup = "fpath=($COMPLETIONS $fpath); autoload -U compinit; compinit -u -D; setopt prompt_subst; PS1=$READY";
-    completes("zsh", &format!("echo '{setup}' > .zshrc; zsh -i"));
+    // Ubuntu's own files ask a question where others may write to its folders.
+    completes("zsh", &format!("echo '{setup}' > .zshrc; zsh --no-globalrcs -i"));
 }
 
 #[test]
