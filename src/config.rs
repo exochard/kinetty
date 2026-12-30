@@ -830,16 +830,15 @@ fn save_once(
             table.remove(name);
         }
     }
-    between();
-    let now = match std::fs::read_to_string(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        now => now.map_err(fail)?,
+    // Asked as late as can be: the disk may take a while.
+    let still = || {
+        between();
+        match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(text.is_empty()),
+            now => Ok(now? == text),
+        }
     };
-    if now != text {
-        return Ok(false);
-    }
-    crate::session::write_file(&path, doc.to_string().as_bytes(), mode).map_err(fail)?;
-    Ok(true)
+    crate::session::write_file_if(&path, doc.to_string().as_bytes(), mode, still).map_err(fail)
 }
 
 /// What became of one [`Saver::set`]. Values it replaced on the way are not

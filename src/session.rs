@@ -280,12 +280,14 @@ impl Manifest {
     pub fn parse(text: &str) -> Result<Self, ManifestError> {
         // Check the version before the shape, so a newer caller gets a
         // version message rather than an unknown-field one.
-        let probe: serde_json::Value = serde_json::from_str(text).map_err(|e| ManifestError::Parse(e.to_string()))?;
+        let probe: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| ManifestError::Parse(unquoted(&e.to_string())))?;
         let version = probe.get("contract").and_then(|v| v.as_u64()).unwrap_or(0);
         if version != u64::from(CONTRACT) {
             return Err(ManifestError::Contract(version));
         }
-        let mut m: Manifest = serde_json::from_value(probe).map_err(|e| ManifestError::Parse(e.to_string()))?;
+        let mut m: Manifest =
+            serde_json::from_value(probe).map_err(|e| ManifestError::Parse(unquoted(&e.to_string())))?;
         debug_assert_eq!(m.contract, CONTRACT);
         if m.source.is_empty() {
             return Err(ManifestError::Invalid("source is empty".into()));
@@ -314,6 +316,14 @@ impl Manifest {
             return Err(ManifestError::Invalid("sharpen must be between 0 and 1".into()));
         }
         Ok(m)
+    }
+}
+
+/// What serde says is wrong, without the text it found: that may be a header.
+fn unquoted(error: &str) -> String {
+    match (error.find("string \""), error.rfind("\", expected")) {
+        (Some(from), Some(to)) if from < to => format!("{}string{}", &error[..from], &error[to + 1..]),
+        _ => error.to_owned(),
     }
 }
 
@@ -391,6 +401,16 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
 /// Replace `path` through a temporary file beside it, so a reader never sees
 /// half of it. `mode` applies as given, whatever the umask.
 pub fn write_file(path: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
+    write_file_if(path, body, mode, || Ok(true)).map(drop)
+}
+
+/// The same, unless `still` says no once the disk has it all. Whether it did.
+pub fn write_file_if(
+    path: &Path,
+    body: &[u8],
+    mode: u32,
+    still: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("result");
     let mut suffix = String::new();
@@ -416,9 +436,11 @@ pub fn write_file(path: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
         .and_then(|_| file.write_all(body))
         .and_then(|_| file.sync_all());
     drop(file);
-    written.and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
+    let done = written.and_then(|_| Ok(still()? && std::fs::rename(&tmp, path).map(|()| true)?));
+    if !matches!(done, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
-    })
+    }
+    done
 }
 
 /// The event channel to the caller. A caller that stops reading never blocks
@@ -659,5 +681,12 @@ mod tests {
             last = line["position"].clone();
         }
         assert_eq!(last, 499);
+    }
+
+    #[test]
+    fn a_manifest_that_does_not_parse_keeps_its_headers() {
+        let text = r#"{"contract":1,"source":"/a.mkv","headers":"Authorization: \"SECRET\", expected"}"#;
+        let error = Manifest::parse(text).unwrap_err().to_string();
+        assert!(error.contains("expected a map") && !error.contains("SECRET"), "{error}");
     }
 }

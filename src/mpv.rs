@@ -229,7 +229,8 @@ impl Mpv {
             let (n, v) = (cstring(name).map_err(known)?, cstring(value).map_err(known)?);
             // SAFETY: the handle is live and both strings are NUL-terminated.
             let code = unsafe { ffi::mpv_set_option_string(mpv.raw(), n.as_ptr(), v.as_ptr()) };
-            check(code, || format!("option {}", shown([name.as_str(), value], "=")))?;
+            // The value may be a header, or hold one.
+            check(code, || format!("option {name}"))?;
         }
         // SAFETY: the handle is live and not yet initialized.
         check(unsafe { ffi::mpv_initialize(mpv.raw()) }, || "mpv_initialize".into())?;
@@ -828,9 +829,12 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.context, "change-list http-header-fields");
         }
-        for value in ["SECRET\0", "SECRET"] {
-            let name = "http-header-fields-nonsense".to_string();
-            let error = Mpv::new(&[(name, value.into())]).err().unwrap().to_string();
+        for (name, value) in [
+            ("http-header-fields-nonsense", "SECRET"),
+            ("volume", "SECRET\0"),
+            ("demuxer-lavf-o", "headers=Cookie: SECRET,Cookie: x"),
+        ] {
+            let error = Mpv::new(&[(name.into(), value.into())]).err().unwrap().to_string();
             assert!(!error.contains("SECRET"), "{error}");
         }
     }

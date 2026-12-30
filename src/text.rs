@@ -246,10 +246,14 @@ pub fn redact(text: &str) -> String {
         // What follows the colon is no port, so the password goes on behind
         // the space or the quote in it.
         let head = &rest[..rest[..end].find('/').unwrap_or(end)];
-        if !head.contains('@') && beside(head).is_some_and(|p| !port(p)) {
-            let start = text.len() - rest.len();
-            let at = user(start) - start;
-            if end < at && at < rest.len() {
+        let start = text.len() - rest.len();
+        let at = user(start + head.rfind('@').map_or(0, |at| at + 1)) - start;
+        if end < at && at < rest.len() {
+            let last = head.rsplit('@').next().unwrap_or(head);
+            let password = beside(last).is_some_and(|p| !port(p));
+            // The name of the user may hold a space as well.
+            let name = || head.len() == end && rest[end..at].contains(':') && !rest[end..at].contains('/');
+            if password || name() {
                 end = ends(at);
             }
         }
@@ -279,9 +283,12 @@ pub fn redact(text: &str) -> String {
 
 /// Whether the question mark at `at` ends the name of a file, as in `a.mkv?key`.
 fn file_query(word: &str, at: usize) -> bool {
-    let ext = word[..at].rsplit_once('.').map_or("", |(_, ext)| ext);
-    let known = !ext.is_empty() && ext.len() < 6 && ext.chars().all(|c| c.is_ascii_alphanumeric());
-    known && word[at + 1..].starts_with(|c: char| c.is_alphanumeric())
+    const MORE: [&str; 9] = ["ass", "jpg", "m3u", "m3u8", "mpd", "png", "srt", "ssa", "vtt"];
+    let ext = word[..at]
+        .rsplit_once('.')
+        .map_or("", |(_, ext)| ext)
+        .to_ascii_lowercase();
+    (MEDIA.contains(&&*ext) || MORE.contains(&&*ext)) && word[at + 1..].starts_with(|c: char| c.is_alphanumeric())
 }
 
 /// A word without the credentials of an address that does not look like one:
@@ -289,7 +296,8 @@ fn file_query(word: &str, at: usize) -> bool {
 fn disguised(word: &str) -> std::borrow::Cow<'_, str> {
     let lower = word.to_ascii_lowercase();
     if let Some(at) = lower.find("%3a%2f%2f") {
-        let plain = unescape(&word[at..]);
+        // What was hidden from `clean` until now.
+        let plain = clean(&unescape(&word[at..]));
         let inner = plain.to_ascii_lowercase();
         // Whoever wraps an address more than twice hides something.
         if inner.contains("%3a%2f%2f") || inner.contains("%253a") {
@@ -364,6 +372,15 @@ fn redact_address(address: &str, out: &mut String) {
             // A password may hold `?` or `#`, and a query may hold `@`. Unless
             // only one reading is left, nothing of it is safe to show.
             if past > 1 || port(last) || before.contains('@') || last.contains('@') {
+                out.push('…');
+                return;
+            }
+        }
+        // A password with an `@` and a `/`, or an `@` in the path.
+        if head[..cut].contains('@') && head[..cut].contains(':') {
+            let next = another(slash);
+            let end = query(from).min(scheme(from));
+            if slash < end && next < end {
                 out.push('…');
                 return;
             }
@@ -454,7 +471,10 @@ pub fn address_name(address: &str) -> String {
     // Where host and password cannot be told apart, what follows both can.
     let after = rest.rsplit('@').next().unwrap_or(rest);
     let rest = match shown.strip_suffix('…') {
-        Some(known) if !known.ends_with('?') => after.find('/').map_or("", |at| &after[at..]),
+        Some(known) if !known.ends_with('?') => {
+            let query = rest[..rest.len() - after.len()].contains(['?', '#']);
+            after.find('/').filter(|_| !query).map_or("", |at| &after[at..])
+        }
         _ => &shown,
     };
     let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
@@ -615,6 +635,11 @@ mod tests {
     #[test]
     fn a_password_with_anything_in_it_does_not_show() {
         let addresses = [
+            "ftp://John Smith:ZZ@host/film.mkv",
+            "https://me@x.org:ZZ/ZZ@host/v.mkv",
+            "https://me@x.org:ZZ ZZ@host/v.mkv",
+            "https://me:ZZ@ZZ/ZZ@host/v.mkv",
+            "http://host:8080?auth=a@b/ZZ.mp4",
             "https://ZZ:123/ZZ@host/v",
             "https://ZZ:/ZZ@host/v",
             "https://ZZ:80:123/ZZ@host/v",
@@ -648,6 +673,18 @@ mod tests {
             "https://h:80/a b@c",
         ] {
             assert_eq!(redact(text), text);
+        }
+        for sign in ["%1b]52;c;aGk=%07", "%0akinetty:", "%e2%80%ae", "%c2%9b", "%e2%80%8b"] {
+            let shown = safe(&format!("no x%3A%2F%2Fh/{sign}tail"));
+            assert_eq!(clean(&shown), shown, "{sign}");
+        }
+        for name in [
+            "Vol.2?Yes.mkv",
+            "What.If?s01.mkv: no such file",
+            "what?.mkv",
+            "Episode 1: Q&A.mkv",
+        ] {
+            assert_eq!(safe(name), name);
         }
         assert_eq!(address_name("https://h.example:80/@me/film.mkv"), "film.mkv");
     }
