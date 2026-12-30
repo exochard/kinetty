@@ -243,18 +243,29 @@ pub fn redact(text: &str) -> String {
             end.map_or(rest.len(), |(i, _)| from + i)
         };
         let mut end = ends(0);
+        // With an `@` in the same word the quote belongs to a password.
+        while rest[..end].contains(':')
+            && let Some(at) = rest[end..]
+                .split(char::is_whitespace)
+                .next()
+                .and_then(|word| word.find('@'))
+        {
+            end = ends(end + at);
+        }
         // What follows the colon is no port, so the password goes on behind
         // the space or the quote in it.
-        let head = &rest[..rest[..end].find('/').unwrap_or(end)];
-        let start = text.len() - rest.len();
-        let at = user(start + head.rfind('@').map_or(0, |at| at + 1)) - start;
+        // An address inside this one has a password of its own.
+        let inner = rest[..end].rfind("://").map_or(0, |at| at + 3);
+        let head = &rest[inner..rest[inner..end].find('/').map_or(end, |at| inner + at)];
+        let start = text.len() - rest.len() + inner;
+        let at = user(start + head.rfind('@').map_or(0, |at| at + 1)) - start + inner;
         if end < at && at < rest.len() {
             let last = head.rsplit('@').next().unwrap_or(head);
-            let password = beside(last).is_some_and(|p| !port(p));
+            let password = beside(last).is_some_and(|p| p.is_empty() || !port(p));
             // The name of the user may hold a space as well.
             // A number is a password when a user is named further on.
-            let number = head.len() == end && last.contains(':') && !rest[end..at].contains('/');
-            let name = || head.len() == end && rest[end..at].contains(':') && !rest[end..at].contains('/');
+            let number = inner + head.len() == end && last.contains(':') && !rest[end..at].contains('/');
+            let name = || inner + head.len() == end && rest[end..at].contains(':') && !rest[end..at].contains('/');
             if password || number || name() {
                 end = ends(at);
             }
@@ -378,11 +389,10 @@ fn redact_address(address: &str, out: &mut String) {
                 return;
             }
         }
-        // A password with an `@` and a `/`, or an `@` in the path.
-        if head[..cut].contains('@') && head[..cut].contains(':') {
+        // A password with an `@` and a `/`, or an `@` in the path or the query.
+        if head.contains('@') && head[..cut].contains(':') {
             let next = another(slash);
-            let end = query(from).min(scheme(from));
-            if slash < end && next < end {
+            if next < scheme(from) {
                 out.push('…');
                 return;
             }
@@ -411,6 +421,12 @@ fn redact_address(address: &str, out: &mut String) {
         let inner = scheme(shown);
         if inner < end {
             from = inner + 3;
+            // Unless it is a password that begins with two slashes.
+            let name = address[shown..inner].rfind('/').map_or(shown, |at| shown + at + 1);
+            if !crate::opening::network(&address[name..from]) && user(from) < address.len() {
+                out.push('…');
+                return;
+            }
             out.push_str(&address[shown..from]);
             continue;
         }
@@ -843,5 +859,35 @@ mod tests {
         assert_eq!(parse_clock("1:75"), None);
         assert_eq!(parse_clock(""), None);
         assert_eq!(parse_clock("a:b"), None);
+    }
+
+    #[test]
+    fn no_address_shows_its_password_or_its_query() {
+        const HIDDEN: &str = "zz9";
+        let parts = ["a", "7", ":", "/", "@", "?", "#", "&", "=", "%40", "'", "\"", ".", "é"];
+        let schemes = ["http", "rtsp", "edl://https", "https://proxy/https", "ytdl"];
+        let around = [
+            "",
+            "Opening '",
+            "'",
+            " failed",
+            "url=",
+            "\"",
+            ", ",
+            "(",
+            " two http://b/ ",
+        ];
+        crate::fuzz::written(20_000, &["x"], &["x"], |_, dice| {
+            let [before, behind, name, start, end] =
+                [&around[..], &around, &parts[..2], &parts, &parts].map(|from| dice.text(from, 3));
+            let (scheme, path) = (dice.pick(&schemes), dice.text(&["a", "/", ".", "7"], 4));
+            let address = match dice.below(2) {
+                0 => [scheme, "://u", &name, ":", &start, HIDDEN, &end, "@", "cdn.x/", &path].concat(),
+                _ => format!("{scheme}://cdn.x/{path}?k{name}={HIDDEN}{end}"),
+            };
+            let text = format!("{before}{address}{behind}");
+            let shown = redact(&text);
+            assert!(!shown.contains(HIDDEN), "{text}\n{shown}");
+        });
     }
 }
