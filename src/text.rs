@@ -252,8 +252,10 @@ pub fn redact(text: &str) -> String {
             let last = head.rsplit('@').next().unwrap_or(head);
             let password = beside(last).is_some_and(|p| !port(p));
             // The name of the user may hold a space as well.
+            // A number is a password when a user is named further on.
+            let number = head.len() == end && last.contains(':') && !rest[end..at].contains('/');
             let name = || head.len() == end && rest[end..at].contains(':') && !rest[end..at].contains('/');
-            if password || name() {
+            if password || number || name() {
                 end = ends(at);
             }
         }
@@ -642,6 +644,7 @@ mod tests {
             "http://host:8080?auth=a@b/ZZ.mp4",
             "https://ZZ:123/ZZ@host/v",
             "https://ZZ:/ZZ@host/v",
+            "https://ZZ:123 ZZ@host/v",
             "https://ZZ:80:123/ZZ@host/v",
             "https://[ZZ:ZZ]/ZZ@host/v",
             "https://ZZ:ZZ/ZZ@ZZ@host/v",

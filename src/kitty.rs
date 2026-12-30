@@ -374,10 +374,16 @@ impl Pool {
         // Pictures of several sizes can take turns, as those of a clip do. A
         // size nobody asks for any more goes after a while.
         let now = self.pictures;
+        let mut sizes = vec![len];
+        for (_, buffer) in self.free.iter().rev() {
+            if sizes.len() <= OTHERS && !sizes.contains(&buffer.len) {
+                sizes.push(buffer.len);
+            }
+        }
         let mut fitting = 0;
         self.free.retain(|(used, buffer)| {
             fitting += usize::from(buffer.len == len);
-            now - used <= STALE && (buffer.len != len || fitting <= SPARE + 1)
+            now - used <= STALE && sizes.contains(&buffer.len) && (buffer.len != len || fitting <= SPARE + 1)
         });
         let at = self.free.iter().rposition(|(_, buffer)| buffer.len == len)?;
         Some(self.free.remove(at).1)
@@ -404,6 +410,8 @@ impl Pool {
 const UNREAD: usize = 8;
 /// Idle buffers worth keeping.
 const SPARE: usize = 1;
+/// Other sizes worth keeping: an end of a clip and its strip.
+const OTHERS: usize = 2;
 /// How many pictures later a buffer of another size is given up. A film goes
 /// through them in a second or two.
 const STALE: u64 = 60;
@@ -817,6 +825,15 @@ mod tests {
         // Two sizes can take turns.
         drop(SharedFrame::create(7000).unwrap());
         assert_eq!(SharedFrame::create(6000).unwrap().buffer.as_ref().unwrap().name, own);
+        // A window on the move leaves only the latest sizes behind.
+        for size in 8000..8020 {
+            drop(SharedFrame::create(size).unwrap());
+        }
+        let sizes: std::collections::BTreeSet<_> = pool().free.iter().map(|(_, buffer)| buffer.len).collect();
+        assert!(sizes.len() <= OTHERS + 1, "{sizes:?}");
+        assert!(!shm_path(&own).exists());
+        drop(SharedFrame::create(6000).unwrap());
+        let own = pool().free.last().unwrap().1.name.clone();
         // Another size after a resize leaves none of the old one behind for long.
         for _ in 0..STALE + 2 {
             drop(SharedFrame::create(7000).unwrap());

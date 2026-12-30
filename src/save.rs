@@ -313,13 +313,23 @@ fn place(part: &Path, file: &Path, over: bool) -> std::io::Result<()> {
     }
 }
 
-/// Take the name with an empty file, which fails when there is one, and put
-/// the finished file in its place.
+/// Take the name with an empty file, which fails when there is one, and fill
+/// that. Whatever comes to the name later belongs to somebody else.
 fn claimed(part: &Path, file: &Path) -> std::io::Result<()> {
-    drop(fs::OpenOptions::new().write(true).create_new(true).open(file)?);
-    fs::rename(part, file).inspect_err(|_| {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut out = fs::OpenOptions::new().write(true).create_new(true).open(file)?;
+    let filled = fs::File::open(part).and_then(|mut part| {
+        std::io::copy(&mut part, &mut out)?;
+        out.sync_all()
+    });
+    let own = |other: fs::Metadata| {
+        out.metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == (other.dev(), other.ino()))
+    };
+    if filled.is_err() && fs::symlink_metadata(file).is_ok_and(own) {
         let _ = fs::remove_file(file);
-    })
+    }
+    filled.and_then(|()| fs::remove_file(part))
 }
 
 /// Rename unless there is a file of that name. False where the file system has

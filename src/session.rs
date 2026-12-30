@@ -321,10 +321,23 @@ impl Manifest {
 
 /// What serde says is wrong, without the text it found: that may be a header.
 fn unquoted(error: &str) -> String {
-    match (error.find("string \""), error.rfind("\", expected")) {
-        (Some(from), Some(to)) if from < to => format!("{}string{}", &error[..from], &error[to + 1..]),
-        _ => error.to_owned(),
+    for (kind, open, close) in [
+        ("string", "string \"", "\", expected"),
+        ("unknown field", "unknown field `", "`, expected"),
+        ("unknown variant", "unknown variant `", "`, expected"),
+    ] {
+        if let (Some(from), Some(to)) = (error.find(open), error.rfind(close))
+            && from < to
+        {
+            // The name of a field helps whoever wrote it, and looks like one.
+            let name = error.get(from + open.len()..to).unwrap_or_default();
+            if kind != "string" && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+                continue;
+            }
+            return format!("{}{kind}{}", &error[..from], &error[to + 1..]);
+        }
     }
+    error.to_owned()
 }
 
 /// Why playback ended, as the caller sees it.
@@ -688,5 +701,11 @@ mod tests {
         let text = r#"{"contract":1,"source":"/a.mkv","headers":"Authorization: \"SECRET\", expected"}"#;
         let error = Manifest::parse(text).unwrap_err().to_string();
         assert!(error.contains("expected a map") && !error.contains("SECRET"), "{error}");
+        let text = r#"{"contract":1,"source":"/a.mkv","result":"/r","Authorization: SECRET":true}"#;
+        let error = Manifest::parse(text).unwrap_err().to_string();
+        assert!(
+            error.contains("unknown field, expected") && !error.contains("SECRET"),
+            "{error}"
+        );
     }
 }

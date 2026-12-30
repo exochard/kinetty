@@ -6852,6 +6852,45 @@ fn whoever_stays_after_all_goes_on_with_the_film() {
 }
 
 #[test]
+fn a_picture_is_saved_once_its_folder_is_there() {
+    let dir = scratch("later");
+    let mut t = paused("later-term", &[&clip(6)], 120, 40);
+    let save = format!(":w {}/later/one.png\r", dir.display());
+    t.send(save.as_bytes());
+    t.sees("no folder");
+    std::fs::create_dir(dir.join("later")).unwrap();
+    t.send(save.as_bytes());
+    wait_for_trace(&t.trace, "say Saved", 1);
+    assert!(dir.join("later/one.png").exists());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(Duration::from_secs(20)), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_caller_hears_the_last_word_of_whoever_leaves() {
+    let dir = scratch("last-word");
+    let film = dir.join("long.mkv");
+    let noise = "testsrc2=size=1920x1080:rate=25:duration=120";
+    ffmpeg(&["-f", "lavfi", "-i", noise, "-c:v", "mpeg4", "-q:v", "3"], &film);
+    let (path, result) = manifest(&dir, film.to_str().unwrap(), "", None);
+    let trace = dir.join("trace.txt");
+    let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
+    let session = ["--session", path.to_str().unwrap()];
+    let mut t = Term::spawn("last-word-term", true, &session, Stdio::null(), &env);
+    assert!(t.playing(Duration::from_secs(60)));
+    t.send(format!(" :0\rv:1:58\rv:clip {}/one\r\r", dir.display()).as_bytes());
+    wait_for_trace(&trace, "say Saving", 1);
+    t.send(b":next\r");
+    t.sees("q leaves without it");
+    t.send(b"q");
+    assert!(t.wait_exit(Duration::from_secs(60)).is_some());
+    let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&result).unwrap()).unwrap();
+    assert_eq!(r["reason"], "quit", "{r}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_clip_replaces_a_file_only_for_the_key_that_says_so() {
     let dir = scratch("clip-over");
     std::fs::create_dir(dir.join("later")).unwrap();
@@ -6885,7 +6924,15 @@ fn a_paste_that_is_too_long_is_left_out_and_said_so() {
     t.see("what was typed, and why nothing came after it", |s| {
         s.iter().any(|r| r.contains(":vol 5") && r.contains("over 1 MiB"))
     });
-    t.send(b"\x1b[200~5\x1b[201~\r");
+    // Only the long one goes, also right behind another.
+    t.send(b"\x1b[200~5\x1b[201~");
+    t.send(b"\x1b[200~");
+    t.send(&vec![b'q'; (1 << 20) + 5]);
+    t.send(b"\x1b[201~");
+    t.see("both that were short enough", |s| {
+        s.iter().any(|r| r.contains(":vol 55") && r.contains("over 1 MiB"))
+    });
+    t.send(b"\r");
     t.sees("vol 55");
     t.send(b"q");
     assert_eq!(t.wait_exit(Duration::from_secs(20)), Some(0));

@@ -351,6 +351,7 @@ fn render_loop(
                     // Shared memory ran out or is refused: the terminal can
                     // still take the same frame inline.
                     transport = Transport::Direct;
+                    stats.drawing.store(false, Ordering::SeqCst);
                     stats.fell_back.store(true, Ordering::SeqCst);
                     crate::text::trace(&format!("shared memory failed ({e}); using direct transport"));
                     seen_gen = 0;

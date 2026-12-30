@@ -411,7 +411,7 @@ const NAMED_KEYS: &[&str] = &[
 
 fn valid_key_name(key: &str) -> bool {
     let mut base = key;
-    for modifier in ["super-", "ctrl-", "alt-", "shift-"] {
+    for modifier in ["meta-", "hyper-", "super-", "ctrl-", "alt-", "shift-"] {
         base = base.strip_prefix(modifier).unwrap_or(base);
     }
     base.chars().count() == 1
@@ -834,7 +834,8 @@ fn save_once(
         between();
         match std::fs::read_to_string(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(text.is_empty()),
-            now => Ok(now? == text),
+            // Somebody may have closed it to others, too.
+            now => Ok(now? == text && std::fs::metadata(&path)?.permissions().mode() & 0o777 == mode),
         }
     };
     crate::session::write_file_if(&path, doc.to_string().as_bytes(), mode, still).map_err(fail)

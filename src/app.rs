@@ -55,6 +55,8 @@ pub enum AppEvent {
     Saved,
     /// The first picture has been drawn.
     Drawn,
+    /// A paste is over.
+    Pasted,
     /// A paste was too long to be taken.
     TooLong,
 }
@@ -1013,6 +1015,7 @@ impl InputThread {
                 for input in inputs {
                     match input {
                         Input::Read(id) => frames.read(id, now),
+                        Input::Pasted => drop(tx.send(AppEvent::Pasted)),
                         Input::TooLong => drop(tx.send(AppEvent::TooLong)),
                         Input::Event(ev) => {
                             if matches!(&ev, TermEvent::Key(k) if key_name(k).as_deref() == Some("ctrl-c")) {
@@ -1038,9 +1041,12 @@ impl InputThread {
     }
 }
 
+/// Held with a letter, these type nothing.
+const COMMANDS: KeyModifiers = KeyModifiers::SUPER.union(KeyModifiers::HYPER).union(KeyModifiers::META);
+
 /// Turn a key event into the name used by bindings ("space", "shift-left").
 pub fn key_name(k: &KeyEvent) -> Option<String> {
-    const ALONE: KeyModifiers = KeyModifiers::ALT.union(KeyModifiers::SUPER);
+    const ALONE: KeyModifiers = KeyModifiers::ALT.union(COMMANDS);
     let held = |any: KeyModifiers| k.modifiers.intersects(any);
     let with = |shift: bool, name: String| {
         let mut name = if shift { format!("shift-{name}") } else { name };
@@ -1048,6 +1054,8 @@ pub fn key_name(k: &KeyEvent) -> Option<String> {
             (KeyModifiers::ALT, "alt"),
             (KeyModifiers::CONTROL, "ctrl"),
             (KeyModifiers::SUPER, "super"),
+            (KeyModifiers::HYPER, "hyper"),
+            (KeyModifiers::META, "meta"),
         ] {
             if held(modifier) {
                 name = format!("{word}-{name}");
@@ -1659,6 +1667,8 @@ impl App {
                 && self.ui.pending_seek.is_none()
                 && self.media.seeking.is_none()
                 && self.media.can_seek()
+                // mpv may not have told of a pause yet.
+                && !self.paused()
                 && let Some(id) = self.move_to(active.end, Motion::Automatic, None)
             {
                 // Taken once whatever the answer; it is announced when mpv confirms the seek.
@@ -1818,6 +1828,10 @@ impl App {
                 ed.insert(&text);
                 self.follow_filter();
                 true
+            }
+            AppEvent::Pasted => {
+                self.ui.before_paste = None;
+                false
             }
             AppEvent::TooLong => {
                 if self.ui.prompt.is_none() {
@@ -2141,6 +2155,7 @@ impl App {
         self.ui.menus.retain(|m| m.kind != MenuKind::Dialogue);
         self.ui.kept_filter = None;
         self.ui.prompt_target = None;
+        self.ui.before_paste = None;
         self.close_precision(io);
         self.drop_clip(io);
         self.nav = crate::navigation::Navigation {
@@ -2191,10 +2206,18 @@ impl App {
 
     /// The first picture is there, or there is nothing to wait for.
     fn let_go(&mut self) {
-        if self.held.take().is_some_and(|held| !held.paused) {
+        let Some(held) = &mut self.held else { return };
+        if !held.paused {
             self.next_request += 1;
-            let _ = self.engine.command_async(self.next_request, &["set", "pause", "no"]);
+            if let Err(e) = self.engine.command_async(self.next_request, &["set", "pause", "no"]) {
+                // `tick` comes back to it.
+                crate::text::trace(&format!("not started yet: {}", e.message));
+                held.loaded.get_or_insert_with(Instant::now);
+                return;
+            }
+            self.pausing = Some((self.next_request, false));
         }
+        self.held = None;
     }
 
     /// Whether the film stands still, or will once mpv has done what it was
@@ -2686,6 +2709,8 @@ impl App {
     fn stay(&mut self) {
         if let Some(paused) = self.leaving.take() {
             self.end = None;
+            // What a caller was to play next goes with it.
+            (self.quality_pick, self.episode_pick) = (None, None);
             self.set_prop("pause", if paused { "yes" } else { "no" }.into());
             self.say_saving();
         }
@@ -2694,7 +2719,12 @@ impl App {
     /// Leave, the second time without waiting for anything.
     fn quit(&mut self) {
         self.hurried |= self.end.is_some();
-        self.end.get_or_insert((EndKind::Quit, None));
+        // The last word of the viewer counts, also over the next episode. How
+        // the film ended by itself stays.
+        if self.end.is_none() || self.can_stay() {
+            self.end = Some((EndKind::Quit, None));
+            (self.quality_pick, self.episode_pick) = (None, None);
+        }
     }
 
     fn chapter_step(&mut self, forward: bool) {
@@ -3301,6 +3331,8 @@ impl App {
             return;
         }
         self.ui.history.record(ed.text.clone());
+        // Now the disk is asked itself.
+        *self.likely.borrow_mut() = None;
         let cmd = match command::resolve(&ed.text, &self.settings.aliases) {
             Ok(c) => c,
             Err(e) => {
@@ -3667,7 +3699,7 @@ impl App {
 
     fn prompt_key(&mut self, k: KeyEvent, io: &mut Io<'_>) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        let command = ctrl || k.modifiers.contains(KeyModifiers::SUPER);
+        let command = ctrl || k.modifiers.intersects(COMMANDS);
         self.ui.before_paste = None;
         let Some(ed) = self.ui.prompt.as_mut() else { return };
         match k.code {
@@ -4116,9 +4148,12 @@ impl App {
         self.redraw_clip();
         self.ui.wave_shown = None;
         io.renderer.redraw();
-        let _ = self
-            .engine
-            .command(&["set", "pause", if was_paused { "yes" } else { "no" }]);
+        // One that waits for its first picture starts with that.
+        if self.held.is_none() {
+            let _ = self
+                .engine
+                .command(&["set", "pause", if was_paused { "yes" } else { "no" }]);
+        }
         // Not `clear`: it asks for the cursor position through stdout, which
         // may be a file or a caller's pipe.
         if let Ok(area) = io.terminal.size() {

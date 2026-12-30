@@ -308,10 +308,13 @@ pub fn write(mut job: Job, part: &Path, order: &Order, mut news: impl FnMut()) -
         for (_, value) in job.now.iter_mut().filter(|(name, _)| *name == "aid") {
             *value = "no".into();
         }
+        job.files.retain(|(name, _)| *name != "aid");
         // The first encoder may still hold its file, which goes without a name.
         std::fs::remove_file(part).map_err(|e| e.to_string())?;
         std::fs::File::create_new(part).map_err(|e| e.to_string())?;
-        encode(&job, part, order, &mut news)?;
+        if encode(&job, part, order, &mut news)? == Sound::Over {
+            return Err("nothing more comes from the film".into());
+        }
     }
     Ok(())
 }
@@ -636,18 +639,18 @@ fn playing_time(file: &Path) -> std::io::Result<Option<f64>> {
         let read = 16.min(length - at) as usize;
         file.read_exact(&mut head[..read])?;
         let short = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
-        let size = match short {
-            0 => length - at,
-            1 if read == 16 => u64::from_be_bytes(head[8..].try_into().expect("eight bytes")),
-            size => u64::from(size),
+        let (size, own) = match short {
+            0 => (length - at, 8),
+            1 if read == 16 => (u64::from_be_bytes(head[8..].try_into().expect("eight bytes")), 16),
+            size => (u64::from(size), 8),
         };
-        if size < 8 || size > length - at {
+        if size < own || size > length - at {
             return Ok(None);
         }
         if &head[4..8] == b"moov" {
             let mut body = Vec::new();
-            file.seek(SeekFrom::Start(at + 8))?;
-            (&mut file).take(size - 8).read_to_end(&mut body)?;
+            file.seek(SeekFrom::Start(at + own))?;
+            (&mut file).take(size - own).read_to_end(&mut body)?;
             index = Some(body);
         }
         at += size;
@@ -807,10 +810,19 @@ mod tests {
         );
         let film = header(b"mvhd", 1, &[0, 1, 0, 2, 1000, 0, 4000]);
         let long = part(b"moov", &[film, track(1, &[0, 1, 0, 2, 1, 0, 0, 4000])].concat());
+        // The same with its size behind its name.
+        let far = [
+            &[0, 0, 0, 1][..],
+            b"moov",
+            &(short.len() as u64 + 8).to_be_bytes(),
+            &short[8..],
+        ]
+        .concat();
         let (start, film) = (part(b"ftyp", &[7; 4]), part(b"mdat", &[7; 9]));
         for (parts, time) in [
             ([&start[..], &short, &film], Some(2.5)),
             ([&start[..], &long, &film], Some(4.0)),
+            ([&start[..], &far, &film], Some(2.5)),
             ([&start[..], &film, &[]], None),
             ([&start[..], &short, &film[..12]], None),
             ([&[], &[], &[]], None),
