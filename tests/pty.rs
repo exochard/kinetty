@@ -174,8 +174,11 @@ fn loads(trace: &Path) -> usize {
     log.lines().filter(|l| *l == "file loaded").count()
 }
 
+/// A new folder each time: tests run side by side, and two may choose one name.
 fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}-{made}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("config")).unwrap();
     dir
@@ -3540,7 +3543,7 @@ fn the_picture_on_the_screen_is_saved_and_replaced_only_when_asked() {
     save(&mut t, &format!(":w {}", shot.display()), "say Not saved: ");
     assert_eq!(std::fs::read(&shot).unwrap(), b"mine");
     // One way to name the file, before, in the refusal and after.
-    let short = format!("save-{}/shot.png", std::process::id());
+    let short = format!("{}/shot.png", dir.file_name().unwrap().display());
     t.sees(&format!("{short} exists (:w! replaces it)"));
     t.send(format!(":w! {}/config/../shot", dir.display()).as_bytes());
     t.see("the file", |s| {
@@ -3585,7 +3588,9 @@ fn a_picture_on_its_way_is_there_when_the_player_ends() {
             assert!(file.ends_with(b"IEND\xaeB`\x82") && told.is_empty(), "{told}");
         } else {
             assert_eq!(file, b"mine", "{keys:?}");
-            assert!(told.contains("not saved: ") && told.contains("shot.png"), "{told}");
+            // On a busy machine the player gives up closing, and says it may be.
+            let said = ["not saved: ", "may not be saved: "].iter().any(|s| told.contains(s));
+            assert!(said && told.contains("shot.png"), "{told}");
         }
         assert_eq!(begun(), 0, "{keys:?} left a file behind");
     }
@@ -5613,7 +5618,7 @@ fn udp_ports(pid: u32) -> Vec<String> {
 fn waits_at(args: &[&str]) -> Option<Vec<String>> {
     let mut t = Term::spawn("inner-ports-tty", true, args, Stdio::null(), &[]);
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(10) {
+    while start.elapsed() < PATIENCE {
         let ports = udp_ports(t.child.id());
         if !ports.is_empty() {
             return Some(ports);

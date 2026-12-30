@@ -2712,6 +2712,7 @@ impl App {
             // What a caller was to play next goes with it.
             (self.quality_pick, self.episode_pick) = (None, None);
             self.set_prop("pause", if paused { "yes" } else { "no" }.into());
+            self.reveal();
             self.say_saving();
         }
     }

@@ -597,6 +597,16 @@ mod tests {
 
     #[test]
     fn an_address_of_many_addresses_is_read_once() {
+        // The time of this thread alone: others may keep the processor busy.
+        let spent = || {
+            let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: the call writes to the struct it is lent.
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
+                0
+            );
+            std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+        };
         for piece in [
             "x/://",
             "a://",
@@ -607,9 +617,9 @@ mod tests {
             "u:p/?@x/://",
         ] {
             let long = format!("see https://{}end?key=secret", piece.repeat(200_000));
-            let start = std::time::Instant::now();
+            let start = spent();
             let shown = redact(&long);
-            assert!(start.elapsed() < std::time::Duration::from_secs(2), "{piece}");
+            assert!(spent() - start < std::time::Duration::from_secs(2), "{piece}");
             assert!(!shown.contains("secret") && !shown.contains("u:p"), "{piece}");
         }
     }
