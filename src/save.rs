@@ -211,6 +211,8 @@ pub struct Saving {
     pub whole: String,
     /// Left behind only by a process that ends in the middle.
     pub part: PathBuf,
+    /// A clip takes long enough to tell how far it is. A picture does not.
+    slow: bool,
     order: Order,
     done: Arc<AtomicBool>,
     thread: JoinHandle<Result<u64, String>>,
@@ -238,7 +240,7 @@ impl Saving {
             order.writes()?;
             begin(part)?.write_all(&png).map_err(|e| said(&e))
         };
-        Self::start(file, name, over, make, wake)
+        Self::start(file, name, over, false, make, wake)
     }
 
     /// `make` writes the clip into the file it is given, which is there.
@@ -254,13 +256,14 @@ impl Saving {
             drop(begin(part)?);
             make(part, order)
         };
-        Self::start(file, name, over, make, wake)
+        Self::start(file, name, over, true, make, wake)
     }
 
     fn start(
         file: PathBuf,
         name: String,
         over: bool,
+        slow: bool,
         make: impl FnOnce(&Path, &Order) -> Result<(), String> + Send + 'static,
         wake: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<Self> {
@@ -297,15 +300,16 @@ impl Saving {
             name,
             whole,
             part,
+            slow,
             order,
             done,
             thread,
         })
     }
 
-    /// How much of it is there, once that is known.
+    /// How much of it is there.
     pub fn percent(&self) -> Option<u32> {
-        Some(self.order.percent.load(Ordering::SeqCst)).filter(|percent| *percent > 0)
+        self.slow.then(|| self.order.percent.load(Ordering::SeqCst))
     }
 
     pub fn done(&self) -> bool {

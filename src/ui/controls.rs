@@ -217,6 +217,10 @@ pub(super) fn layout_foot(app: &App, l: &mut Layout, c: Place, t: f64, note: Opt
         return layout_precise(app, l, p, c, g);
     }
     let mut right = differs(app, g);
+    // Nothing competes with a question.
+    if app.asks_to_leave() {
+        right.clear();
+    }
     let wide = |right: &[(String, Role, Option<Hit>)]| right.iter().map(|(t, ..)| width(t) + 2).sum::<usize>();
     let whole = usize::from(c.w);
     if let Some(note) = note {
@@ -480,8 +484,16 @@ pub(super) fn layout_one_row(app: &App, l: &mut Layout, visible: bool, t: f64, n
     }
 }
 
-fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, c: Place, g: &Glyph) {
+fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, mut c: Place, g: &Glyph) {
     let y = c.y + 1;
+    // Whoever types `:cancel` wants to see how far it is, as long as what is
+    // typed and what is said about it have room.
+    let badge = app.saving_badge();
+    if let Some(text) = badge.filter(|text| width(&ed.text) + width(text) + 32 <= c.w.into()) {
+        let w = width(&text) as u16;
+        push(&mut l.items, c.right() - w, y, vec![(text, Role::Accent)], None, true);
+        c.w -= w + 2;
+    }
     let spans = prompt_spans(ed, c.w.saturating_sub(1).into(), g.ell, app.ui.searching);
     let x = push(&mut l.items, c.x, y, spans, None, true);
     // Right after what is typed, where the eyes are.

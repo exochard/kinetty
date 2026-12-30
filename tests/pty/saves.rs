@@ -187,7 +187,9 @@ fn whoever_stays_after_all_goes_on_with_the_film() {
     wait_for_trace(&trace, "say Saving", 1);
     t.send(b"q");
     t.see("the way out and the way back", |s| {
-        s.iter().any(|r| r.contains("q leaves without it  Esc stays")) && s.iter().any(|r| r.contains("PAUSE"))
+        s.iter()
+            .any(|r| r.contains("q leaves without it  Esc stays") && !r.contains("loop "))
+            && s.iter().any(|r| r.contains("PAUSE"))
     });
     t.send(b"\x1b");
     t.see("the film again", |s| {
@@ -279,7 +281,9 @@ fn a_clip_on_its_way_stays_in_sight_until_it_is_cancelled() {
     t.resize(120, 40);
     // The one begun last goes first, and says so beforehand.
     t.send(b":cancel");
-    foot(&t, "which one", &|r| r.contains("stop saving two.mp4"));
+    foot(&t, "which one", &|r| {
+        r.contains("stop saving two.mp4") && r.contains("  saving ") && r.contains('%')
+    });
     t.send(b"\r");
     wait_for_trace(&trace, "say Stopped saving", 1);
     foot(&t, "the other one", &|r| {
