@@ -178,7 +178,7 @@ fn run<T: From<Thumb>>(
         mpv.command(&["change-list", "http-header-fields", "append", h])?;
     }
     mpv.hook_opening()?;
-    let mut ctx = RenderContext::new_sw(mpv.clone())?;
+    let mut ctx = RenderContext::new_sw(mpv.clone(), Arc::default())?;
     let mut door = Door::new(rules);
     mpv.command(&["loadfile", source])?;
     // Wait for the file to open before taking requests.

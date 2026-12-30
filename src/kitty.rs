@@ -245,27 +245,41 @@ struct Buffer {
 // SAFETY: the mapping belongs to this value alone and has no thread affinity.
 unsafe impl Send for Buffer {}
 
+static NAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn shm_name() -> String {
-    use std::sync::atomic::AtomicU64;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     format!(
         "/kinetty-{}-{}",
         std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
+        NAMES.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// Make something under a name nobody has. A player in another container may
+/// have the same process number, and one that was killed leaves its names.
+fn under_a_name<T>(make: impl Fn(&str) -> io::Result<T>) -> io::Result<(String, T)> {
+    loop {
+        let name = shm_name();
+        match make(&name) {
+            Ok(made) => return Ok((name, made)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 impl Buffer {
     fn new(len: usize) -> io::Result<Self> {
-        let name = shm_name();
-        let c = CString::new(name.clone()).map_err(io::Error::other)?;
-        // SAFETY: c is NUL-terminated; O_EXCL makes the name ours alone.
-        let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: fd is a fresh descriptor we own.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let (name, fd) = under_a_name(|name| {
+            let c = CString::new(name).map_err(io::Error::other)?;
+            // SAFETY: c is NUL-terminated; O_EXCL makes the name ours alone.
+            let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fd is a fresh descriptor we own.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        })?;
         let mapped = (|| {
             // SAFETY: fd is a valid descriptor; the lock ends with it.
             unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -389,8 +403,7 @@ impl SharedFrame {
             Some(b) => b,
             None => Buffer::new(len)?,
         };
-        let name = shm_name();
-        std::fs::hard_link(shm_path(&buffer.name), shm_path(&name))?;
+        let (name, ()) = under_a_name(|name| std::fs::hard_link(shm_path(&buffer.name), shm_path(name)))?;
         Ok(SharedFrame {
             name,
             buffer: Some(buffer),
@@ -854,5 +867,20 @@ mod tests {
         let mut px = vec![1, 2, 3, 0, 4, 5, 6, 9];
         make_opaque(&mut px);
         assert_eq!(px, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn names_left_by_another_with_the_same_number_are_passed_over() {
+        let _alone = alone();
+        let next = NAMES.load(Ordering::Relaxed);
+        let left: Vec<_> = (next..next + 40)
+            .map(|n| shm_path(&format!("/kinetty-{}-{n}", std::process::id())))
+            .filter(|path| File::create_new(path).is_ok())
+            .collect();
+        let shared = SharedFrame::create(12).map(|mut frame| frame.bytes().len());
+        for path in left {
+            let _ = std::fs::remove_file(path);
+        }
+        assert_eq!(shared.unwrap(), 12);
     }
 }

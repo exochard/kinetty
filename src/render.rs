@@ -134,31 +134,33 @@ impl Renderer {
         let target = Arc::new(Mutex::new((Target::default(), 0u64)));
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
+        // Whichever context draws, it is woken through this one.
+        let signal = Arc::new(crate::mpv::UpdateSignal::default());
         let (stills, asked) = mpsc::channel();
         // The GL context belongs to the thread that renders, so the render
-        // context is made there and only its signal comes back.
+        // context is made there.
         let (ready_tx, ready_rx) = mpsc::channel();
         let handle = {
-            let (target, stop, stats) = (target.clone(), stop.clone(), stats.clone());
+            let (target, stop, stats, signal) = (target.clone(), stop.clone(), stats.clone(), signal.clone());
             std::thread::Builder::new()
                 .name("render".into())
                 .spawn(move || {
-                    let ctx = match open_context(mpv, &stats) {
+                    let ctx = match open_context(mpv, &stats, &signal) {
                         Ok(ctx) => ctx,
                         Err(e) => {
                             let _ = ready_tx.send(Err(e));
                             return;
                         }
                     };
-                    let _ = ready_tx.send(Ok(ctx.signal()));
-                    render_loop(ctx, screen, out, target, asked, stop, stats)
+                    let _ = ready_tx.send(Ok(()));
+                    render_loop(ctx, signal, screen, out, target, asked, stop, stats)
                 })
                 .map_err(|e| crate::mpv::Error {
                     context: "render thread".into(),
                     message: e.to_string(),
                 })?
         };
-        let signal = ready_rx.recv().map_err(|_| crate::mpv::Error {
+        ready_rx.recv().map_err(|_| crate::mpv::Error {
             context: "render thread".into(),
             message: "stopped before rendering".into(),
         })??;
@@ -217,11 +219,17 @@ impl Drop for Renderer {
 }
 
 /// The GPU renderer when a headless OpenGL context opens, else software.
-/// KINETTY_RENDERER=software keeps to the software one.
-fn open_context(mpv: Arc<Mpv>, stats: &Stats) -> Result<RenderContext, crate::mpv::Error> {
-    let wanted_gpu = std::env::var("KINETTY_RENDERER").map_or(true, |v| v != "software");
-    if wanted_gpu {
-        match crate::gl::Surface::new().and_then(|s| RenderContext::new_gl(mpv.clone(), s).map_err(|e| e.to_string())) {
+/// KINETTY_RENDERER=software keeps to the software one, and =gpu takes OpenGL
+/// even where the processor does its work.
+fn open_context(
+    mpv: Arc<Mpv>,
+    stats: &Stats,
+    signal: &Arc<crate::mpv::UpdateSignal>,
+) -> Result<RenderContext, crate::mpv::Error> {
+    let wanted = std::env::var("KINETTY_RENDERER").unwrap_or_default();
+    if wanted != "software" {
+        let open = |s| RenderContext::new_gl(mpv.clone(), s, signal.clone()).map_err(|e| e.to_string());
+        match crate::gl::Surface::new(wanted == "gpu").and_then(open) {
             Ok(ctx) => {
                 stats.gpu.store(true, Ordering::SeqCst);
                 return Ok(ctx);
@@ -232,7 +240,7 @@ fn open_context(mpv: Arc<Mpv>, stats: &Stats) -> Result<RenderContext, crate::mp
             }
         }
     }
-    RenderContext::new_sw(mpv)
+    RenderContext::new_sw(mpv, signal.clone())
 }
 
 /// Consecutive failures before the viewer is told the picture stopped.
@@ -255,8 +263,10 @@ fn hold(signal: &crate::mpv::UpdateSignal, due: Instant, ahead: Duration) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_loop(
     mut ctx: RenderContext,
+    signal: Arc<crate::mpv::UpdateSignal>,
     screen: kitty::Answers,
     out: FrameSender,
     target: Arc<Mutex<(Target, u64)>>,
@@ -265,7 +275,6 @@ fn render_loop(
     stats: Arc<Stats>,
 ) {
     let mut transport = screen.transport;
-    let mut signal = ctx.signal();
     let mut seen_gen = 0u64;
     let mut failures = 0u32;
     let mut started = false;
@@ -367,7 +376,7 @@ fn render_loop(
                 }
                 let mpv = ctx.mpv();
                 drop(ctx);
-                ctx = match RenderContext::new_sw(mpv) {
+                ctx = match RenderContext::new_sw(mpv, signal.clone()) {
                     Ok(c) => c,
                     Err(sw) => {
                         *stats.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(sw.to_string());
@@ -376,7 +385,6 @@ fn render_loop(
                 };
                 stats.gpu.store(false, Ordering::SeqCst);
                 *stats.gpu_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
-                signal = ctx.signal();
                 seen_gen = 0;
                 started = false;
                 continue;

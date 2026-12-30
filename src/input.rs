@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -460,6 +460,10 @@ pub struct Listener {
     resized: UnixStream,
     decoder: Decoder,
     early: Vec<Input>,
+    /// When the terminal last said something.
+    fed: Instant,
+    /// The signal's pipe is closed, and asking it again returns at once.
+    deaf: bool,
 }
 
 impl Listener {
@@ -472,6 +476,8 @@ impl Listener {
             resized,
             decoder,
             early,
+            fed: Instant::now(),
+            deaf: false,
         }
     }
 
@@ -480,15 +486,20 @@ impl Listener {
         if !self.early.is_empty() {
             return Ok(Heard::Inputs(std::mem::take(&mut self.early)));
         }
-        let limit = self.decoder.patience().unwrap_or(limit);
+        // Who listens may have to leave before a sequence is given up.
+        let given_up = self.decoder.patience().map(|patience| self.fed + patience);
+        let left = given_up.map(|at| at.saturating_duration_since(Instant::now()));
+        let limit = left.map_or(limit, |left| left.min(limit));
         let poll = |fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        let mut fds = [poll(self.tty.as_raw_fd()), poll(self.resized.as_raw_fd())];
+        // `poll` passes over a negative one.
+        let resized = if self.deaf { -1 } else { self.resized.as_raw_fd() };
+        let mut fds = [poll(self.tty.as_raw_fd()), poll(resized)];
         // SAFETY: two valid pollfds for the duration of the call.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, limit.as_millis() as i32) };
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, limit.as_micros().div_ceil(1000) as i32) };
         if n < 0 {
             let e = io::Error::last_os_error();
             return match e.kind() {
@@ -498,7 +509,9 @@ impl Listener {
         }
         let mut inputs = Vec::new();
         if n == 0 {
-            self.decoder.give_up(&mut inputs);
+            if given_up.is_some_and(|at| at <= Instant::now()) {
+                self.decoder.give_up(&mut inputs);
+            }
             return Ok(if inputs.is_empty() {
                 Heard::Nothing
             } else {
@@ -506,9 +519,13 @@ impl Listener {
             });
         }
         let mut buf = [0; 4096];
-        if fds[1].revents != 0 {
-            let _ = self.resized.read(&mut buf);
+        // Nobody is left at the other end when it says anything else.
+        if fds[1].revents & libc::POLLIN != 0 && self.resized.read(&mut buf).is_ok_and(|n| n > 0) {
             return Ok(Heard::Resized);
+        }
+        if fds[0].revents == 0 {
+            self.deaf |= fds[1].revents != 0;
+            return Ok(Heard::Nothing);
         }
         if fds[0].revents & libc::POLLIN == 0 {
             return Ok(Heard::Closed);
@@ -516,6 +533,7 @@ impl Listener {
         match self.tty.read(&mut buf) {
             Ok(0) => Ok(Heard::Closed),
             Ok(n) => {
+                self.fed = Instant::now();
                 self.decoder.feed(&buf[..n], &mut inputs);
                 Ok(Heard::Inputs(inputs))
             }
@@ -752,5 +770,36 @@ mod tests {
         }
         // One that never ends does not hold up the keys behind it for good.
         assert!(keys(b"\x1b_Gi=1;OK").is_empty());
+    }
+
+    #[test]
+    fn whoever_listens_is_not_held_by_a_sequence_without_an_end() {
+        let (tty, mut terminal) = UnixStream::pair().unwrap();
+        let (resized, signal) = UnixStream::pair().unwrap();
+        let tty = File::from(std::os::fd::OwnedFd::from(tty));
+        let mut listener = Listener::new(tty, resized, b"");
+        std::io::Write::write_all(&mut terminal, b"\x1b_Gi=5").unwrap();
+        let limit = Duration::from_millis(20);
+        assert!(matches!(listener.listen(limit), Ok(Heard::Inputs(i)) if i.is_empty()));
+        // The end of the signal's pipe is no news either.
+        drop(signal);
+        let start = Instant::now();
+        for _ in 0..5 {
+            assert!(matches!(listener.listen(limit), Ok(Heard::Nothing)));
+        }
+        assert!((Duration::from_millis(60)..Duration::from_secs(5)).contains(&start.elapsed()));
+        std::io::Write::write_all(&mut terminal, b";OK\x1b\\").unwrap();
+        assert!(matches!(listener.listen(limit), Ok(Heard::Inputs(i)) if i == [Input::Read(5)]));
+        // The Escape key still comes on its own.
+        std::io::Write::write_all(&mut terminal, b"\x1b").unwrap();
+        assert!(matches!(listener.listen(limit), Ok(Heard::Inputs(i)) if i.is_empty()));
+        let next: Vec<_> = (0..20)
+            .filter_map(|_| match listener.listen(limit) {
+                Ok(Heard::Inputs(i)) => Some(i),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(next, [key(KeyCode::Esc, KeyModifiers::NONE)]);
     }
 }

@@ -345,6 +345,7 @@ impl Rescue {
         // Dropped after a normal end it would clear the screen the shell has back.
         let session = std::mem::ManuallyDrop::new(session.copy()?);
         let (slots, end) = (writer.slots.clone(), signals.end.clone());
+        let cancel = writer.cancel.try_clone()?;
         // stderr is silent, and the terminal may take nothing more.
         let news = quiet.0.is_some().then(|| session.tty.try_clone()).transpose()?;
         let (closing, rx) = mpsc::channel::<()>();
@@ -376,6 +377,7 @@ impl Rescue {
             crate::text::trace("mpv did not let go; leaving without it");
             slots.held.store(true, Ordering::SeqCst);
             slots.settle(Instant::now(), || hung_up(&session.tty));
+            slots.cut(&cancel);
             // Ends a picture that was cut short.
             let _ = write_within(&session.tty, b"\x1b\\", Duration::from_millis(200));
             // Restores the modes even when the screen takes no more output.
@@ -465,6 +467,10 @@ struct Slots {
     stills: Mutex<Vec<Frame>>,
     woken: AtomicBool,
     held: AtomicBool,
+    /// The writer is to stop in the middle of whatever it writes, and whether
+    /// it writes at this moment.
+    cut: AtomicBool,
+    writes: AtomicBool,
     spare: Mutex<Option<Vec<u8>>>,
     write_us: AtomicU64,
     last_write_us: AtomicU64,
@@ -474,6 +480,17 @@ struct Slots {
 }
 
 impl Slots {
+    /// Stop the writer wherever it is, so that somebody else may write.
+    fn cut(&self, cancel: &UnixStream) {
+        self.cut.store(true, Ordering::SeqCst);
+        let _ = cancel.shutdown(std::net::Shutdown::Both);
+        // One write to a terminal that takes it is over in no time.
+        let start = Instant::now();
+        while self.writes.load(Ordering::SeqCst) && start.elapsed() < Duration::from_millis(200) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Wait for the answers on their way.
     fn settle(&self, start: Instant, gone: impl Fn() -> bool) {
         while !gone() {
@@ -603,11 +620,15 @@ impl FrameSender {
 struct Output {
     tty: File,
     cancel: UnixStream,
+    slots: Arc<Slots>,
 }
 
 impl Write for Output {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         loop {
+            if self.slots.cut.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "terminal output stopped"));
+            }
             match self.tty.write(data) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 result => return result,
@@ -652,19 +673,22 @@ impl Writer {
     /// The writer takes the screen for `session` along with the first picture.
     pub fn spawn(session: &Session, link: Link) -> io::Result<Self> {
         let (cancel, wake) = UnixStream::pair()?;
-        let tty = Output {
-            tty: output_tty()?,
-            cancel: wake,
-        };
         let (tx, rx) = mpsc::channel();
         let slots = Arc::new(Slots {
             link: Mutex::new(link),
             ..Slots::default()
         });
+        let tty = Output {
+            tty: output_tty()?,
+            cancel: wake,
+            slots: slots.clone(),
+        };
         let (theirs, taken) = (slots.clone(), session.taken.clone());
-        let handle = std::thread::Builder::new()
-            .name("tty-writer".into())
-            .spawn(move || write_loop(tty, rx, &theirs, &taken))?;
+        let handle = std::thread::Builder::new().name("tty-writer".into()).spawn(move || {
+            write_loop(tty, rx, &theirs, &taken);
+            // Only now has its last buffer gone.
+            theirs.writes.store(false, Ordering::SeqCst);
+        })?;
         Ok(Writer {
             cancel,
             tx,
@@ -859,6 +883,7 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
             kitty::delete_image(&mut buf, old);
         }
         let start = Instant::now();
+        slots.writes.store(true, Ordering::SeqCst);
         let written = (|| -> io::Result<()> {
             if enter {
                 taken.store(true, Ordering::SeqCst);
@@ -906,6 +931,7 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
         if written.is_err() {
             return;
         }
+        slots.writes.store(false, Ordering::SeqCst);
         for frame in frames {
             if frame.films() {
                 let took = start.elapsed().as_micros() as u64;
@@ -1156,5 +1182,30 @@ mod tests {
         assert_eq!(held.len(), 2);
         let video = held.iter().find(|f| f.z < 0).unwrap();
         assert!(matches!(&video.pixels, FramePixels::Bytes(b) if b[0] == 49));
+    }
+
+    #[test]
+    fn a_writer_in_the_middle_of_a_picture_stops_for_the_rescue() {
+        let (terminal, tty) = UnixStream::pair().unwrap();
+        tty.set_nonblocking(true).unwrap();
+        let (cancel, wake) = UnixStream::pair().unwrap();
+        let slots = Arc::new(Slots::default());
+        let mut out = Output {
+            tty: File::from(std::os::fd::OwnedFd::from(tty)),
+            cancel: wake,
+            slots: slots.clone(),
+        };
+        slots.writes.store(true, Ordering::SeqCst);
+        let theirs = slots.clone();
+        let writer = std::thread::spawn(move || {
+            let written = out.write_all(&vec![b'x'; 1 << 24]);
+            theirs.writes.store(false, Ordering::SeqCst);
+            (written.is_err(), out.write(b"more").is_err())
+        });
+        // It waits for a terminal that takes nothing.
+        std::thread::sleep(Duration::from_millis(50));
+        slots.cut(&cancel);
+        assert_eq!(writer.join().unwrap(), (true, true));
+        drop(terminal);
     }
 }

@@ -5,7 +5,7 @@
 //! The player never runs anything the manifest names and never logs its
 //! headers or source URL.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -421,17 +421,33 @@ pub fn write_file(path: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
     })
 }
 
-/// The event channel to the caller. A caller that stops reading or goes
-/// away never blocks playback: writes are non-blocking and a failed write
-/// closes the channel.
+/// The event channel to the caller. A caller that stops reading never blocks
+/// playback: writes are non-blocking, and what it has not taken waits here. Of
+/// the progress only the latest does. One that goes away closes the channel.
 pub struct Events {
     stream: Option<UnixStream>,
+    waiting: VecDeque<Line>,
+    /// How much of the first line is on its way.
+    sent: usize,
+}
+
+struct Line {
+    text: String,
+    progress: bool,
 }
 
 impl Events {
+    fn to(stream: Option<UnixStream>) -> Self {
+        Events {
+            stream,
+            waiting: VecDeque::new(),
+            sent: 0,
+        }
+    }
+
     pub fn connect(path: Option<&Path>) -> Result<Self, String> {
         let Some(path) = path else {
-            return Ok(Events { stream: None });
+            return Ok(Events::to(None));
         };
         let stream = if path == Path::new("-") {
             // Terminal output uses /dev/tty. Require a connected socket before
@@ -450,17 +466,43 @@ impl Events {
             UnixStream::connect(path).map_err(|e| format!("cannot reach the caller's event socket: {e}"))?
         };
         stream.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let mut ev = Events { stream: Some(stream) };
+        let mut ev = Events::to(Some(stream));
         ev.send(&serde_json::json!({"event": "hello", "contract": CONTRACT, "pid": std::process::id()}));
         Ok(ev)
     }
 
     pub fn send(&mut self, value: &serde_json::Value) {
-        let Some(s) = self.stream.as_mut() else { return };
-        let mut line = value.to_string();
-        line.push('\n');
-        if s.write_all(line.as_bytes()).is_err() {
-            self.stream = None;
+        let progress = value["event"] == "progress";
+        if progress {
+            // A line that has begun must end.
+            let begun = usize::from(self.sent > 0);
+            let mut at = 0;
+            self.waiting.retain(|line| {
+                at += 1;
+                at <= begun || !line.progress
+            });
+        }
+        let text = format!("{value}\n");
+        self.waiting.push_back(Line { text, progress });
+        self.flush();
+    }
+
+    /// Hand over what the caller takes now.
+    fn flush(&mut self) {
+        while let (Some(stream), Some(line)) = (&mut self.stream, self.waiting.front()) {
+            match stream.write(&line.text.as_bytes()[self.sent..]) {
+                Ok(n) if n > 0 => self.sent += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                _ => self.stream = None,
+            }
+            if self.sent == line.text.len() {
+                self.sent = 0;
+                self.waiting.pop_front();
+            }
+        }
+        if self.stream.is_none() {
+            self.waiting.clear();
         }
     }
 }
@@ -589,5 +631,33 @@ mod tests {
         assert_eq!(v["position"], 61.5);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_caller_that_reads_late_gets_whole_lines_and_the_latest_progress() {
+        use std::io::{BufRead, BufReader};
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut events = Events::to(Some(ours));
+        let padding = "x".repeat(3000);
+        for i in 0..500 {
+            events.send(&serde_json::json!({"event": "progress", "position": i, "padding": padding}));
+        }
+        events.send(&serde_json::json!({"event": "other"}));
+        assert!(events.waiting.len() <= 3, "{} wait", events.waiting.len());
+        let mut lines = BufReader::new(theirs).lines().map(|line| {
+            let line: serde_json::Value = serde_json::from_str(&line.unwrap()).expect("a whole line");
+            line
+        });
+        let mut last = serde_json::Value::Null;
+        loop {
+            events.flush();
+            let line = lines.next().unwrap();
+            if line["event"] == "other" {
+                break;
+            }
+            last = line["position"].clone();
+        }
+        assert_eq!(last, 499);
     }
 }

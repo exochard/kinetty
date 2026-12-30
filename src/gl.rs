@@ -22,6 +22,7 @@ const EGL_OPENGL_API: c_uint = 0x30A2;
 const EGL_PLATFORM_DEVICE_EXT: c_uint = 0x313F;
 const EGL_PLATFORM_SURFACELESS_MESA: c_uint = 0x31DD;
 
+const GL_RENDERER: c_uint = 0x1F01;
 const GL_FRAMEBUFFER: c_uint = 0x8D40;
 const GL_COLOR_ATTACHMENT0: c_uint = 0x8CE0;
 const GL_FRAMEBUFFER_COMPLETE: c_uint = 0x8CD5;
@@ -56,7 +57,8 @@ unsafe extern "C" {
     fn eglGetError() -> c_int;
 }
 
-type GetPlatformDisplay = unsafe extern "C" fn(c_uint, *mut c_void, *const isize) -> EglDisplay;
+/// Of the extension. The core function of EGL 1.5 takes wider attributes.
+type GetPlatformDisplay = unsafe extern "C" fn(c_uint, *mut c_void, *const c_int) -> EglDisplay;
 type QueryDevices = unsafe extern "C" fn(c_int, *mut EglDevice, *mut c_int) -> c_uint;
 
 /// The handful of GL calls this module makes itself.
@@ -84,6 +86,7 @@ macro_rules! gl_api {
 }
 
 gl_api! {
+    get_string: glGetString = unsafe extern "C" fn(c_uint) -> *const c_char,
     gen_framebuffers: glGenFramebuffers = unsafe extern "C" fn(c_int, *mut c_uint),
     delete_framebuffers: glDeleteFramebuffers = unsafe extern "C" fn(c_int, *const c_uint),
     bind_framebuffer: glBindFramebuffer = unsafe extern "C" fn(c_uint, c_uint),
@@ -158,6 +161,12 @@ fn displays() -> Vec<EglDisplay> {
     candidates.into_iter().filter(|d| !d.is_null()).collect()
 }
 
+fn without_gpu(renderer: &str) -> bool {
+    let name = renderer.to_ascii_lowercase();
+    let known = ["llvmpipe", "softpipe", "swrast", "swiftshader", "software rasterizer"];
+    known.iter().any(|software| name.contains(software))
+}
+
 /// The failure message for `what`, from the last EGL error.
 fn egl_failure(what: &str) -> String {
     // SAFETY: plain query of the last EGL error.
@@ -167,8 +176,9 @@ fn egl_failure(what: &str) -> String {
 
 impl Surface {
     /// An OpenGL context, current on this thread, on the first display that
-    /// offers one.
-    pub fn new() -> Result<Self, String> {
+    /// offers one. OpenGL drawn by the processor is slower than mpv's own
+    /// software renderer, and taken only when `any` will do.
+    pub fn new(any: bool) -> Result<Self, String> {
         let mut why = "no headless EGL display".to_string();
         for display in displays() {
             let (mut major, mut minor) = (0, 0);
@@ -179,11 +189,23 @@ impl Surface {
                 continue;
             }
             match Self::on(display) {
-                Ok(surface) => return Ok(surface),
+                Ok(surface) => match surface.software().filter(|_| !any) {
+                    Some(name) => why = format!("{name} draws without a GPU"),
+                    None => return Ok(surface),
+                },
                 Err(e) => why = e,
             }
         }
         Err(why)
+    }
+
+    /// The name of the renderer, if the processor does its work.
+    fn software(&self) -> Option<String> {
+        // SAFETY: the context is current, and GL hands out a constant string.
+        let name = unsafe { (self.gl.get_string)(GL_RENDERER) };
+        // SAFETY: as above, NUL-terminated.
+        let name = (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned())?;
+        without_gpu(&name).then_some(name)
     }
 
     /// A context on an initialized display; the display is terminated on failure.
@@ -288,7 +310,7 @@ impl Surface {
     /// Copy the framebuffer into `target` as opaque RGBA rows of `stride` bytes.
     pub fn read(&mut self, stride: usize, target: &mut [u8]) -> Result<(), String> {
         let (w, h) = self.size;
-        if self.fbo == 0 || stride < w as usize * 4 || target.len() < stride * h as usize || !stride.is_multiple_of(4) {
+        if self.fbo == 0 || !crate::mpv::holds(w, h, stride, target.len()) || !stride.is_multiple_of(4) {
             return Err("the readback target does not fit the frame".into());
         }
         let g = &self.gl;
@@ -348,5 +370,22 @@ impl Drop for Surface {
             eglDestroyContext(self.display, self.context);
             eglTerminate(self.display);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_renderer_without_a_gpu_is_known_by_its_name() {
+        assert!(without_gpu("llvmpipe (LLVM 19.1.0, 256 bits)") && without_gpu("softpipe"));
+        assert!(without_gpu(
+            "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (LLVM 10.0.0)))"
+        ));
+        assert!(
+            !without_gpu("NVIDIA GeForce RTX 4070/PCIe/SSE2")
+                && !without_gpu("Mesa Intel(R) UHD Graphics 620 (KBL GT2)")
+        );
     }
 }

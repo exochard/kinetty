@@ -333,11 +333,15 @@ impl Mpv {
     pub fn wait_event(&self, timeout: f64) -> Event {
         // SAFETY: only one thread calls this. The returned event and its data
         // stay valid until the next wait_event call, and are copied out here.
-        let ev = unsafe { &*ffi::mpv_wait_event(self.raw(), timeout) };
+        let Some(ev) = (unsafe { ffi::mpv_wait_event(self.raw(), timeout).as_ref() }) else {
+            return Event::Nothing;
+        };
         match ev.event_id {
             ffi::EVENT_HOOK => {
                 // SAFETY: MPV_EVENT_HOOK carries an mpv_event_hook.
-                let id = unsafe { (*ev.data.cast::<ffi::MpvEventHook>()).id };
+                let Some(id) = (unsafe { ev.data.cast::<ffi::MpvEventHook>().as_ref() }).map(|hook| hook.id) else {
+                    return Event::Other;
+                };
                 match ev.reply_userdata {
                     HOOK_LOAD => Event::Loading(id),
                     HOOK_FAILED => Event::NotOpened(id),
@@ -358,7 +362,9 @@ impl Mpv {
             },
             ffi::EVENT_END_FILE => {
                 // SAFETY: END_FILE carries an mpv_event_end_file.
-                let data = unsafe { &*(ev.data as *const ffi::MpvEventEndFile) };
+                let Some(data) = (unsafe { ev.data.cast::<ffi::MpvEventEndFile>().as_ref() }) else {
+                    return Event::Other;
+                };
                 let reason = match data.reason {
                     0 => EndReason::Eof,
                     2 => EndReason::Stop,
@@ -372,8 +378,13 @@ impl Mpv {
             ffi::EVENT_LOG_MESSAGE => {
                 // SAFETY: LOG_MESSAGE carries an mpv_event_log_message whose
                 // strings are NUL-terminated.
-                let msg = unsafe { &*(ev.data as *const ffi::MpvEventLogMessage) };
-                let text = |p: *const c_char| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+                let Some(msg) = (unsafe { ev.data.cast::<ffi::MpvEventLogMessage>().as_ref() }) else {
+                    return Event::Other;
+                };
+                let text = |p: *const c_char| match p.is_null() {
+                    true => String::new(),
+                    false => unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned(),
+                };
                 Event::Log {
                     prefix: text(msg.prefix),
                     level: text(msg.level),
@@ -382,9 +393,12 @@ impl Mpv {
             }
             ffi::EVENT_PROPERTY_CHANGE => {
                 // SAFETY: PROPERTY_CHANGE carries an mpv_event_property.
-                let prop = unsafe { &*(ev.data as *const ffi::MpvEventProperty) };
+                let Some(prop) = (unsafe { ev.data.cast::<ffi::MpvEventProperty>().as_ref() }) else {
+                    return Event::Other;
+                };
                 let value = match prop.format {
                     ffi::FORMAT_NONE => PropValue::Unavailable,
+                    _ if prop.data.is_null() => PropValue::Unavailable,
                     // SAFETY: the data pointer matches the declared format.
                     ffi::FORMAT_FLAG => PropValue::Flag(unsafe { *(prop.data as *const c_int) } != 0),
                     ffi::FORMAT_DOUBLE => PropValue::Double(unsafe { *(prop.data as *const f64) }),
@@ -539,7 +553,8 @@ struct OpenGlFbo {
 /// software one. Lives on the render thread only.
 pub struct RenderContext {
     ctx: NonNull<ffi::MpvRenderContext>,
-    signal: Arc<UpdateSignal>,
+    /// mpv holds a bare pointer to it for its callback.
+    _signal: Arc<UpdateSignal>,
     /// Declared after `ctx` and dropped after it: the context must be freed
     /// while its GL context is still current.
     gl: Option<crate::gl::Surface>,
@@ -548,7 +563,7 @@ pub struct RenderContext {
 }
 
 impl RenderContext {
-    pub fn new_sw(mpv: Arc<Mpv>) -> Result<Self, Error> {
+    pub fn new_sw(mpv: Arc<Mpv>, signal: Arc<UpdateSignal>) -> Result<Self, Error> {
         let api = cstring("sw")?;
         let mut params = [
             ffi::MpvRenderParam {
@@ -560,11 +575,11 @@ impl RenderContext {
                 data: std::ptr::null_mut(),
             },
         ];
-        Self::create(mpv, &mut params, None)
+        Self::create(mpv, &mut params, None, signal)
     }
 
     /// The GPU renderer on a headless OpenGL context, current on this thread.
-    pub fn new_gl(mpv: Arc<Mpv>, surface: crate::gl::Surface) -> Result<Self, Error> {
+    pub fn new_gl(mpv: Arc<Mpv>, surface: crate::gl::Surface, signal: Arc<UpdateSignal>) -> Result<Self, Error> {
         let api = cstring("opengl")?;
         let mut init = OpenGlInit {
             get_proc_address: crate::gl::get_proc_address,
@@ -584,13 +599,14 @@ impl RenderContext {
                 data: std::ptr::null_mut(),
             },
         ];
-        Self::create(mpv, &mut params, Some(surface))
+        Self::create(mpv, &mut params, Some(surface), signal)
     }
 
     fn create(
         mpv: Arc<Mpv>,
         params: &mut [ffi::MpvRenderParam],
         gl: Option<crate::gl::Surface>,
+        signal: Arc<UpdateSignal>,
     ) -> Result<Self, Error> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: params is terminated and outlives the call; mpv is live; for
@@ -601,7 +617,6 @@ impl RenderContext {
             context: "render context".into(),
             message: "null context".into(),
         })?;
-        let signal = Arc::new(UpdateSignal::default());
         // SAFETY: the pointer stays valid until Drop clears the callback.
         unsafe {
             ffi::mpv_render_context_set_update_callback(
@@ -612,7 +627,7 @@ impl RenderContext {
         };
         Ok(RenderContext {
             ctx,
-            signal,
+            _signal: signal,
             gl,
             readback: std::time::Duration::ZERO,
             _mpv: mpv,
@@ -627,10 +642,6 @@ impl RenderContext {
     /// The player this context draws for.
     pub fn mpv(&self) -> Arc<Mpv> {
         self._mpv.clone()
-    }
-
-    pub fn signal(&self) -> Arc<UpdateSignal> {
-        self.signal.clone()
     }
 
     /// True when a new video frame is ready to render.
@@ -660,7 +671,10 @@ impl RenderContext {
                 ffi::mpv_get_time_us(self._mpv.raw()),
             )
         };
-        if code < 0 {
+        // Without a picture there is no time, and one drawn again is late already.
+        const PRESENT: u64 = 1;
+        const REDRAW: u64 = 2;
+        if code < 0 || info.flags & (PRESENT | REDRAW) != PRESENT {
             return None;
         }
         until_target(info.target, now)
@@ -669,7 +683,7 @@ impl RenderContext {
     /// Render the current frame as opaque RGBA into `target`.
     /// `target` must hold `stride * height` bytes and `stride >= width * 4`.
     pub fn render(&mut self, width: u32, height: u32, stride: usize, target: &mut [u8]) -> Result<(), Error> {
-        let fits = stride >= width as usize * 4 && target.len() >= stride * height as usize;
+        let fits = holds(width, height, stride, target.len());
         if !fits || width == 0 || height == 0 {
             return Err(Error {
                 context: "render".into(),
@@ -752,6 +766,13 @@ impl RenderContext {
     }
 }
 
+/// Whether `len` bytes hold a picture of RGBA with rows that far apart.
+pub fn holds(width: u32, height: u32, stride: usize, len: usize) -> bool {
+    let row = (width as usize).checked_mul(4);
+    let all = stride.checked_mul(height as usize);
+    row.is_some_and(|row| row <= stride) && all.is_some_and(|all| all <= len)
+}
+
 /// libmpv documents the target in microseconds and hands out nanoseconds
 /// since 0.37. The reading closest to the present is the right one.
 fn until_target(target: i64, now_us: i64) -> Option<std::time::Duration> {
@@ -780,6 +801,12 @@ impl Drop for RenderContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_too_large_to_count_fits_nowhere() {
+        assert!(holds(4, 2, 16, 32) && !holds(4, 2, 15, 32) && !holds(4, 3, 16, 32));
+        assert!(!holds(1, u32::MAX, usize::MAX / 2, usize::MAX));
+    }
 
     #[test]
     fn a_frames_time_reads_the_same_in_either_unit() {
