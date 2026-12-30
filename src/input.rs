@@ -689,7 +689,7 @@ mod tests {
         read(&[bytes])
             .iter()
             .map(|i| match i {
-                Input::Event(Event::Key(k)) => crate::app::key_name(k).unwrap_or_else(|| format!("{k:?}")),
+                Input::Event(Event::Key(k)) => crate::app::keys::key_name(k).unwrap_or_else(|| format!("{k:?}")),
                 other => format!("{other:?}"),
             })
             .collect()
@@ -820,7 +820,7 @@ mod tests {
             match input {
                 Input::Event(Event::Paste(t)) => text += t,
                 Input::Pasted => {}
-                Input::Event(Event::Key(k)) => keys.push(crate::app::key_name(k).unwrap()),
+                Input::Event(Event::Key(k)) => keys.push(crate::app::keys::key_name(k).unwrap()),
                 other => keys.push(format!("{other:?}")),
             }
         }

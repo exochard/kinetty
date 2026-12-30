@@ -20,7 +20,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 
 ## Codemap
 
-- `mpv.rs`: the libmpv FFI. Other `unsafe` calls stand beside what they need: `gl.rs`, `kitty.rs` (shared memory), `term.rs` (modes and signals) and a few descriptors in `app.rs` and `session.rs`.
+- `mpv.rs`: the libmpv FFI. Other `unsafe` calls stand beside what they need: `gl.rs`, `kitty.rs` (shared memory), `term.rs` (modes and signals) and a few descriptors in `app/run.rs` and `session.rs`.
 - `engine.rs`: options, observed properties, track and cache parsing.
 - `opening.rs`: which items may open and what each may open in turn. Its `Gate` answers mpv's hooks before, between and after. A `Door` does it for a second core.
 - `inspector.rs` samples mpv and process memory while the statistics menu is open. The writer counts flushed and replaced video images.
@@ -32,7 +32,6 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `term.rs`: process signals, terminal modes (`Session`), job control, size, the writer.
 - `save.rs`: files somebody asked for. It finds the name, writes under another one beside its place and renames at the end. For `:w` the render thread draws the picture at the size of the film.
 - `clip.rs`: a clip and its two ends, the window of its strip, and the silent mpv core that encodes it.
-- `app/cutting.rs`: the view a clip is cut in: its keys and mouse, the pictures it asks for, and the way to the file.
 - `text.rs`: display text. It cleans metadata, names streams and cuts credentials out of addresses. `from_bytes` and `to_path` carry file names that are not UTF-8.
 - `dialogue.rs` reads local subtitles on a worker and owns the optional FFmpeg extraction process, which hands SRT, ASS and WebVTT over as they are. A file and that output count up to 64 MiB.
 - `cues.rs` parses SRT, WebVTT and ASS into rows with a start and an end. A row's index identifies it until the track changes.
@@ -42,8 +41,15 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `schedule.rs` chooses the next redraw and wake-up deadlines.
 - `watch.rs` saves standalone local playback under the XDG state directory. Caller sessions bypass this store.
 - `recent.rs` prints the films of that store for `kinetty -r`, picks one by number or name, and feeds the shell completions in `completions/`. Titles come out of film files: every reader treats them as text and never lets a shell evaluate one.
-- `app.rs`: the event loop, actions, the command line, mouse handling.
+- `app.rs`: the state of a session and the event loop. What the loop calls lives in `app/`, one job to a file:
+  - `run.rs`: a session from the first query to the restored terminal.
+  - `playback.rs`: what mpv reports, and the properties and commands it is sent. `seeking.rs`, `tracks.rs`, `dialogue.rs` and `skips.rs` hold what a viewer does with a film.
+  - `keys.rs`: keys and the mouse. `commands.rs` carries out actions and the command line, `menus.rs` the rows of a panel.
+  - `settings.rs`: settings and themes while the player runs. `saves.rs`: files on their way to the disk, and leaving meanwhile.
+  - `previews.rs`: the picture over the timeline. `draw.rs`: layout, drawing and suspending.
+  - `cutting.rs`: the view a clip is cut in: its keys and mouse, the pictures it asks for, and the way to the file.
 - `ui.rs`: the controls under the film, its name above it, and the panels. `Place` says where the timeline goes, and all else is laid out from that. An open panel is a split: the picture gets the cells beside or above it. `layout` builds a list of positioned items; `draw` paints it and `Layout::hit` answers clicks from the same list.
+- `ui/controls.rs`, `ui/menu.rs` and `ui/clip.rs` lay out the three of them. `ui/palette.rs` gives each part its colours.
 - `actions.rs`: the action registry used by bindings, help and the config sample.
 - `command.rs`: `:` command parsing, completion and the line editor.
 - `playlist.rs`: standalone playlist snapshots, selection and edits through libmpv.

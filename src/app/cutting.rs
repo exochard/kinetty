@@ -1,10 +1,23 @@
 //! The view a clip is cut in: its two ends, the film while it is open, and the
 //! way to the file.
 
-use super::*;
+use std::path::PathBuf;
+
+use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+
+use super::keys::key_name;
+use super::run::player_options;
+use super::{App, AppEvent, Io, Tone};
+use crate::actions::ActionId;
 use crate::clip::{Before, Clip, Drawn, Job, Window};
-use crate::kitty::SharedFrame;
-use crate::render::CLIP_IDS;
+use crate::dialogue::{Source, Then};
+use crate::engine::Slot;
+use crate::kitty::{self, Frame, FramePixels, SharedFrame};
+use crate::render::{self, CLIP_IDS};
+use crate::save::{Kind, Saving};
+use crate::thumbs::{Ask, Thumb, Thumbnailer, What};
+use crate::timeline::Motion;
+use crate::ui::{self, Hit};
 
 /// What shows captions, and those at the top.
 const CAPTIONS: [&str; 2] = ["sub-visibility", "secondary-sub-visibility"];

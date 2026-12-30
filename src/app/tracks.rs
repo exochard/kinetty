@@ -1,0 +1,125 @@
+//! Choosing tracks, and how late the subtitles come.
+
+use super::{App, Tone};
+use crate::command::TrackPick;
+use crate::engine::{Slot, Track};
+use crate::text::language;
+
+impl App {
+    /// The track in a slot, or the one asked for that mpv has yet to confirm.
+    pub(super) fn chosen(&self, slot: Slot) -> Option<i64> {
+        match self.asked(slot.property()) {
+            Some(id) => Some(id as i64).filter(|id| *id != 0),
+            None => self.media.track(slot).map(|t| t.id),
+        }
+    }
+
+    /// Tracks a slot can take. mpv shows none in two slots.
+    pub(super) fn offered(&self, slot: Slot) -> impl Iterator<Item = &Track> {
+        let first = (slot == Slot::Second).then(|| self.chosen(Slot::Subtitles)).flatten();
+        let tracks = self.media.tracks.iter();
+        tracks.filter(move |t| t.kind == slot.kind() && Some(t.id) != first)
+    }
+
+    pub(super) fn cycle_track(&mut self, slot: Slot, forward: bool) {
+        let second = self.chosen(Slot::Second);
+        let taken = |t: &&Track| slot != Slot::Subtitles || Some(t.id) != second;
+        let mut choices: Vec<_> = self.offered(slot).filter(taken).map(|t| Some(t.id)).collect();
+        if choices.is_empty() {
+            let nothing = match slot {
+                Slot::Audio => "No audio tracks",
+                Slot::Subtitles if second.is_none() => "No subtitles",
+                Slot::Subtitles => "No other subtitles",
+                Slot::Second => "No other subtitles",
+            };
+            self.say(Tone::Info, nothing);
+            return;
+        }
+        // Subtitles pass through "off" after the last track.
+        if slot != Slot::Audio {
+            choices.push(None);
+        }
+        let now = self.chosen(slot);
+        let next = match choices.iter().position(|c| *c == now) {
+            Some(i) if forward => choices[(i + 1) % choices.len()],
+            Some(i) => choices[(i + choices.len() - 1) % choices.len()],
+            None => choices[0],
+        };
+        let label = self
+            .media
+            .tracks
+            .iter()
+            .find(|t| t.kind == slot.kind() && Some(t.id) == next);
+        let label = label.map_or("off".into(), Track::label);
+        self.set_track(slot, next);
+        self.say(Tone::Info, format!("{} {label}", slot.name()));
+    }
+
+    /// The track a typed number or language means for a slot.
+    pub(super) fn find_track(&self, slot: Slot, pick: &TrackPick) -> Result<Option<&Track>, String> {
+        // Of those that fit, one the slot can take, or else the one in the way.
+        let named = |fits: &dyn Fn(&Track) -> bool| {
+            let shown = || self.media.tracks.iter().find(|t| t.kind == slot.kind() && fits(t));
+            self.offered(slot).find(|t| fits(t)).ok_or_else(shown)
+        };
+        let found = match pick {
+            TrackPick::Next | TrackPick::Off => return Ok(None),
+            TrackPick::Id(id) => named(&|t| t.id == *id),
+            TrackPick::Lang(lang) => {
+                let same = |t: &Track| language(&t.lang).eq_ignore_ascii_case(language(lang));
+                named(&|t| same(t) || t.title.to_lowercase().contains(lang))
+            }
+        };
+        if let Err(Some(shown)) = found {
+            return Err(format!("{} is already shown", shown.label()));
+        }
+        found.ok().map(Some).ok_or_else(|| match pick {
+            TrackPick::Lang(lang) => format!("no {lang} track"),
+            TrackPick::Id(id) => format!("no track {id}"),
+            TrackPick::Next | TrackPick::Off => String::new(),
+        })
+    }
+
+    pub(super) fn pick_track(&mut self, slot: Slot, pick: &TrackPick) -> Result<(), String> {
+        if *pick == TrackPick::Next {
+            self.cycle_track(slot, true);
+            return Ok(());
+        }
+        let id = self.find_track(slot, pick)?.map(|t| t.id);
+        self.set_track(slot, id);
+        Ok(())
+    }
+
+    pub fn subtitle_delay(&self) -> f64 {
+        self.asked("sub-delay").unwrap_or(self.media.sub_delay)
+    }
+
+    /// Select a track, or none.
+    pub(super) fn set_track(&mut self, slot: Slot, id: Option<i64>) {
+        // mpv refuses a track that shows in the other place already.
+        if slot == Slot::Subtitles && id.is_some() && id == self.chosen(Slot::Second) {
+            self.set_track(Slot::Second, None);
+        }
+        if slot == Slot::Second && id.is_some() {
+            self.delay_second(self.subtitle_delay());
+        }
+        let text = id.map_or("no".into(), |id| id.to_string());
+        self.ask(slot.property(), id.unwrap_or(0) as f64, &text);
+    }
+
+    /// mpv keeps one delay for each slot. Here it belongs to the film.
+    pub(super) fn delay_second(&mut self, v: f64) {
+        self.async_cmd(&["set", "secondary-sub-delay", &format!("{v:.3}")]);
+    }
+
+    pub(super) fn set_sub_delay(&mut self, v: f64) {
+        // As far as a clock goes: 99:59:59.
+        let v = (v.clamp(-359_999.0, 359_999.0) * 1000.0).round() / 1000.0;
+        let before = self.subtitle_delay();
+        if self.ask("sub-delay", v, &format!("{v:.3}")) {
+            self.delay_second(v);
+            self.ui.earlier_delays.push(before);
+            self.say(Tone::Info, format!("Subtitle delay {v:+.3} s"));
+        }
+    }
+}
