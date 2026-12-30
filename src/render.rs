@@ -136,6 +136,7 @@ impl Renderer {
         let stats = Arc::new(Stats::default());
         // Whichever context draws, it is woken through this one.
         let signal = Arc::new(crate::mpv::UpdateSignal::default());
+        out.wake(signal.clone());
         let (stills, asked) = mpsc::channel();
         // The GL context belongs to the thread that renders, so the render
         // context is made there.
@@ -279,8 +280,8 @@ fn render_loop(
     let mut failures = 0u32;
     let mut started = false;
     let mut fresh = Instant::now();
-    // The picture on the screen is smaller than it could be.
-    let mut reduced = false;
+    // The share of its full size that the picture on the screen has.
+    let mut shown = 1.0;
     while !stop.load(Ordering::SeqCst) {
         signal.wait(LOOK);
         if stop.load(Ordering::SeqCst) {
@@ -313,7 +314,9 @@ fn render_loop(
         let resized = generation != seen_gen;
         // What is left on the screen gets the time its link needs.
         let moving = fresh.elapsed() < out.standing();
-        let sharpen = reduced && !moving && out.arrived();
+        // Measured with nothing else on its way, the link may have room for more.
+        let better = || out.plan(t.width, t.height, false).scale > shown;
+        let sharpen = shown < 1.0 && !moving && out.arrived() && out.quiet() && better();
         if !started || !(new_frame || resized || sharpen) || !t.visible || t.width == 0 || t.height == 0 {
             if resized {
                 seen_gen = generation;
@@ -326,7 +329,6 @@ fn render_loop(
             Transport::SharedMemory => Plan::WHOLE,
             Transport::Direct => out.plan(t.width, t.height, moving),
         };
-        reduced = plan.scale < 1.0 && (moving || !out.arrived());
         let shape = t.shape(plan.scale);
         let stride = shape.width as usize * 4;
         let len = stride * shape.height as usize;
@@ -420,12 +422,14 @@ fn render_loop(
         }
         let size = u64::from(shape.width) << 32 | u64::from(shape.height);
         stats.size.store(size, Ordering::Relaxed);
+        shown = plan.scale;
         let frame = Frame {
             width: shape.width,
             height: shape.height,
             pixels,
             place: shape.place,
             stretch: shape.stretch,
+            png: Some(plan.png),
             z: VIDEO_Z,
             image_id: VIDEO_IDS[0],
             transient: screen.transient,

@@ -186,8 +186,7 @@ impl Saving {
     ) -> std::io::Result<Self> {
         let make = move |part: &Path, order: &Order| {
             let rgba = picture.recv().map_err(|_| CLOSED)??;
-            let png = png::encode(&rgba, width, png::Margins::default(), png::SMALL);
-            drop(rgba);
+            let (png, _) = png::Encoder::new().encode(rgba, width, png::Margins::default(), png::Effort::Small);
             order.writes()?;
             begin(part)?.write_all(&png).map_err(|e| said(&e))
         };

@@ -477,6 +477,9 @@ struct Slots {
     written: AtomicU64,
     replaced: AtomicU64,
     link: Mutex<Link>,
+    /// Wakes the renderer, which may have a better picture for a film that
+    /// stands still.
+    still: Mutex<Option<Arc<crate::mpv::UpdateSignal>>>,
 }
 
 impl Slots {
@@ -567,6 +570,16 @@ impl FrameSender {
         self.slots.link().arrived()
     }
 
+    /// Who to wake when the way is clear and the film stands still.
+    pub fn wake(&self, renderer: Arc<crate::mpv::UpdateSignal>) {
+        *self.slots.still.lock().unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+    }
+
+    /// Whether nothing is on its way.
+    pub fn quiet(&self) -> bool {
+        self.slots.link().quiet()
+    }
+
     /// How a picture shown at this size is to be sent inline.
     pub fn plan(&self, width: u32, height: u32, moving: bool) -> Plan {
         let now = Instant::now();
@@ -583,8 +596,16 @@ impl FrameSender {
 
     /// The terminal answered the query with this id.
     pub fn read(&self, id: u32, now: Instant) {
-        if self.slots.link().read(id, now) {
+        let (arrived, stands) = {
+            let mut link = self.slots.link();
+            (link.read(id, now), link.stands(now))
+        };
+        if arrived {
             let _ = self.tx.send(Out::Wake);
+            let still = self.slots.still.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(renderer) = still.as_ref().filter(|_| stands) {
+                renderer.notify();
+            }
         }
     }
 
@@ -830,6 +851,7 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
     let mut shown = Shown { video: None };
     let mut tty = io::BufWriter::with_capacity(1 << 16, tty);
     let mut buf = Vec::new();
+    let mut encoder = crate::png::Encoder::new();
     let mut waits = false;
     loop {
         let first = if waits {
@@ -892,9 +914,9 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
             for f in &mut frames {
                 let video = f.films();
                 let mut encoded = None;
-                if f.stretch.is_some() || slots.link().png {
+                if f.stretch.is_some() || f.png.unwrap_or_else(|| slots.link().png) {
                     let start = Instant::now();
-                    if let Some(raw) = f.compress() {
+                    if let Some(raw) = f.compress(&mut encoder) {
                         encoded = Some((u64::from(f.width) * u64::from(f.height), start.elapsed()));
                         if video {
                             slots.recycle(raw);
@@ -910,7 +932,9 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
                 tty.write_all(&buf)?;
                 buf.clear();
                 let marks = match f.pixels {
-                    FramePixels::Bytes(_) | FramePixels::Png(_) => slots.link().send(Instant::now(), f.size(), encoded),
+                    FramePixels::Bytes(_) | FramePixels::Png(_) => {
+                        slots.link().send(Instant::now(), f.size(), encoded, video)
+                    }
                     _ => None,
                 };
                 if let Some([before, _]) = marks {
@@ -1040,6 +1064,7 @@ mod tests {
             pixels: FramePixels::Bytes(vec![tag; 4]),
             place: Placement::default(),
             stretch: None,
+            png: None,
             z,
             image_id: if z < 0 { 1 } else { 3 },
             transient: false,
@@ -1089,7 +1114,7 @@ mod tests {
                 let soon = Duration::from_millis(40);
                 // Still compressing: nothing is on its way yet.
                 std::thread::sleep(soon);
-                let [_, after] = slots.link().send(Instant::now(), 1, None).unwrap();
+                let [_, after] = slots.link().send(Instant::now(), 1, None, true).unwrap();
                 while let Ok(m) = rx.recv() {
                     if let Out::Sync(done) = m {
                         let _ = done.send(());
@@ -1137,8 +1162,8 @@ mod tests {
                 ..Slots::default()
             };
             let start = Instant::now();
-            let [_, first] = slots.link().send(start, 1, None).unwrap();
-            let [before, after] = slots.link().send(start, 1, None).unwrap();
+            let [_, first] = slots.link().send(start, 1, None, true).unwrap();
+            let [before, after] = slots.link().send(start, 1, None, true).unwrap();
             slots.link().read(first, start);
             if begun {
                 slots.link().read(before, start);

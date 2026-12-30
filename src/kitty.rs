@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 
-use crate::png::Margins;
+use crate::png::{Effort, Encoder, Margins};
 
 /// What the terminal answered to the probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +113,7 @@ pub fn probe(tty: &mut File, allow_shm: bool, cancel: &AtomicBool) -> Result<(An
         B64.encode([0u8; 3])
     )
     .map_err(ProbeError::Io)?;
-    let dot = crate::png::encode(&[0; 4], 1, Margins::default(), crate::png::FAST);
+    let (dot, _) = Encoder::new().encode(vec![0; 4], 1, Margins::default(), Effort::Fast);
     write!(query, "\x1b_Gi={PROBE_PNG},a=q,t=d,f=100;{}\x1b\\", B64.encode(dot)).map_err(ProbeError::Io)?;
     query.extend_from_slice(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c");
     tty.write_all(&query).map_err(ProbeError::Io)?;
@@ -519,6 +519,9 @@ pub struct Frame {
     pub place: Placement,
     /// Only a PNG has margins, so only a PNG is stretched.
     pub stretch: Option<Stretch>,
+    /// Compressed, as the plan for this picture says. One without a plan goes
+    /// as the last picture of the film did.
+    pub png: Option<bool>,
     /// Kitty z-index: video sits under text, thumbnails above it.
     pub z: i32,
     pub image_id: u32,
@@ -538,13 +541,14 @@ impl Frame {
     }
 
     /// Turn plain pixels into a PNG and hand their memory back.
-    pub fn compress(&mut self) -> Option<Vec<u8>> {
+    pub fn compress(&mut self, encoder: &mut Encoder) -> Option<Vec<u8>> {
         let FramePixels::Bytes(raw) = &mut self.pixels else {
             return None;
         };
         let raw = std::mem::take(raw);
         let margins = self.stretch.map(|s| s.margins).unwrap_or_default();
-        self.pixels = FramePixels::Png(crate::png::encode(&raw, self.width, margins, crate::png::FAST));
+        let (png, raw) = encoder.encode(raw, self.width, margins, Effort::Fast);
+        self.pixels = FramePixels::Png(png);
         Some(raw)
     }
 
@@ -712,6 +716,7 @@ mod tests {
             pixels: FramePixels::Shared(shm),
             place: Placement::default(),
             stretch: None,
+            png: None,
             z: -1,
             image_id: 1,
             transient: false,
@@ -833,6 +838,7 @@ mod tests {
                 y_off: 0,
             },
             stretch: None,
+            png: None,
             z: -1,
             image_id: 1,
             transient: false,

@@ -4188,6 +4188,7 @@ impl App {
             pixels: FramePixels::Bytes(t.pixels),
             place,
             stretch: None,
+            png: None,
             z: THUMB_Z,
             image_id: render::THUMB_ID,
             transient: self.ui.screen.transient,
@@ -4301,6 +4302,7 @@ impl App {
                 ..Default::default()
             },
             stretch: None,
+            png: None,
             // Under the letters and the play head.
             z: -1,
             image_id: render::WAVE_ID,

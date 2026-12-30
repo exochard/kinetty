@@ -29,8 +29,6 @@ const EFFORT: f64 = 0.6;
 /// Seconds a picture nothing follows, like a paused one, may take. Keys wait
 /// behind it.
 const STILL: f64 = 0.5;
-/// Two steps down halve the pixels.
-const STEPS: i32 = 12;
 /// Smaller than this, fewer pictures are better than smaller ones.
 const SMALLEST: f64 = 320.0 * 180.0;
 /// How long the link must have had room before the size goes up. Twice as long
@@ -169,7 +167,7 @@ impl Link {
     /// than it should be counts already.
     pub fn rate(&self, now: Instant) -> Option<f64> {
         let known = self.over(None);
-        let running = self.flights.front().and_then(|f| {
+        let running = self.flights.iter().find(|f| !f.late).and_then(|f| {
             // Nothing before it is left, so it began a trip after it was sent.
             let due = || Some(f.sent + Duration::from_secs_f64(self.shortest_trip()?)).max(self.heard);
             let began = f.began.or_else(due)?;
@@ -243,6 +241,14 @@ impl Link {
         Duration::from_secs_f64((self.pace() * 1.5).max(0.25))
     }
 
+    /// Whether nothing is on its way and the film has no further picture.
+    pub fn stands(&self, now: Instant) -> bool {
+        self.quiet()
+            && self
+                .last_frame
+                .is_some_and(|t| now.saturating_duration_since(t) > self.standing())
+    }
+
     /// The film has a new picture.
     pub fn frame(&mut self, now: Instant) {
         if let Some(gap) = self.last_frame.replace(now).map(|t| (now - t).as_secs_f64())
@@ -290,7 +296,8 @@ impl Link {
             return Plan::WHOLE;
         }
         if !moving {
-            return self.sized(step_for(pixels, rate * STILL / self.density));
+            let room = (rate * STILL / self.density).min(STILL / self.effort);
+            return self.sized(step_for(pixels, room));
         }
         let room = |share: f64| (rate * pace * share / self.density).min(pace * EFFORT / self.effort);
         let sent = pixels * scale(self.step).powi(2);
@@ -376,13 +383,22 @@ impl Link {
     }
 
     /// A picture leaves now, `bytes` long, its pixels encoded in some time.
-    /// Returns the queries to put before and after it.
-    pub fn send(&mut self, now: Instant, bytes: usize, encoded: Option<(u64, Duration)>) -> Option<[u32; 2]> {
+    /// Returns the queries to put before and after it. Only one of the film
+    /// says how large the next will be and how long that takes.
+    pub fn send(
+        &mut self,
+        now: Instant,
+        bytes: usize,
+        encoded: Option<(u64, Duration)>,
+        films: bool,
+    ) -> Option<[u32; 2]> {
         if !self.measured {
             return None;
         }
-        self.encoding = 0.0;
-        if let Some((pixels, effort)) = encoded {
+        if films {
+            self.encoding = 0.0;
+        }
+        if let Some((pixels, effort)) = encoded.filter(|(pixels, _)| films && *pixels > 0) {
             self.encoding = effort.as_secs_f64();
             let near = |old: f64, new: f64| old * 0.7 + new * 0.3;
             self.effort = near(self.effort, self.encoding / pixels as f64);
@@ -441,10 +457,11 @@ fn scale(step: i32) -> f64 {
     0.5f64.powf(f64::from(step) / 4.0)
 }
 
-/// The largest step that sends at most `room` of these pixels.
+/// The first step that sends at most `room` of these pixels. Two steps halve
+/// them.
 fn step_for(pixels: f64, room: f64) -> i32 {
     let room = room.max(SMALLEST);
-    (0..STEPS).find(|s| pixels * scale(*s).powi(2) <= room).unwrap_or(STEPS)
+    (0..).find(|s| pixels * scale(*s).powi(2) <= room).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -507,7 +524,7 @@ mod tests {
                     let encoded = plan
                         .png
                         .then(|| (pixels as u64, Duration::from_secs_f64(pixels * 1e-8)));
-                    let marks = self.link.send(now, bytes as usize, encoded).unwrap();
+                    let marks = self.link.send(now, bytes as usize, encoded, true).unwrap();
                     self.pipe.push_back((bytes, bytes, made, plan, marks));
                 }
                 let mut left = if self.ms.is_multiple_of(self.burst) {
@@ -629,7 +646,7 @@ mod tests {
             link.frame(now);
             assert_eq!(link.plan(1280, 720, true, now).0, Plan::WHOLE);
             assert!(link.free(now));
-            assert_eq!(link.send(now, 3_686_400, None), None);
+            assert_eq!(link.send(now, 3_686_400, None, true), None);
         }
         assert!(link.quiet() && link.lead().is_none());
     }
@@ -646,7 +663,7 @@ mod tests {
                 let pixels = 921_600.0 * plan.scale * plan.scale;
                 let bytes = pixels * if plan.png { 1.8 } else { 4.0 };
                 let encoded = plan.png.then(|| (pixels as u64, Duration::from_millis(3)));
-                let [before, after] = link.send(now, bytes as usize, encoded).unwrap();
+                let [before, after] = link.send(now, bytes as usize, encoded, true).unwrap();
                 link.read(before, now + Duration::from_millis(1));
                 link.read(after, now + Duration::from_secs_f64(0.001 + bytes / rate(i)));
                 plan
@@ -747,7 +764,7 @@ mod tests {
             let now = start + Duration::from_millis(42 * i);
             link.frame(now);
             if link.free(now) {
-                link.send(now, 400_000, None);
+                link.send(now, 400_000, None, true);
                 sent += 1;
             }
         }
@@ -765,7 +782,7 @@ mod tests {
             let (bytes, time) = if i < 48 { (800_000, 20_000) } else { (2_000, 100) };
             let time = if i % 10 == 9 { time + 12_000 } else { time };
             let now = 41_667 * i;
-            let [before, after] = link.send(at(now), bytes, None).unwrap();
+            let [before, after] = link.send(at(now), bytes, None, true).unwrap();
             link.read(before, at(now + 100));
             link.read(after, at(now + 100 + time));
         }
@@ -836,11 +853,11 @@ mod tests {
         for others in [0, 3] {
             let mut link = Link::new(true);
             for i in 0..others {
-                let [before, after] = link.send(at(i), 200_000, None).unwrap();
+                let [before, after] = link.send(at(i), 200_000, None, true).unwrap();
                 link.read(before, at(i + 1));
                 link.read(after, at(i + 20));
             }
-            let [before, _] = link.send(at(100), 1_000_000, None).unwrap();
+            let [before, _] = link.send(at(100), 1_000_000, None, true).unwrap();
             link.read(before, at(110));
             // A slow link may still be bringing it.
             assert!(!link.free(at(7_000)), "after {others}");
@@ -854,7 +871,7 @@ mod tests {
         let at = |ms: u64| start + Duration::from_millis(ms);
         let mut link = Link::new(true);
         let first = link.plan(1280, 720, true, at(0)).0;
-        let [before, after] = link.send(at(0), 400_000, None).unwrap();
+        let [before, after] = link.send(at(0), 400_000, None, true).unwrap();
         // Nothing came back yet from a terminal 400 ms away.
         assert_eq!(link.rate(at(399)), None);
         assert!(!link.arrived());
@@ -884,7 +901,7 @@ mod tests {
         for i in 0..12 {
             let now = start + Duration::from_millis(333 * i);
             link.frame(now);
-            let [before, after] = link.send(now, 300_000, None).unwrap();
+            let [before, after] = link.send(now, 300_000, None, true).unwrap();
             link.read(before, now + Duration::from_millis(1));
             link.read(after, now + Duration::from_millis(101));
         }
@@ -900,8 +917,8 @@ mod tests {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let mut link = Link::new(true);
-        let first = link.send(at(0), 1_000_000, None).unwrap();
-        let second = link.send(at(1), 1_000_000, None).unwrap();
+        let first = link.send(at(0), 1_000_000, None, true).unwrap();
+        let second = link.send(at(1), 1_000_000, None, true).unwrap();
         assert!(!link.free(at(2)), "two are on their way");
         assert!(!link.read(first[0], at(10)));
         // The end of the first never came; the second tells of both.
@@ -911,19 +928,77 @@ mod tests {
         let rate = |link: &Link| link.rate(at(0)).map(|r| (r / 1e6).round());
         assert_eq!(rate(&link), Some(10.0));
         // Told to forget, it goes on; what comes after all changes nothing.
-        let third = link.send(at(300), 1, None).unwrap();
+        let third = link.send(at(300), 1, None, true).unwrap();
         link.forget();
-        let fourth = link.send(at(301), 1, None).unwrap();
+        let fourth = link.send(at(301), 1, None, true).unwrap();
         assert!(!link.read(third[0], at(400)) && !link.read(third[1], at(401)));
         // One that never begins holds up nothing for long, and is still owed.
-        link.send(at(302), 1, None);
+        link.send(at(302), 1, None, true);
         assert!(!link.free(at(303)));
         assert!(link.free(at(302 + LOST.as_millis() as u64 + 1)) && !link.quiet());
         // One that began is waited for longer, and heard however late.
         assert!(!link.read(fourth[0], at(4000)));
-        link.send(at(4001), 1, None);
-        link.send(at(4002), 1, None);
+        link.send(at(4001), 1, None, true);
+        link.send(at(4002), 1, None, true);
         assert!(!link.free(at(4002 + HALTED.as_millis() as u64)));
         assert!(link.read(fourth[1], at(60_001)));
+    }
+
+    /// A link that has carried a picture of a megabyte in a tenth of a second.
+    fn measured(start: Instant) -> Link {
+        let mut link = Link::new(true);
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        for i in 0..6 {
+            let [before, after] = link.send(at(i * 200), 1_000_000, None, true).unwrap();
+            link.read(before, at(i * 200 + 40));
+            link.read(after, at(i * 200 + 140));
+        }
+        link
+    }
+
+    #[test]
+    fn a_picture_given_up_says_nothing_about_the_link() {
+        let start = Instant::now();
+        let mut link = measured(start);
+        let known = link.rate(start + Duration::from_secs(2)).unwrap();
+        link.send(start + Duration::from_secs(2), 1_000_000, None, true);
+        let later = start + Duration::from_secs(8);
+        link.free(later);
+        let [before, after] = link.send(later, 1_000_000, None, true).unwrap();
+        assert_eq!(link.rate(later + Duration::from_millis(50)), Some(known));
+        // Its answer is lost for good, and the one of the next picture counts.
+        link.read(before, later + Duration::from_millis(40));
+        assert!(link.read(after, later + Duration::from_millis(140)) && link.quiet());
+    }
+
+    #[test]
+    fn a_still_or_an_empty_picture_does_not_change_the_plan_for_the_film() {
+        let now = Instant::now();
+        let mut link = measured(now);
+        let before = (link.density, link.effort);
+        link.send(now, 500, Some((0, Duration::from_millis(1))), true);
+        link.send(now, 9_000_000, Some((10, Duration::from_millis(900))), false);
+        assert_eq!((link.density, link.effort), before);
+    }
+
+    #[test]
+    fn the_largest_window_has_a_picture_as_small_as_any_other() {
+        for (w, h) in [(1280.0, 720.0), (3840.0, 2160.0), (7680.0, 4320.0)] {
+            let sent = w * h * scale(step_for(w * h, 0.0)).powi(2);
+            assert!(sent <= SMALLEST && sent * 1.5 > SMALLEST, "{w}: {sent}");
+        }
+        assert_eq!(step_for(0.0, 0.0), 0);
+    }
+
+    #[test]
+    fn a_film_that_stands_still_is_not_encoded_for_seconds() {
+        let start = Instant::now();
+        let mut link = measured(start);
+        link.effort = 1e-6;
+        let (plan, _) = link.plan(3840, 2160, false, start + Duration::from_secs(2));
+        assert!(
+            3840.0 * 2160.0 * plan.scale.powi(2) * link.effort <= STILL * 1.01,
+            "{plan:?}"
+        );
     }
 }

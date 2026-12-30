@@ -447,6 +447,7 @@ impl App {
             pixels: hand_over(pixels, shared),
             place: ui::pixel_place(size, at.0, at.1),
             stretch: None,
+            png: None,
             // The film plays over an end.
             z: render::VIDEO_Z - 1,
             image_id: id,
