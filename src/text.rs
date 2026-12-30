@@ -300,7 +300,11 @@ pub fn redact(text: &str) -> String {
                 };
                 let behind = named && near && behind_domain(above, head) && rest[inner + head.len()..end].contains(':');
                 // A password that begins like a port and a path, with one space.
-                let through = named && path && near && last.contains(':');
+                // The name before it is no host then.
+                let more = rest[end..at].trim_start_matches(|c: char| c.is_whitespace() || "'\",".contains(c));
+                let one = !more.contains(char::is_whitespace);
+                let user = |(name, digits): (&str, &str)| !name.contains(['.', '[']) && port(digits);
+                let through = named && path && one && last.split_once(':').is_some_and(user);
                 if password || number || split || behind || through || name() {
                     end = ends(at);
                     break;
@@ -377,27 +381,32 @@ fn marked(word: &str) -> bool {
 /// Whether a word without a mark is an address all the same, given its `@`. A
 /// path, a title and `16:9@60Hz` are not.
 fn addressed(word: &str, at: usize) -> bool {
-    let host = &word[at + 1..];
     if word.starts_with(['/', '~', '.']) || word.starts_with("mailto:") {
         return false;
     }
-    let host = host.trim_end_matches([':', '.', ',', ';', ')', '\'', '"']);
-    if host.contains('/') {
+    host_like(&word[at + 1..])
+}
+
+/// Whether a server is named there: with a path behind it, as an address in
+/// numbers or with a domain. The last part of a domain begins with a letter, as
+/// the endings of files do, which are told apart by their names.
+fn host_like(host: &str) -> bool {
+    const FILES: [&str; 16] = [
+        "avi", "flv", "gif", "iso", "jpeg", "mov", "mts", "nfo", "pdf", "sub", "txt", "vob", "webp", "wma", "wmv",
+        "zip",
+    ];
+    if host.contains('/') || host.starts_with('[') {
         return true;
     }
-    let host = host.split(':').next().unwrap_or(host);
-    // The last part of a domain has letters only, as most endings of files do.
+    let end = host.find(|c: char| !c.is_alphanumeric() && !".-_".contains(c));
+    let host = host[..end.unwrap_or(host.len())].trim_end_matches('.');
     let domain = |end: &str| {
         let end = end.to_ascii_lowercase();
         end.len() > 1
-            && end.chars().all(char::is_alphabetic)
-            && ![
-                &MEDIA[..],
-                &BESIDE,
-                &["avi", "flv", "gif", "jpeg", "mov", "nfo", "txt", "webp", "wmv"],
-            ]
-            .iter()
-            .any(|endings| endings.contains(&end.as_str()))
+            && end.starts_with(char::is_alphabetic)
+            && ![&MEDIA[..], &BESIDE, &FILES]
+                .iter()
+                .any(|endings| endings.contains(&end.as_str()))
     };
     host.parse::<std::net::Ipv4Addr>().is_ok() || host.rsplit_once('.').is_some_and(|(_, end)| domain(end))
 }
@@ -415,18 +424,21 @@ fn login(word: &str) -> Option<(usize, usize)> {
     let skip = start + v6.map_or(0, |(host, _)| host.len() + 2);
     // A mistyped address has no port worth keeping.
     let broken = scheme.is_none() && marked(word);
+    let last = word.rfind('@');
     let beside = |(at, _): (usize, &str)| {
         let after = &word[skip + at + 1..];
         if broken {
             // The first may be that of a scheme.
             let name = &word[..skip + at];
-            let known = hosted(name) || name.eq_ignore_ascii_case("file") || !word.contains('@');
-            let scheme = known && after.starts_with(['/', '\\']) && scheme_of(name).len() == name.len();
+            // Only the first colon can be, so the rest is read once.
+            let scheme = after.starts_with(['/', '\\'])
+                && scheme_of(name).len() == name.len()
+                && (last.is_none() || hosted(name) || name.eq_ignore_ascii_case("file"));
             return (!scheme).then_some(skip + at);
         }
         let after = after.trim_start_matches(|c: char| c.is_ascii_digit());
         let port = after.is_empty()
-            || after.starts_with('/') && !after.contains('@')
+            || after.starts_with('/') && last.is_none_or(|last| last < skip + at)
             || scheme.is_some() && after.starts_with(['?', '#']);
         (!port).then_some(skip + at)
     };
@@ -592,10 +604,11 @@ fn redact_address(address: &str, out: &mut String) {
         let another_one = scheme_after(from) < slash;
         let next = scheme_after(slash).min(address.len());
         let path = &address[slash..mark_after(slash).min(hash_after(slash)).clamp(slash, next)];
-        if windows
-            && !another_one
+        if !another_one
             && let Some(colon) = path.find(':').filter(|colon| slash + colon < next)
-            && user_after(slash + colon) < next
+            && let at = user_after(slash + colon)
+            && at < next
+            && (windows || host_like(&address[at + 1..next]))
         {
             out.push('…');
             return;
@@ -694,7 +707,7 @@ pub fn unescape(s: &str) -> String {
 pub fn address_name(address: &str) -> String {
     let Some((scheme, rest)) = address.split_once("://") else {
         // A path on this machine may hold anything. The rest was mistyped.
-        let path = address.starts_with(['/', '.', '~']);
+        let path = address.starts_with(['/', '.', '~']) && !address.starts_with("//");
         let address = if path { clean(address) } else { safe(address) };
         return address.rsplit('/').next().unwrap_or(&address).to_owned();
     };
@@ -751,7 +764,13 @@ pub fn media_name(title: &str, path: &str) -> String {
         return safe(title);
     }
     // A list may give a file the address it came from as its title.
-    safe(title)
+    let plain = clean(title);
+    let hidden = plain.to_ascii_lowercase().contains("%3a%2f%2f");
+    if plain.contains("://") || hidden {
+        safe(title)
+    } else {
+        plain
+    }
 }
 
 /// Append a diagnostic line to `$KINETTY_TRACE` when it is set.
@@ -861,6 +880,11 @@ mod tests {
             "#\"://%://",
             "'a://b:",
             "http:/a:b ",
+            ":1/",
+            "a:80/x,",
+            "a:/",
+            "a:/@",
+            "x/a:b@",
             "a:b\\\\ ",
         ] {
             let long = format!("[{}", piece.repeat(100_000));
@@ -985,16 +1009,18 @@ mod tests {
         ] {
             assert!(!address_name(address).contains("ZZ"), "{}", address_name(address));
         }
-        for title in [
-            "http:\u{200b}//me:ZZ@host/v",
-            "me:ZZ@host/v",
-            "https%3A%2F%2Fme%3AZZ%40host/v",
-        ] {
+        for title in ["http:\u{200b}//me:ZZ@host/v", "https%3A%2F%2Fme%3AZZ%40host/v"] {
             let name = media_name(title, "/films/a.mkv");
             assert!(!name.contains("ZZ"), "{title} shows as {name}");
         }
         assert_eq!(address_name("/films/Show:Pilot@home.mkv"), "Show:Pilot@home.mkv");
-        assert_eq!(address_name("Show:Pilot@home.mkv"), "Show:Pilot@home.mkv");
+        for name in ["Show:Pilot@home.mkv", "Show:Pilot@home.iso"] {
+            assert_eq!(address_name(name), name);
+        }
+        assert!(!address_name("//me:ZZ@host.example").contains("ZZ"));
+        for title in ["AC//DC: Live @Wembley", "Why?=Because", "Live at 21:00@O2.Arena"] {
+            assert_eq!(media_name(title, "/films/a.mkv"), title);
+        }
     }
 
     #[test]
@@ -1015,6 +1041,24 @@ mod tests {
     fn a_password_somebody_mistyped_does_not_show() {
         for address in [
             "http:/me:ZZ @host/film.mkv",
+            "http://[::1]:8096/v.mp4 me:ZZ@nas/share",
+            "http://[::1]:8096/a failed for rtsp//me:ZZ@cam/live",
+            "see http://a.example:80/ then //me@x.org:ZZ/ ZZ@nas",
+            "[me:ZZ@host.example]",
+            "<me:ZZ@host.example>",
+            "`me:ZZ@host.example`",
+            "“me:ZZ@host.example”",
+            "me:ZZ@host.example!",
+            "me:ZZ@host.example;transport=tcp",
+            "me:ZZ@cam.example.com?channel=1",
+            "me:ZZ@host.xn--p1ai",
+            "me:ZZ@nas.home2",
+            "me:ZZ@[::ffff:10.0.0.1]",
+            "http://proxy.example/http:/me:ZZ@origin.example/x",
+            "http://proxy.example/me:ZZ@origin.example/x",
+            "http://proxy.example//me:ZZ@origin.example/x",
+            "http://DOM.corp/me:ZZ@host.example",
+            "cifs://corp.example/me:ZZ@nas/share",
             "http://proxy/https://me:ZZ%40host/film.mkv",
             "http://proxy/https://me:ZZ",
             "edl://https://me:ZZ%40host/film.mkv",
@@ -1065,6 +1109,10 @@ mod tests {
     #[test]
     fn what_only_looks_like_a_password_stays() {
         for text in [
+            "http://127.0.0.1:8000/live.m3u8 failed; see help@host.example/faq",
+            "rtsp://cam.example:554/stream: timeout, ask admin@corp.example/it",
+            "http://nas:8096/v.mp4: decoding 1920x1080@30000/1001",
+            "Opening http://h.example:8080/v.mp4 with mpv@0.39/lavf",
             "Failed to open 'https://h.example/v.mp4': no decoder for 1920x1080@60",
             "Failed to recognize file format of 'https://www.youtube.com/@SomeChannel/live'.",
             "[https://cdn.example/npm/hls.js@1.5.0/a.m3u8]",
