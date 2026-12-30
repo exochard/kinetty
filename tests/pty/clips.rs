@@ -546,22 +546,40 @@ fn a_film_that_became_a_pipe_is_not_opened_again() {
 #[test]
 fn a_clip_a_server_breaks_off_is_not_saved() {
     let dir = scratch("clip-broken");
-    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let film = serve_film(&clip(30), Arrives::Until(gone.clone()));
-    let trace = dir.join("trace");
-    let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
-    let mut t = Term::spawn("broken", true, &args(&[&film]), Stdio::null(), &env);
-    assert!(t.playing());
-    t.send(format!(" :5\rv:25\rv:clip {}/broken\r", dir.display()).as_bytes());
-    t.sees("Enter save");
-    gone.store(true, std::sync::atomic::Ordering::SeqCst);
-    t.send(b"\r");
-    t.sees("Not saved: ");
-    t.send(b"q");
-    assert_eq!(t.wait_exit(), Some(0));
-    let files = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name());
-    let left: Vec<_> = files.filter(|name| name.to_string_lossy().contains(".")).collect();
-    assert!(left.is_empty(), "{left:?}");
+    // How much of the film arrives, and a clip that goes on behind it: a long
+    // one, a very short one, and one near the end of the film.
+    for (i, (arrives, from, to)) in [(50, "5", "25"), (50, "14.8", "15.7"), (94, "20", "29.8")]
+        .into_iter()
+        .enumerate()
+    {
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let film = serve_film(&clip(30), Arrives::Until(gone.clone(), arrives));
+        let trace = dir.join(format!("trace-{i}"));
+        let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
+        let mut t = Term::spawn(&format!("broken-{i}"), true, &args(&[&film]), Stdio::null(), &env);
+        assert!(t.playing());
+        t.send(format!(" :{from}\rv:{to}\rv:clip {}/broken-{i}\r", dir.display()).as_bytes());
+        t.sees("Enter save");
+        gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        t.send(b"\r");
+        t.sees("Not saved: ");
+        t.send(b"q");
+        assert_eq!(t.wait_exit(), Some(0));
+        assert!(mp4s(&dir).is_empty(), "{i}");
+    }
+}
+
+#[test]
+fn a_clip_from_a_server_may_go_on_behind_the_sound() {
+    let dir = scratch("clip-quiet");
+    let film = dir.join("quiet.mkv");
+    let picture = "testsrc2=size=320x180:rate=25:duration=20";
+    let sound = "sine=duration=8";
+    let inputs = ["-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", sound];
+    ffmpeg(&[&inputs[..], &["-c:v", "ffv1", "-c:a", "flac"]].concat(), &film);
+    let film = serve_film(film.to_str().unwrap(), Arrives::Whole);
+    let clip = cut(&dir, "quiet-clip", Path::new(&film), &[], ["6", "14"], "");
+    assert!(brightness(&clip).len() >= 199);
 }
 
 #[test]

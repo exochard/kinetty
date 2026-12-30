@@ -348,8 +348,9 @@ fn encode(job: &Job, part: &Path, order: &Order, news: &mut impl FnMut()) -> Res
     let length = job.ends[1] - job.ends[0];
     match playing_time(part) {
         // A server that goes away looks like the end of the film. A film may
-        // have few pictures too, so a short clip alone says nothing.
-        Ok(Some(shortest)) if broken && shortest < length - 1.0 => Err("the server broke off".into()),
+        // have few pictures or little sound too, so a short clip alone says
+        // nothing.
+        Ok(Some(shortest)) if broken && shortest < length - slack(length) => Err("the server broke off".into()),
         Ok(Some(_)) => Ok(Sound::Written),
         Ok(None) => Err(why.unwrap_or("the encoder wrote no picture".into())),
         Err(e) => Err(e.to_string()),
@@ -360,6 +361,45 @@ fn encode(job: &Job, part: &Path, order: &Order, news: &mut impl FnMut()) -> Res
 type End = (Option<String>, bool);
 
 /// See the film through the encoder. None when it waits for sound that is over.
+/// How much may be missing at the end of a clip this long. The last picture and
+/// the last sound of a film seldom end together.
+fn slack(length: f64) -> f64 {
+    (length / 2.0).min(1.0)
+}
+
+/// How far a film from the network was read.
+#[derive(Default)]
+struct Reading {
+    /// The latest moment any of its tracks was read to. A track that ends
+    /// before the others holds back what mpv calls the time of its cache.
+    time: Option<f64>,
+    /// Whether there was more to read than the index a film may end with.
+    left: bool,
+}
+
+impl Reading {
+    /// mpv forgets all of it at the end of the film.
+    fn look(&mut self, mpv: &Mpv) {
+        let number = |name: &str| mpv.property(name).and_then(|n| n.parse::<f64>().ok());
+        if let Some((at, size)) = number("stream-pos").zip(number("file-size")) {
+            self.left = size - at > (size / 50.0).max(65536.0);
+        }
+        let state = mpv.property("demuxer-cache-state");
+        let time = state.as_deref().and_then(latest);
+        self.time = time.into_iter().chain(self.time).reduce(f64::max);
+    }
+}
+
+/// The latest time in the state of mpv's cache.
+fn latest(state: &str) -> Option<f64> {
+    let state: serde_json::Value = serde_json::from_str(state).ok()?;
+    let tracks = state["ts-per-stream"].as_array().into_iter().flatten();
+    let ends = tracks.map(|track| &track["cache-end"]);
+    // Before 0.39 mpv has no times for each track.
+    let ends = ends.chain([&state["debug-ts-last"], &state["cache-end"]]);
+    ends.filter_map(serde_json::Value::as_f64).reduce(f64::max)
+}
+
 fn run(mpv: &Mpv, job: &Job, order: &Order, news: &mut impl FnMut()) -> Result<Option<End>, String> {
     let failed = |e: crate::mpv::Error| e.message;
     let length = job.ends[1] - job.ends[0];
@@ -378,8 +418,7 @@ fn run(mpv: &Mpv, job: &Job, order: &Order, news: &mut impl FnMut()) -> Result<O
     mpv.command(&["loadfile", &job.source]).map_err(failed)?;
     let mut why: Option<String> = None;
     let mut broken = false;
-    // How far the film was read, in seconds and as a share of its bytes.
-    let mut read = [None::<f64>; 2];
+    let mut reading = Reading::default();
     // When it last came further, once the film is open.
     let mut moved: Option<(Instant, [Option<String>; 2])> = None;
     loop {
@@ -409,10 +448,8 @@ fn run(mpv: &Mpv, job: &Job, order: &Order, news: &mut impl FnMut()) -> Result<O
                 why.get_or_insert_with(|| text.trim_end().trim_end_matches('.').to_owned());
             }
             Event::EndFile(EndReason::Eof, _) => {
-                // Not every FFmpeg says that the server went away. The index a
-                // film may end with is far less than a tenth of it.
-                let early = matches!(read, [Some(time), Some(share)] if time < job.ends[1] - 1.0 && share < 0.9);
-                return Ok(Some((why, broken || far && early)));
+                let short = reading.time.is_none_or(|time| time < job.ends[1] - slack(length));
+                return Ok(Some((why, short && (broken || far && reading.left))));
             }
             Event::EndFile(EndReason::Redirect, _) => {}
             Event::EndFile(EndReason::Error(e) | EndReason::NotOpened(e), _) => return Err(why.unwrap_or(e)),
@@ -421,12 +458,7 @@ fn run(mpv: &Mpv, job: &Job, order: &Order, news: &mut impl FnMut()) -> Result<O
         }
         let now = ["time-pos", "demuxer-cache-time"].map(|name| mpv.property(name));
         if far {
-            let number = |name| mpv.property(name).and_then(|n| n.parse::<f64>().ok());
-            let share = number("stream-pos")
-                .zip(number("file-size"))
-                .map(|(at, size)| at / size);
-            let time = now[1].as_ref().and_then(|t| t.parse().ok());
-            read = [time.or(read[0]), share.or(read[1])];
+            reading.look(mpv);
         }
         let at = now[0].as_ref().and_then(|t| t.parse::<f64>().ok());
         if let Some((since, last)) = &mut moved {
@@ -798,6 +830,16 @@ mod tests {
         );
         assert_eq!((bits((2, 0)), bits((0, 8000))), (192_000, 16_000));
         assert!(bits((u32::MAX, u32::MAX)) > 0);
+    }
+
+    #[test]
+    fn the_track_read_furthest_says_how_far_the_film_was_read() {
+        let state = r#"{"cache-end":55.0,"debug-ts-last":55.0,"ts-per-stream":[
+            {"type":"video","cache-end":99.9},{"type":"audio","cache-end":55.0}]}"#;
+        assert_eq!(latest(state), Some(99.9));
+        assert_eq!(latest(r#"{"cache-end":14.9,"eof":false}"#), Some(14.9));
+        assert_eq!(latest(r#"{"ts-per-stream":[]}"#), None);
+        assert_eq!([slack(20.0), slack(1.0)], [1.0, 0.5]);
     }
 
     #[test]

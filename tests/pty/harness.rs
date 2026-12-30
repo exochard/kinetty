@@ -836,8 +836,9 @@ pub(super) enum Arrives {
     /// Its last tenth, where the index is, and its first half. The part between
     /// them never does, and the server keeps the connection.
     WithGap,
-    /// Whole at first and then half of it, as if that were all.
-    Until(Arc<std::sync::atomic::AtomicBool>),
+    /// Whole at first and then so many hundredths of it, as if that were all,
+    /// and the index at its end.
+    Until(Arc<std::sync::atomic::AtomicBool>, usize),
 }
 
 /// Serve a film from any place in it.
@@ -858,15 +859,15 @@ pub(super) fn serve_film(film: &str, arrives: Arrives) -> String {
             .last()
             .unwrap_or(0usize);
         let size = body.len();
-        let half = match &*arrives {
-            Arrives::Whole => false,
-            Arrives::WithGap => true,
-            Arrives::Until(gone) => gone.load(std::sync::atomic::Ordering::SeqCst),
+        let (end, index) = match &*arrives {
+            Arrives::WithGap => (50, 90),
+            Arrives::Until(gone, end) if gone.load(std::sync::atomic::Ordering::SeqCst) => (*end, 98),
+            _ => (100, 100),
         };
-        let to = if !half || from >= size / 10 * 9 {
+        let to = if from >= size / 100 * index {
             size
         } else {
-            from.max(size / 2)
+            from.max(size * end / 100)
         };
         let length = size - from;
         let range = format!(
@@ -876,7 +877,7 @@ pub(super) fn serve_film(film: &str, arrives: Arrives) -> String {
         let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\n{range}\r\n\r\n");
         let _ = stream.write_all(head.as_bytes());
         let _ = stream.write_all(&body[from..to]);
-        if matches!(*arrives, Arrives::Until(_)) {
+        if matches!(*arrives, Arrives::Until(..)) {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         // Ends when the player hangs up.
