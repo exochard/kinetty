@@ -223,12 +223,19 @@ pub fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut user = ahead(text, "@");
+    let mut sign = ahead(text, "@");
+    let mut space = ahead_by(text, |rest| rest.find(char::is_whitespace));
     while let Some(body) = rest.find("://").map(|at| at + 3) {
         let before = rest[..body - 3]
             .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "+.-".contains(c))
             .chars()
             .next_back();
-        out.push_str(&rest[..body]);
+        // What stands between addresses is judged by itself, and an address by
+        // the rules for addresses alone.
+        let scheme = scheme_of(&rest[..body - 3]);
+        without_logins(&rest[..body - 3 - scheme.len()], &mut out);
+        out.push_str(scheme);
+        out.push_str("://");
         rest = &rest[body..];
         let quote = before.filter(|c| matches!(c, '\'' | '"'));
         let closes = |i: usize| {
@@ -246,10 +253,11 @@ pub fn redact(text: &str) -> String {
         // With an `@` in the same word the quote belongs to a password.
         let colon = rest.find(':').unwrap_or(rest.len());
         while colon < end
-            && let Some(at) = rest[end..].find(|c: char| c == '@' || c.is_whitespace())
-            && rest[end + at..].starts_with('@')
+            && let here = text.len() - rest.len()
+            && let at = sign(here + end)
+            && at < space(here + end)
         {
-            end = ends(end + at);
+            end = ends(at - here);
         }
         // What follows the colon is no port, so the password goes on behind
         // the space or the quote in it.
@@ -284,7 +292,14 @@ pub fn redact(text: &str) -> String {
                     let user = head.split('@').next().unwrap_or(head);
                     beside(user).is_some()
                 };
-                if password || number || split || name() {
+                // A user behind a domain, see `redact_address`.
+                let above = if inner == 0 {
+                    scheme
+                } else {
+                    scheme_of(&rest[..inner - 3])
+                };
+                let behind = named && near && behind_domain(above, head) && rest[inner + head.len()..end].contains(':');
+                if password || number || split || behind || name() {
                     end = ends(at);
                     break;
                 }
@@ -293,11 +308,11 @@ pub fn redact(text: &str) -> String {
         // No host has such a port, so this is a password whose `@` is not there:
         // written in another way, or cut off.
         let host = &rest[..rest[..end].find(['/', '?', '#']).unwrap_or(end)];
-        let host = host.trim_end_matches([':', '.', ',', ';', ')', ']', '\'', '"', '…']);
-        let whole = format!("{}://", scheme_of(&out[..out.len() - 3]));
-        if crate::opening::network(&whole)
+        // For yt-dlp a colon stands before the words to look for.
+        if scheme != "ytdl"
+            && crate::opening::network(&format!("{scheme}://"))
             && !rest[..end].contains('@')
-            && beside(host).is_some_and(|beside| !port(beside))
+            && beside(host).is_some_and(|beside| !port_and_more(beside))
         {
             out.push('…');
             rest = &rest[end..];
@@ -306,13 +321,12 @@ pub fn redact(text: &str) -> String {
         redact_address(&rest[..end], &mut out);
         rest = &rest[end..];
     }
-    out.push_str(rest);
+    without_logins(rest, &mut out);
 
     // A name cut from an address keeps the query without the scheme, and a
     // query with spaces goes on in the next words.
     let mut query = text.contains("://");
-    without_logins(&out)
-        .split_inclusive(char::is_whitespace)
+    out.split_inclusive(char::is_whitespace)
         .map(|word| {
             let word = &*disguised(word);
             let starts = |c: char| c == '?' || query && c == '&';
@@ -335,10 +349,9 @@ fn scheme_of(before: &str) -> &str {
     &before[rest.len()..]
 }
 
-/// A message without what looks like a user and a password, wherever it stands:
-/// an address somebody mistyped shows them in places where none has any.
-fn without_logins(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+/// Text without an address in it, and without what looks like a user and a
+/// password: an address somebody mistyped shows them where none has any.
+fn without_logins(text: &str, out: &mut String) {
     let mut user = ahead(text, "@");
     let mut from = 0;
     // The word before ends like the beginning of an address.
@@ -351,9 +364,8 @@ fn without_logins(text: &str) -> String {
             let same = word[colon..].rfind('@').map(|at| from + colon + at);
             let same = same
                 .filter(|at| begun || marked(word) || addressed(&text[from + start..from + end], *at - from - start));
-            // The password may go on behind a space, and ends where the `@` is.
-            let ends = |at: &usize| !text[..*at].ends_with(char::is_whitespace);
-            let later = || Some(user(from + end)).filter(|at| marked(word) && *at < text.len() && ends(at));
+            // The password may go on behind a space.
+            let later = || Some(user(from + end)).filter(|at| marked(word) && *at < text.len());
             if let Some(at) = same.or_else(later) {
                 out.push_str(&word[..start]);
                 out.push('…');
@@ -366,12 +378,11 @@ fn without_logins(text: &str) -> String {
         out.push_str(&rest[..end + space]);
         from += end + space;
     }
-    out
 }
 
 /// Whether a word has what only addresses have, right or mistyped.
 fn marked(word: &str) -> bool {
-    ["//", ":/", "\\\\"].iter().any(|s| word.contains(s))
+    ["//", ":/", ":\\", "\\\\"].iter().any(|s| word.contains(s))
 }
 
 /// Whether a word without a mark is an address all the same, given its `@`. A
@@ -382,8 +393,24 @@ fn addressed(word: &str, at: usize) -> bool {
         return false;
     }
     let host = host.trim_end_matches([':', '.', ',', ';', ')', '\'', '"']);
-    let film = |(_, ext): (&str, &str)| MEDIA.contains(&ext.to_ascii_lowercase().as_str());
-    host.contains('/') || host.rsplit_once('.').is_some_and(|name| !film(name))
+    if host.contains('/') {
+        return true;
+    }
+    let host = host.split(':').next().unwrap_or(host);
+    // The last part of a domain has letters only, as most endings of files do.
+    let domain = |end: &str| {
+        let end = end.to_ascii_lowercase();
+        end.len() > 1
+            && end.chars().all(char::is_alphabetic)
+            && ![
+                &MEDIA[..],
+                &BESIDE,
+                &["avi", "flv", "gif", "jpeg", "mov", "nfo", "txt", "webp", "wmv"],
+            ]
+            .iter()
+            .any(|endings| endings.contains(&end.as_str()))
+    };
+    host.parse::<std::net::Ipv4Addr>().is_ok() || host.rsplit_once('.').is_some_and(|(_, end)| domain(end))
 }
 
 /// Where a user may begin in a word, and the first colon that is not the one of
@@ -425,12 +452,11 @@ fn login(word: &str) -> Option<(usize, usize)> {
 
 /// Whether the question mark at `at` ends the name of a file, as in `a.mkv?key`.
 fn file_query(word: &str, at: usize) -> bool {
-    const MORE: [&str; 9] = ["ass", "jpg", "m3u", "m3u8", "mpd", "png", "srt", "ssa", "vtt"];
     let ext = word[..at]
         .rsplit_once('.')
         .map_or("", |(_, ext)| ext)
         .to_ascii_lowercase();
-    (MEDIA.contains(&&*ext) || MORE.contains(&&*ext)) && word[at + 1..].starts_with(|c: char| c.is_alphanumeric())
+    (MEDIA.contains(&&*ext) || BESIDE.contains(&&*ext)) && word[at + 1..].starts_with(|c: char| c.is_alphanumeric())
 }
 
 /// A word without the credentials of an address that does not look like one:
@@ -468,6 +494,20 @@ fn port(text: &str) -> bool {
     text.bytes().all(|c| c.is_ascii_digit())
 }
 
+/// Whether the user may stand behind the first slash, as in `smb://DOMAIN/me:`.
+/// A server with a dot or a port in its name has only a path there.
+fn behind_domain(scheme: &str, head: &str) -> bool {
+    scheme.eq_ignore_ascii_case("smb") || !head.contains(['.', ':'])
+}
+
+/// Whether a port stands there and nothing that could belong to a password,
+/// only what closes the address in the text around it.
+fn port_and_more(text: &str) -> bool {
+    let after = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let closed = after.len() < text.len() && after.starts_with(['"', '\'', '`', '<', '>', '|', ',', '”', '’', '»']);
+    closed || !after.contains(char::is_alphanumeric)
+}
+
 /// What stands beside the host after a colon: a port, or the password of a user.
 fn beside(head: &str) -> Option<&str> {
     let v6 = head.strip_prefix('[').and_then(|h| h.split_once(']'));
@@ -478,7 +518,7 @@ fn beside(head: &str) -> Option<&str> {
     });
     match v6 {
         // No user is called that, so this is the host.
-        Some((_, rest)) => rest.strip_prefix(':').filter(|beside| !port(beside)),
+        Some((_, rest)) => rest.strip_prefix(':').filter(|beside| !port_and_more(beside)),
         None => head.split_once(':').map(|(_, beside)| beside),
     }
 }
@@ -486,10 +526,14 @@ fn beside(head: &str) -> Option<&str> {
 /// `find` for starts that only move forward, so a text is read once however
 /// often it is asked. Gives the length when there is none.
 fn ahead<'a>(text: &'a str, wanted: &'static str) -> impl FnMut(usize) -> usize + 'a {
+    ahead_by(text, move |rest| rest.find(wanted))
+}
+
+fn ahead_by<'a>(text: &'a str, find: impl Fn(&str) -> Option<usize> + 'a) -> impl FnMut(usize) -> usize + 'a {
     let mut found: Option<usize> = None;
     move |from| {
         let known = found.filter(|at| *at >= from);
-        let at = known.unwrap_or_else(|| text[from..].find(wanted).map_or(text.len(), |at| from + at));
+        let at = known.unwrap_or_else(|| find(&text[from..]).map_or(text.len(), |at| from + at));
         found = Some(at);
         at
     }
@@ -521,12 +565,15 @@ fn redact_address(address: &str, out: &mut String) {
                 return;
             }
         }
-        // A user behind a domain, whose password may hold anything.
+        // A user behind a domain, whose password may hold anything. The path of a
+        // server may hold a colon and an `@` as well.
+        let windows = behind_domain(scheme_of(out.strip_suffix("://").unwrap_or_default()), head);
         // The slash may be the one of another address, which has its turn.
         let another_one = scheme_after(from) < slash;
         let next = scheme_after(slash).min(address.len());
         let path = &address[slash..mark_after(slash).min(hash_after(slash)).clamp(slash, next)];
-        if !another_one
+        if windows
+            && !another_one
             && let Some(colon) = path.find(':').filter(|colon| slash + colon < next)
             && user_after(slash + colon) < next
         {
@@ -598,6 +645,9 @@ pub fn complaint(message: &str) -> String {
 pub fn safe(message: &str) -> String {
     redact(&clean(message))
 }
+
+/// Endings of lists, captions and pictures.
+const BESIDE: [&str; 9] = ["ass", "jpg", "m3u", "m3u8", "mpd", "png", "srt", "ssa", "vtt"];
 
 const MEDIA: [&str; 21] = [
     "3gp", "aac", "avi", "flac", "flv", "m2ts", "m4a", "m4v", "mka", "mkv", "mov", "mp3", "mp4", "mpeg", "mpg", "ogg",
@@ -783,6 +833,20 @@ mod tests {
             assert!(spent() - start < std::time::Duration::from_secs(2), "{piece}");
             assert!(!shown.contains("secret") && !shown.contains("u:p"), "{piece}");
         }
+        // Many addresses, each in quotes of its own.
+        for piece in [
+            "\"http://h.example:80/seg.ts\",",
+            "\"://:",
+            "#\"://%://",
+            "'a://b:",
+            "http:/a:b ",
+            "a:b\\\\ ",
+        ] {
+            let long = format!("[{}", piece.repeat(100_000));
+            let start = spent();
+            redact(&long);
+            assert!(spent() - start < std::time::Duration::from_secs(2), "{piece}");
+        }
     }
 
     #[test]
@@ -908,6 +972,12 @@ mod tests {
     #[test]
     fn a_password_somebody_mistyped_does_not_show() {
         for address in [
+            "http:/me:ZZ @host/film.mkv",
+            "http:\\me:ZZ@host",
+            "me:ZZ@10.0.0.1",
+            "me:ZZ@cam.example:554",
+            "smb://corp.example/me:ZZ#ZZ@nas/film.mkv",
+            "'http://h.example/x': GET /api?token=ZZ@ZZ",
             "smb://WORKGROUP/john:ZZ#ZZ@nas/share/film.mkv",
             "smb://WORKGROUP/john:ZZ?ZZ@nas/share/film.mkv",
             "smb://WORKGROUP/john:2026/ZZ@nas/share/film.mkv",
@@ -943,6 +1013,25 @@ mod tests {
     #[test]
     fn what_only_looks_like_a_password_stays() {
         for text in [
+            "Failed to open 'https://h.example/v.mp4': no decoder for 1920x1080@60",
+            "Failed to recognize file format of 'https://www.youtube.com/@SomeChannel/live'.",
+            "[https://cdn.example/npm/hls.js@1.5.0/a.m3u8]",
+            "url=https://h.example/@a",
+            "http://[::1]/film.mkv",
+            "rtsp://[fe80::1%25eth0]/stream1",
+            "udp://[ff02::1]",
+            "[http://[::1]:80]",
+            "ytdl://ytsearch:lofi",
+            "<http://h.example:8080>",
+            "{\"url\":\"http://h.example:8080\"}",
+            "<BaseURL>http://h.example:80</BaseURL>",
+            "http://h.example:80! `http://h.example:80` “http://h.example:80”",
+            "https://h.example/wiki/Talk:Foo@bar",
+            "https://h.example/films/Show:Pilot@home.mkv",
+            "Show:Pilot@home.srt",
+            "Cover:art@2x.png",
+            "Show:S01E01@team.wmv",
+            "16:9@59.94Hz",
             "Act 1:Rise@Dawn",
             "Interview:@jack",
             "16:9@60Hz",
