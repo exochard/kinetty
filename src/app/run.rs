@@ -19,6 +19,7 @@ use crate::input::{Heard, Input, Listener};
 use crate::kitty;
 use crate::link::Link;
 use crate::opening::{self, Extra, Rules};
+use crate::playlist;
 use crate::render::Renderer;
 use crate::save::Saving;
 use crate::session::{EndKind, Outcome};
@@ -181,19 +182,25 @@ pub fn run(
         mpv.command(&["change-list", "audio-files", "append", a])
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
-    for (i, source) in ctx.sources.iter().enumerate() {
-        let mode = if i == 0 && ctx.queue_start.is_none() {
-            "replace"
-        } else {
-            "append"
-        };
-        let source = opening::source(source, ctx.is_session());
-        mpv.command(&["loadfile", &source, mode])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // mpv begins with the top of its list once it is up, whatever it was told
+    // before. Those above the film to begin with join when it has begun.
+    let load = |i: usize, place: &[&str]| {
+        let source = opening::source(&ctx.sources[i], ctx.is_session());
+        mpv.command(&[&["loadfile", &source], place].concat())
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    };
+    let first = ctx.queue_start.unwrap_or(0);
+    for i in first..ctx.sources.len() {
+        load(i, if i == first { &["replace"] } else { &["append"] })?;
     }
-    if let Some(index) = ctx.queue_start {
-        mpv.command(&["playlist-play-index", &index.to_string()])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if first > 0 {
+        let asked = Instant::now();
+        while playlist::playing(&mpv).is_none() && asked.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    for i in 0..first {
+        load(i, &["insert-at", &i.to_string()])?;
     }
     // The file opens while the GPU starts. It waits in `Opening` for its picture's place.
     let drawn = tx.clone();
