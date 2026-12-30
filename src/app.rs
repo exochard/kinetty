@@ -382,6 +382,9 @@ pub struct App {
     /// The player ends once they are there, or at once.
     leaving: bool,
     hurried: bool,
+    /// The last command that pauses or plays, until mpv has answered it, and
+    /// what it leads to.
+    pausing: Option<(u64, bool)>,
     /// When mpv was asked for a line again that it may not have, and where
     /// the film was.
     replaying: Option<(Instant, f64)>,
@@ -1163,6 +1166,7 @@ impl App {
             saving_next: false,
             leaving: false,
             hurried: false,
+            pausing: None,
             replaying: None,
             saver: None,
             settings,
@@ -1995,6 +1999,7 @@ impl App {
             EngineEvent::Reply { id, error } => {
                 self.confirm(id, error.is_none());
                 PendingSeek::reply(&mut self.ui.pending_seek, id, error.is_none());
+                self.pausing.take_if(|(last, _)| *last == id);
                 let skip = self
                     .auto_skip_seek
                     .take_if(|(want, _)| *want == id)
@@ -2039,7 +2044,22 @@ impl App {
     }
 
     fn async_cmd(&mut self, args: &[&str]) {
-        self.send_cmd(args);
+        let pauses = match args {
+            ["set", "pause", to] => Some(*to == "yes"),
+            ["cycle", "pause"] => Some(!self.paused()),
+            _ => None,
+        };
+        let id = self.send_cmd(args);
+        self.pausing = id.zip(pauses).or(self.pausing);
+    }
+
+    /// Whether the film stands still, or will once mpv has done what it was
+    /// asked: a question to mpv overtakes the commands that wait.
+    fn paused(&self) -> bool {
+        match self.pausing {
+            Some((_, paused)) => paused,
+            None => self.engine.property("pause").as_deref() == Some("yes"),
+        }
     }
 
     fn captions_failed(&mut self, name: String) {
@@ -3846,7 +3866,7 @@ impl App {
     }
 
     fn suspend(&mut self, io: &mut Io<'_>) {
-        let was_paused = self.media.paused;
+        let was_paused = self.paused();
         let _ = self.engine.command(&["set", "pause", "yes"]);
         let written = io.writer.hold();
         if written {
@@ -3884,9 +3904,9 @@ impl App {
         self.redraw_clip();
         self.ui.wave_shown = None;
         io.renderer.redraw();
-        if !was_paused {
-            let _ = self.engine.command(&["set", "pause", "no"]);
-        }
+        let _ = self
+            .engine
+            .command(&["set", "pause", if was_paused { "yes" } else { "no" }]);
         // Not `clear`: it asks for the cursor position through stdout, which
         // may be a file or a caller's pipe.
         if let Ok(area) = io.terminal.size() {

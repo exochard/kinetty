@@ -34,8 +34,7 @@ impl App {
         };
         let ends = looped.or_else(|| self.spoken_line(time)).unwrap_or([time, time + 5.0]);
         let before = Before {
-            // As it is, not as last seen: a key may have paused it just now.
-            paused: read("pause").as_deref() == Some("yes"),
+            paused: self.paused(),
             time,
             moved: false,
             captions: CAPTIONS.map(|name| read(name).unwrap_or_else(|| "yes".into())),
