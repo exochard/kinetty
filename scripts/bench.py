@@ -107,14 +107,16 @@ def play(binary, film, size):
             except OSError:
                 break
             now = time.monotonic() - start
+            # What was answered or counted is cut off below, so nothing is twice.
+            done = 0
             for query in QUERY.finditer(pending):
                 os.write(ours, b"\x1b_Gi=" + query[1] + b";OK\x1b\\")
-            if b"\x1b[c" in pending:
+                done = query.end()
+            if (asked := pending.find(b"\x1b[c")) >= 0:
                 os.write(ours, b"\x1b[?62;4c")
-                pending = b""
-            done = 0
+                done = max(done, asked + 3)
             for picture in PICTURE.finditer(pending):
-                done = picture.end()
+                done = max(done, picture.end())
                 head = dict(pair.split(b"=", 1) for pair in picture[1].split(b","))
                 wide, high, depth = int(head[b"s"]), int(head[b"v"]), int(head[b"f"]) // 8
                 shared = "/dev/shm" + base64.b64decode(picture[2]).decode()

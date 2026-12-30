@@ -5,6 +5,10 @@ PREFIX ?= $(HOME)/.local
 CARGO ?= cargo
 BIN = $(or $(CARGO_TARGET_DIR),target)/release/kinetty
 
+# Of two that match a path, rustc takes the last.
+REMAP = --remap-path-prefix=$$HOME=~ --remap-path-prefix=$${CARGO_HOME:-$$HOME/.cargo}=cargo \
+	--remap-path-prefix=$$PWD=. --remap-path-prefix=$${CARGO_TARGET_DIR:-$$PWD/target}=target
+
 build:
 	$(CARGO) build --locked --release
 
@@ -24,5 +28,5 @@ install: build
 	install -Dm644 completions/kinetty.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/kinetty.fish"
 
 dist:
-	RUSTFLAGS="$${RUSTFLAGS:-} --remap-path-prefix=$$HOME=~ --remap-path-prefix=$$PWD=." $(CARGO) build --locked --release
+	RUSTFLAGS="$${RUSTFLAGS:-} $(REMAP)" $(CARGO) build --locked --release
 	python3 scripts/package.py "$(BIN)" "$$(rustc -vV | sed -n 's/^host: //p')"
