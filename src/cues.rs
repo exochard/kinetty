@@ -80,6 +80,8 @@ impl Speech {
 #[derive(Default)]
 pub struct Transcript {
     cues: Vec<Cue>,
+    /// Their texts in small letters, for the search.
+    small: Vec<String>,
 }
 
 impl Transcript {
@@ -107,6 +109,8 @@ impl Transcript {
                 cues.push(Cue::new(start, end, tagged_text(&body.join(" "))));
             }
         }
+        // A row that ends before it begins is never seen.
+        cues.retain(|c: &Cue| c.end > c.start);
         Self::new(cues)
     }
 
@@ -123,7 +127,9 @@ impl Transcript {
         }
         cues.retain(|c| !c.text.is_empty() && c.start.is_finite() && c.end.is_finite());
         cues.sort_by(|a, b| a.start.total_cmp(&b.start));
-        Self { cues: joined(cues) }
+        let cues = joined(cues);
+        let small = cues.iter().map(|c| c.text.to_lowercase()).collect();
+        Self { cues, small }
     }
 
     pub fn get(&self, row: usize) -> Option<&Cue> {
@@ -164,9 +170,8 @@ impl Transcript {
     /// Rows containing the query, in any letter case.
     pub fn find(&self, query: &str) -> Vec<usize> {
         let query = query.to_lowercase();
-        (0..self.cues.len())
-            .filter(|&i| self.cues[i].text.to_lowercase().contains(&query))
-            .collect()
+        let found = self.small.iter().enumerate().filter(|(_, text)| text.contains(&query));
+        found.map(|(i, _)| i).collect()
     }
 }
 
@@ -180,7 +185,9 @@ fn joined(cues: Vec<Cue>) -> Vec<Cue> {
         let before = last.get(&cue.text).map(|&i| &mut whole[i]);
         let layer = |c: &Cue| cue.start == c.start || cue.start < c.end - 0.05;
         let step = |c: &Cue| cue.start <= c.end + 0.05 && cue.end - cue.start < BEGUN;
-        if let Some(same) = before.filter(|c| layer(c) || step(c)) {
+        // Somebody reads a sign aloud while it hangs there.
+        let aloud = |c: &Cue| c.sign && !cue.sign && cue.start > c.start && cue.end - cue.start >= 0.2;
+        if let Some(same) = before.filter(|c| (layer(c) || step(c)) && !aloud(c)) {
             // Nobody says a line in the time one step takes.
             same.sign |= cue.sign || !layer(same) && cue.end - cue.start < 0.2;
             same.end = same.end.max(cue.end);
@@ -192,7 +199,7 @@ fn joined(cues: Vec<Cue>) -> Vec<Cue> {
     whole
 }
 
-/// UTF-8, or UTF-16 with a byte order mark. mpv decodes anything older.
+/// UTF-8, or UTF-16 with a byte order mark, which is left out. mpv decodes anything older.
 pub fn decode(bytes: Vec<u8>) -> Option<String> {
     let wide = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
         let units = rest.as_chunks::<2>().0.iter().map(|b| unit(*b));
@@ -201,6 +208,7 @@ pub fn decode(bytes: Vec<u8>) -> Option<String> {
     match bytes.as_slice() {
         [0xff, 0xfe, rest @ ..] => wide(rest, u16::from_le_bytes),
         [0xfe, 0xff, rest @ ..] => wide(rest, u16::from_be_bytes),
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
         _ => String::from_utf8(bytes).ok(),
     }
 }
@@ -208,6 +216,9 @@ pub fn decode(bytes: Vec<u8>) -> Option<String> {
 fn timestamp(s: &str) -> Option<f64> {
     let mut time = 0.0;
     for field in s.trim().replace(',', ".").split(':') {
+        if !field.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
         time = time * 60.0 + field.parse::<f64>().ok()?;
     }
     (time.is_finite() && time >= 0.0).then_some(time)
@@ -510,5 +521,29 @@ mod tests {
         let t = Transcript::from_mpv(r#"[{"text":"Café\nau lait","start":1,"end":4}]"#).unwrap();
         assert_eq!(rows(&t), [(1.0, 4.0, "Café au lait")]);
         assert!(Transcript::from_mpv("[]").is_none());
+    }
+
+    #[test]
+    fn a_mark_at_the_front_and_rows_without_a_length_do_no_harm() {
+        let text = decode(b"\xef\xbb\xbf00:00:01,000 --> 00:00:02,000\nFirst\n".to_vec()).unwrap();
+        assert_eq!(Transcript::parse(&text).get(0).unwrap().text, "First");
+        let rows = "00:00:05,000 --> 00:00:04,000\nBack\n\n00:00:06,000 --> 00:00:06,000\nNone\n\n\
+                    00:-1:07,000 --> 00:00:08,000\nMinus\n\n1e1 --> 00:00:12,000\nPower\n\n00:00:09.5 --> 00:00:10\nGood\n";
+        let t = Transcript::parse(rows);
+        assert_eq!((t.cues.len(), &*t.cues[0].text), (1, "Good"));
+        // mpv says no end where the track says none.
+        assert!(Transcript::from_mpv(r#"[{"start":1,"text":"open"}]"#).is_some());
+    }
+
+    #[test]
+    fn a_sign_somebody_reads_aloud_is_a_line_too() {
+        let t = Transcript::parse(
+            "Dialogue: 0,0:00:01.00,0:00:09.00,D,,0,0,0,,{\\pos(1,1)}Closed\n\
+             Dialogue: 0,0:00:02.00,0:00:03.00,D,,0,0,0,,A shop\n\
+             Dialogue: 0,0:00:04.00,0:00:05.00,D,,0,0,0,,Closed\n",
+        );
+        assert_eq!(t.cues.len(), 3);
+        assert_eq!(t.back(6.0, 1, f64::MIN), Some(4.0));
+        assert_eq!(t.find("CLOSED"), [0, 2]);
     }
 }

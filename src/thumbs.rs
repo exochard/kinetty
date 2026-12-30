@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,8 @@ struct Slot {
 }
 
 pub struct Thumbnailer {
+    /// To wake it from inside mpv.
+    core: Arc<Mutex<Weak<Mpv>>>,
     slot: Arc<Slot>,
     stop: Arc<AtomicBool>,
     handle: JoinHandle<()>,
@@ -78,7 +80,7 @@ impl Thumbnailer {
         fine: bool,
         tx: Sender<T>,
     ) -> std::io::Result<Self> {
-        options.retain(|(k, _)| !matches!(k.as_str(), "hwdec" | "start" | "vf" | "panscan"));
+        options.retain(|(k, _)| wanted(k));
         // Nothing beside the film, and yt-dlp for a clip of what it found alone:
         // asking it takes seconds.
         (rules.sound, rules.extras) = Default::default();
@@ -109,17 +111,23 @@ impl Thumbnailer {
         }
         let slot = Arc::new(Slot::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let core = Arc::new(Mutex::new(Weak::new()));
         let handle = {
-            let (slot, stop) = (slot.clone(), stop.clone());
+            let (slot, stop, core) = (slot.clone(), stop.clone(), core.clone());
             std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
                 // Reopening libmpv on every hover retains decoder allocations.
                 // Keep one paused core per source with no cache or read-ahead.
-                if let Err(e) = run(&source, &options, &headers, rules, &slot, &stop, &tx) {
+                if let Err(e) = run(&source, &options, &headers, rules, &core, &slot, &stop, &tx) {
                     crate::text::trace(&format!("thumbnails stopped: {e}"));
                 }
             })?
         };
-        Ok(Thumbnailer { slot, stop, handle })
+        Ok(Thumbnailer {
+            core,
+            slot,
+            stop,
+            handle,
+        })
     }
 
     /// Ask for a picture, in place of any that was asked for before.
@@ -156,24 +164,54 @@ impl Thumbnailer {
         self.stop.store(true, Ordering::SeqCst);
         self.cancel();
         self.slot.cond.notify_one();
+        let core = self.core.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        if let Some(mpv) = core {
+            mpv.wakeup();
+        }
         self.handle
+    }
+
+    /// It has given up: a server went away, or the file did not open.
+    pub fn ended(&self) -> bool {
+        self.handle.is_finished()
     }
 }
 
 /// How long a preview may take when another is wanted already.
 const NEARLY: Duration = Duration::from_millis(250);
 
+/// What of the player's options is for a preview as well. Where the film is to
+/// begin and end, and what is done to its picture and sound, is not.
+fn wanted(option: &str) -> bool {
+    const NOT: [&str; 9] = [
+        "hwdec",
+        "start",
+        "end",
+        "length",
+        "panscan",
+        "vf",
+        "af",
+        "loop-file",
+        "loop-playlist",
+    ];
+    let families = ["vf-", "af-", "ab-loop"];
+    !NOT.contains(&option) && !families.iter().any(|family| option.starts_with(family))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run<T: From<Thumb>>(
     source: &str,
     options: &[(String, String)],
     headers: &[String],
     rules: Rules,
+    core: &Mutex<Weak<Mpv>>,
     slot: &Slot,
     stop: &AtomicBool,
     tx: &Sender<T>,
 ) -> Result<(), crate::mpv::Error> {
     let active = || !stop.load(Ordering::SeqCst);
     let mpv = Arc::new(Mpv::new(options)?);
+    *core.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&mpv);
     for h in headers {
         mpv.command(&["change-list", "http-header-fields", "append", h])?;
     }
@@ -409,5 +447,18 @@ fn a_picture_shows_the_moment_it_was_asked_for_while_others_wait() {
             (f64::from(level) - want).abs() < 4.0,
             "{level} and not {want} for {ask:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_preview_knows_the_whole_film_as_it_is() {
+        for option in ["end", "length", "af", "vf", "vf-add", "ab-loop-a", "loop-file", "start"] {
+            assert!(!wanted(option), "{option}");
+        }
+        assert!(wanted("network-timeout") && wanted("vd-lavc-threads"));
     }
 }

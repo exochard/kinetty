@@ -407,7 +407,7 @@ impl App {
             worker.look(std::mem::take(&mut small_ones));
             strip = true;
         }
-        if self.previews.fine.is_none() && (page || !large.is_empty()) {
+        if self.previews.fine.as_ref().is_none_or(Thumbnailer::ended) && (page || !large.is_empty()) {
             self.previews.fine = self.decoder(true);
         }
         let fine = self.previews.fine.as_ref();

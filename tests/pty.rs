@@ -3768,6 +3768,31 @@ fn the_spoken_line_is_heard_again() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn a_sign_inside_a_film_is_not_heard_again() {
+    let (dir, film) = captioned("replay-sign", b"");
+    let _ = std::fs::remove_file(dir.join("talk.srt"));
+    let head = "[Script Info]\nScriptType: v4.00+\n[V4+ Styles]\n\
+                Format: Name, Fontname, Fontsize\nStyle: D,Sans,20\n[Events]\n\
+                Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+    let row = |start: u32, text: &str| {
+        format!(
+            "Dialogue: 0,0:00:{start:02}.00,0:00:{:02}.00,D,,0,0,0,,{text}\n",
+            start + 1
+        )
+    };
+    let rows = [row(3, "One"), row(6, "Two"), row(9, "{\\pos(20,20)}SHOP")].concat();
+    std::fs::write(dir.join("talk.ass"), head.to_owned() + &rows).unwrap();
+    put_inside(&dir, "talk.ass", &film);
+    let mut t = paused("replay-sign-tty", &["--start", "12", &film], 120, 40);
+    t.send(b"r");
+    wait_for_trace(&t.trace, "say Reading dialogue", 1);
+    wait_for_trace(&t.trace, "seek 6.000 absolute", 1);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(PATIENCE), Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Move the captions beside a film into it.
 fn put_inside(dir: &Path, captions: &str, film: &str) {
     let inside = dir.join("inside.mkv");
@@ -3847,6 +3872,8 @@ fn a_delay_does_not_change_which_lines_are_known() {
         (16..25).any(|at| s[37].contains(&format!("0:{at}")))
     });
     t.send(b"r");
+    // mpv read where the film was, so it may have missed a line before that.
+    wait_for_trace(&t.trace, "say Reading dialogue", 1);
     wait_for_trace(&t.trace, "seek 15.000 absolute", 1);
     t.send(b"q");
     assert_eq!(t.wait_exit(PATIENCE), Some(0));
@@ -6248,6 +6275,54 @@ fn a_clip_of_one_channel_comes_to_an_end() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// When each picture of a file is shown, and how long the last one stays.
+fn shown(file: &Path) -> Vec<(f64, f64)> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v", "-of", "csv=p=0"])
+        .args(["-show_entries", "packet=pts_time,duration_time"])
+        .arg(file)
+        .output()
+        .unwrap();
+    let number = |field: Option<&str>| field.and_then(|f| f.parse::<f64>().ok()).unwrap_or(0.0);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut shown: Vec<_> = text
+        .lines()
+        .map(|line| line.split(','))
+        .map(|mut line| (number(line.next()), number(line.next())))
+        .collect();
+    shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+    shown
+}
+
+#[test]
+fn the_last_slide_of_a_clip_stays_as_long_as_in_the_film() {
+    let dir = scratch("clip-slides");
+    let film = dir.join("slides.mkv");
+    let picture = "testsrc2=size=160x90:rate=1/5:duration=30";
+    ffmpeg(&["-f", "lavfi", "-i", picture, "-c:v", "ffv1"], &film);
+    for (name, ends, slides, last) in [("in", ["5", "12"], 2, 2.0), ("end", ["20", "30"], 2, 5.0)] {
+        let clip = shown(&cut(&dir, name, &film, &[], ends, ""));
+        // Players leave out the last picture, a repeat without a length.
+        assert_eq!(clip.len(), slides + 1, "{name}: {clip:?}");
+        let stays = clip[slides].0 - clip[slides - 1].0;
+        assert!((stays - last).abs() < 0.1, "{name}: {clip:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_clip_after_the_end_of_a_sound_file_has_its_pictures() {
+    let dir = scratch("clip-beside");
+    let (film, sound) = (dir.join("film.mkv"), dir.join("sound.flac"));
+    let picture = "color=gray:size=160x90:rate=25:duration=12";
+    ffmpeg(&["-f", "lavfi", "-i", picture, "-c:v", "ffv1"], &film);
+    ffmpeg(&["-f", "lavfi", "-i", "sine=duration=3"], &sound);
+    let beside = format!("engine.options.audio-files=\"{}\"", sound.display());
+    let clip = cut(&dir, "beside-clip", &film, &["--set", &beside], ["6", "8"], "");
+    assert_eq!(brightness(&clip).len(), 50);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_clip_after_the_end_of_the_sound_has_its_pictures() {
     let dir = scratch("clip-quiet");
@@ -6464,10 +6539,11 @@ fn a_clip_takes_the_captions_one_sees_of_a_file_with_several() {
         ],
         &dir.join("film.mks"),
     );
-    let white = |name: &str, keys: &str| {
+    let white = |name: &str, given: &[&str], keys: &str| {
         let trace = dir.join(format!("trace-{name}"));
         let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
-        let mut t = Term::spawn(name, true, &args(&[film.to_str().unwrap()]), Stdio::null(), &env);
+        let given = args(&[given, &[film.to_str().unwrap()]].concat());
+        let mut t = Term::spawn(name, true, &given, Stdio::null(), &env);
         assert!(t.playing(Duration::from_secs(20)));
         t.send(format!(" {keys}:clip {}/{name}\r\r", dir.display()).as_bytes());
         wait_for_trace(&trace, "say Saved", 1);
@@ -6490,8 +6566,11 @@ fn a_clip_takes_the_captions_one_sees_of_a_file_with_several() {
         );
         std::fs::read(raw).unwrap().iter().filter(|p| **p > 120).count()
     };
-    let (one, other) = (white("one", ""), white("other", "s"));
+    let (one, other) = (white("one", &[], ""), white("other", &[], "s"));
     assert!(one > 5 && other > one * 2, "{one} {other}");
+    // Hidden over the film, they are still in a clip that says so.
+    let hidden = ["--set", "engine.options.sub-visibility=\"no\""];
+    assert_eq!(white("hidden", &hidden, ""), one);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

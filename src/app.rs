@@ -4143,6 +4143,9 @@ impl App {
             self.previews.close();
             self.previews.worker = Some(self.decoder(false)?);
             self.previews.source = path;
+        } else if self.ui.thumb_asked.is_none() && self.previews.worker.as_ref().is_some_and(Thumbnailer::ended) {
+            // Its server may be back by the time the cursor is.
+            self.previews.worker = Some(self.decoder(false)?);
         }
         self.previews.worker.as_ref()
     }
