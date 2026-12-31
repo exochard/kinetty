@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::harness::{
-    Arrives, SOURCE, TAKEN, Term, args, clip, manifest, paused, private, scratch, serve_film, wait_for_trace,
+    Arrives, SOURCE, TAKEN, Term, args, clip, ffmpeg, manifest, paused, private, scratch, serve_film, wait_for_trace,
 };
 
 #[test]
@@ -359,6 +359,35 @@ fn a_drag_lands_where_the_button_is_released() {
     wait_for_trace(&t.trace, "seek 7.297 absolute", 1);
     t.send(b"q");
     assert_eq!(t.wait_exit(), Some(0));
+}
+
+/// Without an index a seek begins where it was asked to, and here no whole
+/// picture follows. mpv takes that for the end of the film.
+#[test]
+fn a_seek_behind_the_last_whole_picture_does_not_end_a_recording() {
+    let dir = scratch("behind");
+    for (name, seeks) in [("air.ts", "default"), ("air.mpg", "no")] {
+        let film = dir.join(name);
+        let picture = "testsrc2=size=320x180:rate=25:duration=10";
+        let coded = ["-c:v", "libx264", "-g", "500", "-sc_threshold", "0"];
+        ffmpeg(&[&["-f", "lavfi", "-i", picture][..], &coded].concat(), &film);
+        let seeks = format!("engine.options.hr-seek=\"{seeks}\"");
+        let mut t = paused(name, &["--set", &seeks, film.to_str().unwrap()], 42, 12);
+        let mut stays = |keys: &[u8], time: &str| {
+            t.send(keys);
+            // An ended film takes the player with it in far less.
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(t.child.try_wait().unwrap().is_none(), "{name} ended for {time}");
+            t.see(time, |s| s.iter().any(|row| row.contains(&format!("PAUSE  {time}"))));
+        };
+        stays(b":6\r", "0:06");
+        stays(b"l", "0:09");
+        // Held on the timeline, and then released.
+        stays(b"\x1b[<0;12;11M\x1b[<32;32;11M", "0:07");
+        stays(b"\x1b[<0;32;11m", "0:07");
+        t.send(b"q");
+        assert_eq!(t.wait_exit(), Some(0));
+    }
 }
 
 #[test]

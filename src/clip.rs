@@ -288,13 +288,6 @@ impl Job {
     }
 }
 
-/// How far ahead of a picture an exact seek has to start in a file of this
-/// format. A recording from the air has no index, so mpv lands anywhere in it
-/// and finds no picture before the next whole one.
-pub fn early(format: &str) -> f64 {
-    if format.contains("mpegts") { 12.0 } else { 0.0 }
-}
-
 /// An encoder that has the film open and gets nothing new from it for so long
 /// does not go on. mpv itself gives up a server that is silent for a minute.
 const STUCK: Duration = Duration::from_secs(90);

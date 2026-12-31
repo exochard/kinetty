@@ -386,7 +386,12 @@ impl App {
                             .is_none_or(|l| now.duration_since(l) > Duration::from_millis(90));
                         if send {
                             self.replaying = None;
-                            self.async_cmd(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
+                            let mode = if crate::engine::only_exactly(t, self.media.duration, self.media.early) {
+                                "absolute+exact"
+                            } else {
+                                "absolute+keyframes"
+                            };
+                            self.async_cmd(&["seek", &format!("{t:.3}"), mode]);
                         }
                         let last_sent = if send {
                             Some(now)

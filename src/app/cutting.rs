@@ -365,7 +365,7 @@ impl App {
                 number("audio-params/samplerate").unwrap_or(48_000),
             ),
             colours: [colour("primaries"), colour("gamma")],
-            early: crate::clip::early(&read("file-format").unwrap_or_default()),
+            early: self.media.early,
         };
         let over = clip.typed.1;
         let name = crate::save::shown(&file, self.path_room(), self.ascii());

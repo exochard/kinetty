@@ -241,8 +241,9 @@ fn run<T: From<Thumb>>(
             }
         }
     }
-    let early = crate::clip::early(&mpv.property("file-format").unwrap_or_default());
+    let early = crate::engine::early(&mpv);
     mpv.command(&["set", "hr-seek-demuxer-offset", &early.to_string()])?;
+    let film = mpv.property("duration").and_then(|end| end.parse().ok());
     let mut buf = Vec::new();
     let mut asked = 0;
     while active() {
@@ -280,7 +281,11 @@ fn run<T: From<Thumb>>(
         // A seek given up may still tell of its end. What comes after the
         // answer to this one is its own.
         asked += 1;
-        let how = if exact { "absolute+exact" } else { "absolute+keyframes" };
+        let how = if exact || crate::engine::only_exactly(time, film, early) {
+            "absolute+exact"
+        } else {
+            "absolute+keyframes"
+        };
         if mpv.command_async(asked, &["seek", &format!("{time:.3}"), how]).is_err() {
             finish();
             continue;
@@ -392,6 +397,35 @@ fn a_file_that_never_answers_holds_nobody_who_stops_its_previews() {
     drop(held);
     thread.join().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_recording_has_previews_behind_its_last_whole_picture() {
+    let file = std::env::temp_dir().join(format!("kinetty-behind-{}.ts", std::process::id()));
+    let film = "testsrc2=size=64x36:rate=25:duration=10";
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", film])
+        .args(["-c:v", "libx264", "-g", "500", "-sc_threshold", "0"])
+        .arg(&file)
+        .status();
+    assert!(made.expect("ffmpeg makes the fixtures").success());
+    let (tx, rx) = std::sync::mpsc::channel::<Thumb>();
+    let source = file.to_str().unwrap().to_owned();
+    let options = crate::engine::base_options();
+    let previews = Thumbnailer::spawn(source, options, vec![], Rules::default(), false, tx).unwrap();
+    let [one, other] = [7.0, 9.0].map(|time| {
+        previews.request(Ask {
+            time,
+            size: (32, 18),
+            exact: false,
+            what: What::Preview,
+        });
+        let thumb = rx.recv_timeout(Duration::from_secs(20));
+        thumb.unwrap_or_else(|_| panic!("none at {time}")).pixels
+    });
+    assert_ne!(one, other);
+    previews.stop().join().unwrap();
+    std::fs::remove_file(&file).unwrap();
 }
 
 #[test]

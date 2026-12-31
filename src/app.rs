@@ -95,6 +95,8 @@ pub struct Media {
     pub seeking: Option<Instant>,
     pub buffering: bool,
     pub seekable: bool,
+    /// How far ahead of a picture an exact seek starts, see `engine::early`.
+    pub early: f64,
     /// Nominal length of one frame, when the file declares a rate.
     pub frame: Option<f64>,
     pub volume: f64,
