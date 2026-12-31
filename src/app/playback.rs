@@ -178,6 +178,20 @@ impl App {
                         .engine
                         .command(&["set", "file-local-options/start", &format!("{at:.3}")]);
                 }
+                self.media.early = crate::engine::early(&self.engine);
+                if self.media.early > 0.0 {
+                    let read = |name: &str| self.engine.property(name);
+                    let own = read("hr-seek-demuxer-offset").and_then(|own| own.parse::<f64>().ok());
+                    let early = own.filter(|own| *own > 0.0).unwrap_or(self.media.early).to_string();
+                    let set = |name: &str, value: &str| {
+                        let name = format!("file-local-options/{name}");
+                        drop(self.engine.command(&["set", &name, value]));
+                    };
+                    set("hr-seek-demuxer-offset", &early);
+                    if read("hr-seek").as_deref() == Some("no") {
+                        set("hr-seek", "default");
+                    }
+                }
                 if !self.on_gpu {
                     crate::engine::turn_for_software(&self.engine, None);
                 }

@@ -178,6 +178,25 @@ struct RawTrack {
     codec: Option<String>,
 }
 
+/// How far ahead of a picture an exact seek has to start in the file that is
+/// open. A recording has no index, so mpv lands anywhere in it and finds no
+/// picture before the next whole one. When none follows it takes the film for
+/// ended and closes it.
+pub fn early(mpv: &Mpv) -> f64 {
+    let format = mpv.property("file-format").unwrap_or_default();
+    if ["mpegts", "mpeg"].contains(&format.as_str()) {
+        12.0
+    } else {
+        0.0
+    }
+}
+
+/// Whether nothing but an exact seek is sure to find a picture at `time`, so
+/// near the end of a film that has to be read so `early`.
+pub fn only_exactly(time: f64, film: Option<f64>, early: f64) -> bool {
+    film.is_some_and(|end| end - time < early)
+}
+
 /// A file may say that it never ends, or that it ends before it begins, or
 /// later than any clock counts.
 pub fn lasting(seconds: &f64) -> bool {
