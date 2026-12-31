@@ -8,6 +8,7 @@ mod command;
 mod config;
 mod cues;
 mod dialogue;
+mod disk;
 mod engine;
 #[cfg(test)]
 mod fuzz;

@@ -194,6 +194,11 @@ impl App {
             EngineEvent::Starting => {
                 self.torn = None;
                 self.aside = None;
+                // Until mpv tells its own, the film has not the time of the one
+                // before. At the end a caller still hears that.
+                if self.end.is_none() {
+                    self.media.time = None;
+                }
                 self.media.opening = Some(Instant::now());
                 self.replaying = None;
                 true
@@ -317,6 +322,7 @@ impl App {
                 true
             }
             EngineEvent::Reply { id, error } => {
+                self.answered = self.answered.max(id);
                 self.confirm(id, error.is_none());
                 PendingSeek::reply(&mut self.ui.pending_seek, id, error.is_none());
                 self.pausing.take_if(|(last, _)| *last == id);

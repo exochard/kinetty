@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use super::harness::{BIN, STATION, Term, args, captioned, clip, ffmpeg, manifest, paused, scratch, wait_for_trace};
+use super::harness::{
+    BIN, SHELL_JOB, STATION, Term, args, captioned, clip, ffmpeg, manifest, paused, scratch, wait_for_trace,
+};
 
 #[test]
 fn dialogue_says_when_there_is_none() {
@@ -573,6 +575,43 @@ fn rapid_subtitle_corrections_survive_immediate_quit() {
     assert_eq!(t.wait_exit(), Some(0));
     let out: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
     assert_eq!(out["sub_delay"], -1.5);
+}
+
+#[test]
+fn a_picture_right_after_the_subtitles_went_has_none() {
+    let dir = scratch("hide-and-save");
+    let film = dir.join("film.mkv");
+    let black = "color=black:size=320x180:rate=25:duration=30";
+    ffmpeg(&["-f", "lavfi", "-i", black, "-c:v", "ffv1"], &film);
+    std::fs::write(
+        dir.join("film.en.srt"),
+        "1\n00:00:00,000 --> 00:00:29,000\nMMMMMMMMMMMM\n",
+    )
+    .unwrap();
+    let here = dir.join("here");
+    std::fs::create_dir(&here).unwrap();
+    let shell = format!("cd '{}' && exec \"$0\" \"$@\"", here.display());
+    let all = args(&["--start", "5", film.to_str().unwrap()]);
+    let mut t = Term::spawn("hide-and-save-tty", true, &all, Stdio::null(), &[(SHELL_JOB, &shell)]);
+    assert!(t.playing());
+    t.send(b" ");
+    t.sees("PAUSE");
+    t.sees("subs en");
+    let raw = dir.join("raw");
+    for i in 0..12 {
+        t.send(b"Vw");
+        wait_for_trace(&t.trace, "say Saved", i + 1);
+        let file = std::fs::read_dir(&here).unwrap().next().unwrap().unwrap().path();
+        ffmpeg(
+            &["-i", file.to_str().unwrap(), "-vf", "format=gray", "-f", "rawvideo"],
+            &raw,
+        );
+        std::fs::remove_file(&file).unwrap();
+        let white = std::fs::read(&raw).unwrap().iter().filter(|p| **p > 120).count();
+        assert_eq!(white > 20, i % 2 == 1, "picture {i} has {white} white points");
+    }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
 }
 
 #[test]

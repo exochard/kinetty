@@ -593,6 +593,33 @@ fn a_clip_from_a_server_may_go_on_behind_the_sound() {
 }
 
 #[test]
+fn a_clip_from_a_server_is_whole_when_its_end_comes_all_at_once() {
+    let dir = scratch("clip-burst");
+    let film = dir.join("burst.mkv");
+    let picture = "testsrc2=size=320x180:rate=25:duration=20";
+    let inputs = ["-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", "sine=duration=8"];
+    ffmpeg(&[&inputs[..], &["-c:v", "ffv1", "-c:a", "flac"]].concat(), &film);
+    for i in 0..4 {
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let served = serve_film(film.to_str().unwrap(), Arrives::Held(held.clone(), 88));
+        let name = format!("burst-{i}");
+        let trace = dir.join(format!("trace-{name}"));
+        let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
+        let mut t = Term::spawn(&name, true, &args(&[&served]), Stdio::null(), &env);
+        assert!(t.playing());
+        t.send(format!(" :6\rv:20\rv:clip {}/{name}\r", dir.display()).as_bytes());
+        t.sees("Enter save");
+        held.store(true, std::sync::atomic::Ordering::SeqCst);
+        t.send(b"\r");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        held.store(false, std::sync::atomic::Ordering::SeqCst);
+        wait_for_trace(&trace, "say Saved", 1);
+        t.send(b"q");
+        assert_eq!(t.wait_exit(), Some(0));
+    }
+}
+
+#[test]
 fn a_clip_shows_both_ends_and_the_strip_at_once() {
     let mut t = paused("clip-first", &["--set", "ui.hide_after=60", &clip(30)], 120, 40);
     t.send(b":10\r");

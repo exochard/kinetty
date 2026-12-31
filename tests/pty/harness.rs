@@ -862,6 +862,8 @@ pub(super) enum Arrives {
     /// Whole at first and then so many hundredths of it, as if that were all,
     /// and the index at its end.
     Until(Arc<std::sync::atomic::AtomicBool>, usize),
+    /// Whole, but as long as this holds it stops after so many hundredths.
+    Held(Arc<std::sync::atomic::AtomicBool>, usize),
 }
 
 /// Serve a film from any place in it.
@@ -899,6 +901,18 @@ pub(super) fn serve_film(film: &str, arrives: Arrives) -> String {
         );
         let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\n{range}\r\n\r\n");
         let _ = stream.write_all(head.as_bytes());
+        let mut from = from;
+        // The index at the end always comes.
+        if let Arrives::Held(held, part) = &*arrives
+            && from < size * part / 100
+        {
+            let stop = size * part / 100;
+            let _ = stream.write_all(&body[from..stop]);
+            while held.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            from = stop;
+        }
         let _ = stream.write_all(&body[from..to]);
         if matches!(*arrives, Arrives::Until(..)) {
             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -947,6 +961,47 @@ pub(super) fn ffmpeg(args: &[&str], to: &Path) {
         .arg(to)
         .status();
     assert!(run.unwrap().success(), "{}", to.display());
+}
+
+/// A folder on a disk that never answers, as a server that is gone leaves it.
+/// None where nobody may make one, which `CI` does not accept.
+pub(super) struct Dead {
+    folder: PathBuf,
+    /// Holds what the kernel asks of the disk, unread.
+    _asked: std::os::unix::net::UnixStream,
+}
+
+impl Dead {
+    pub(super) fn disk(folder: &Path) -> Option<Self> {
+        std::fs::create_dir_all(folder).unwrap();
+        let (asked, given) = std::os::unix::net::UnixStream::pair().unwrap();
+        // SAFETY: the descriptor is open; the child is to have it.
+        assert_eq!(unsafe { libc::fcntl(given.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+        let made = Command::new("fusermount3")
+            .args(["-o", "fsname=dead", "--"])
+            .arg(folder)
+            .env("_FUSE_COMMFD", given.as_raw_fd().to_string())
+            .stderr(Stdio::null())
+            .status();
+        let made = made.is_ok_and(|made| made.success());
+        assert!(
+            made || std::env::var_os("CI").is_none(),
+            "fusermount3 is missing or refused"
+        );
+        made.then(|| Dead {
+            folder: folder.to_owned(),
+            _asked: asked,
+        })
+    }
+}
+
+impl Drop for Dead {
+    fn drop(&mut self) {
+        let _ = Command::new("fusermount3")
+            .args(["-u", "-z"])
+            .arg(&self.folder)
+            .status();
+    }
 }
 
 pub(super) fn paused(name: &str, extra: &[&str], cols: u16, rows: u16) -> Term {

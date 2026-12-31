@@ -4,7 +4,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use super::harness::{
-    Cell, PATIENCE, SHELL_JOB, Term, args, brightness, clip, ffmpeg, mp4s, paused, scratch, termios, wait_for_trace,
+    Cell, Dead, PATIENCE, SHELL_JOB, Term, args, brightness, clip, ffmpeg, mp4s, paused, scratch, termios,
+    wait_for_trace,
 };
 
 #[test]
@@ -387,6 +388,38 @@ fn a_key_saves_the_picture() {
     for name in names {
         assert_eq!(&std::fs::read(&name).unwrap()[1..4], b"PNG", "{name:?}");
     }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+}
+
+#[test]
+fn a_disk_that_never_answers_does_not_hold_the_keys() {
+    let dir = scratch("dead-disk");
+    let folder = dir.join("gone");
+    let Some(disk) = Dead::disk(&folder) else {
+        eprintln!("no disk to test with: fusermount3 is missing or refused");
+        return;
+    };
+    let mut t = paused("dead-disk-tty", &["--start", "10", &clip(30)], 160, 45);
+    // Typing the way to it, asking what is there, and saving to it.
+    let start = Instant::now();
+    t.send(format!(":w {}/pic\t", folder.display()).as_bytes());
+    t.sees("does not answer");
+    // A disk that only takes long to start is waited for.
+    let wanted = Instant::now();
+    t.send(b"\r");
+    wait_for_trace(&t.trace, "say Not saved: ", 1);
+    assert!(wanted.elapsed() > Duration::from_secs(3), "{:?}", wanted.elapsed());
+    t.send(format!(":clip {}/\t", folder.display()).as_bytes());
+    t.sees("does not answer");
+    t.escape();
+    t.send(b":20\r");
+    t.sees("0:20");
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    // Another disk still takes a picture.
+    t.send(format!(":w {}/here\r", dir.display()).as_bytes());
+    wait_for_trace(&t.trace, "say Saved", 1);
+    drop(disk);
     t.send(b"q");
     assert_eq!(t.wait_exit(), Some(0));
 }

@@ -315,7 +315,7 @@ impl App {
 
     fn save_clip(&mut self, io: &mut Io<'_>) -> Result<(), String> {
         let Some(clip) = &self.ui.clip else { return Ok(()) };
-        let file = self.new_file(Kind::Clip, &clip.typed.0, &clip.ends, clip.typed.1);
+        let file = self.wanted_file(Kind::Clip, &clip.typed.0, &clip.ends, clip.typed.1);
         // Here a key does what the command says.
         let file = file.map_err(|e| e.replace(Kind::Clip.over(), "!"))?;
         let read = |name: &str| self.engine.property(name);

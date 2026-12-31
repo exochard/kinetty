@@ -595,6 +595,11 @@ fn event_loop<T: From<EngineEvent>>(mpv: &Mpv, threads: bool, mut gate: Gate, st
                 reason = None;
                 EngineEvent::Starting
             }
+            // Only the encoder of a clip asks to be told.
+            Event::Closing(id) => {
+                mpv.continue_hook(id);
+                continue;
+            }
             Event::Other | Event::Seek | Event::VideoReconfig => continue,
             Event::Shutdown => EngineEvent::Shutdown,
             Event::FileLoaded => EngineEvent::FileLoaded,

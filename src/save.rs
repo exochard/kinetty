@@ -96,6 +96,22 @@ fn way(typed: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// What a typed path is about, without asking the disk.
+pub fn about(typed: &str) -> PathBuf {
+    let way = way(typed).unwrap_or_default();
+    let here = if way.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        &way
+    };
+    std::path::absolute(here).unwrap_or(way)
+}
+
+/// Says that a disk is silent.
+pub fn silent(typed: &str, (room, ascii): (usize, bool)) -> String {
+    format!("{} does not answer", fit_end(&from_home(&about(typed)), room, ascii))
+}
+
 /// How a typed path could go on: folders, and files of this kind. Names that
 /// the command line cannot hold as they are stay out.
 pub fn names_after(kind: Kind, typed: &str) -> Vec<Choice> {

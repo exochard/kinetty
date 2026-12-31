@@ -424,6 +424,7 @@ fn run(mpv: &Mpv, job: &Job, order: &Order, news: &mut impl FnMut()) -> Result<O
     let extras = &job.rules.extras;
     let mut door = Door::new(job.rules.clone());
     mpv.hook_opening().map_err(failed)?;
+    mpv.hook_closing().map_err(failed)?;
     mpv.command(&["loadfile", &job.source]).map_err(failed)?;
     let mut why: Option<String> = None;
     let mut broken = false;
@@ -459,6 +460,14 @@ fn run(mpv: &Mpv, job: &Job, order: &Order, news: &mut impl FnMut()) -> Result<O
                 if why.is_none() || full(text) {
                     why = Some(text.to_owned());
                 }
+            }
+            Event::Closing(id) => {
+                // The rest of the film may have come since the last look.
+                if far {
+                    reading.look(mpv);
+                }
+                mpv.continue_hook(id);
+                continue;
             }
             Event::EndFile(EndReason::Eof, _) => {
                 let short = reading.time.is_none_or(|time| time < job.ends[1] - slack(length));
@@ -522,8 +531,10 @@ fn stop(mpv: Mpv) {
     let asked = Instant::now();
     let _ = mpv.command_async(0, &["quit"]);
     while asked.elapsed() < LEAVING {
-        if matches!(mpv.wait_event(0.1), Event::Shutdown) {
-            return;
+        match mpv.wait_event(0.1) {
+            Event::Shutdown => return,
+            Event::Closing(id) => mpv.continue_hook(id),
+            _ => {}
         }
     }
     std::mem::forget(mpv);

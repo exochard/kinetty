@@ -30,7 +30,8 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `png.rs`: the PNG encoder. Strips of rows are compressed on several threads and joined into one stream.
 - `input.rs`: decodes what the terminal sends into crossterm's event types and the ids of answered graphics queries.
 - `term.rs`: process signals, terminal modes (`Session`), job control, size, the writer.
-- `save.rs`: files somebody asked for. It finds the name, or the names Tab offers, writes under another one beside its place and renames at the end. For `:w` the render thread draws the picture at the size of the film.
+- `save.rs`: files somebody asked for. It finds the name, or the names Tab offers, writes under another one beside its place and renames at the end. For `:w` the render thread draws the picture at the size of the film, once mpv has answered what was asked of it before, such as to hide the subtitles.
+- `disk.rs`: asks the disk for those names on a thread of its own, since one on a server that is gone may never answer. Typing waits 0.3 s, saving 4 s, and then the player says so.
 - `clip.rs`: a clip and its two ends, the window of its strip, and the silent mpv core that encodes it.
 - `text.rs`: display text. It cleans metadata, names streams and cuts credentials out of addresses. `from_bytes` and `to_path` carry file names that are not UTF-8.
 - `dialogue.rs` reads local subtitles on a worker and owns the optional FFmpeg extraction process, which hands SRT, ASS and WebVTT over as they are. A file and that output count up to 64 MiB.

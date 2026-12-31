@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use super::{App, AppEvent, LikelyFile};
 use crate::config;
+use crate::disk::Patience;
 use crate::render::{self, Renderer};
 use crate::save::{Kind, Saving};
 use crate::session::EndKind;
@@ -37,17 +38,41 @@ impl App {
         {
             return file.clone();
         }
-        let file = self.new_file(kind, typed, times, over);
+        let file = self.new_file(kind, typed, times, over, Patience::Look);
+        // That it is silent stands as well, or every redraw would wait for it.
+        let file = file.unwrap_or_else(|| Err(self.silent(typed)));
         *self.likely.borrow_mut() = Some((asked, file.clone()));
         file
     }
 
     /// Where something of the film is saved, named after it and its times.
-    pub(super) fn new_file(&self, kind: Kind, typed: &str, times: &[f64], over: bool) -> Result<PathBuf, String> {
+    /// None when the disk does not answer.
+    fn new_file(
+        &self,
+        kind: Kind,
+        typed: &str,
+        times: &[f64],
+        over: bool,
+        patience: Patience,
+    ) -> Option<Result<PathBuf, String>> {
         let file = Some(&self.media.path).filter(|p| **p != "-" && !p.contains("://"));
         let stem = file.and_then(|p| Some(crate::text::to_path(p).file_stem()?.to_string_lossy().into_owned()));
         let film = self.ctx.title.clone().or(stem).unwrap_or_else(|| self.display_title());
-        crate::save::target(kind, typed, &film, times, over, (self.path_room(), self.ascii()))
+        let (room, typed, times) = (self.path_room(), typed.to_owned(), times.to_vec());
+        let ascii = self.ascii();
+        self.disk.ask(crate::save::about(&typed), patience, move || {
+            crate::save::target(kind, &typed, &film, &times, over, (room, ascii))
+        })
+    }
+
+    pub(super) fn silent(&self, typed: &str) -> String {
+        crate::save::silent(typed, (self.path_room(), self.ascii()))
+    }
+
+    /// The same for a file that somebody asked for.
+    pub(super) fn wanted_file(&self, kind: Kind, typed: &str, times: &[f64], over: bool) -> Result<PathBuf, String> {
+        let file = self.new_file(kind, typed, times, over, Patience::Save);
+        file.unwrap_or_else(|| Err(self.silent(typed)))
     }
 
     pub(super) fn ascii(&self) -> bool {
@@ -60,7 +85,7 @@ impl App {
     }
 
     pub(super) fn save_picture(&mut self, typed: &str, over: bool, renderer: &Renderer) -> Result<(), String> {
-        let file = self.new_file(Kind::Picture, typed, &self.can_save_picture()?, over)?;
+        let file = self.wanted_file(Kind::Picture, typed, &self.can_save_picture()?, over)?;
         let shown = |v: Option<f64>| v.unwrap_or_default();
         let name = crate::save::shown(&file, self.path_room(), self.ascii());
         let (mut width, mut height) = render::still_size(shown(self.media.width), shown(self.media.height));
@@ -69,11 +94,25 @@ impl App {
         }
         let tx = self.previews.tx.clone();
         let wake = move || drop(tx.send(AppEvent::Saved));
-        let picture = Saving::picture(file, name, over, width, renderer.still((width, height)), wake);
+        let (still, picture) = render::still((width, height));
+        let picture = Saving::picture(file, name, over, width, picture, wake);
         let picture = picture.map_err(|e| e.to_string())?;
         self.saving.push(picture);
+        // What was asked of mpv before, such as to hide the subtitles, comes first.
+        let last = self.ui.asked.values().map(|(request, _)| *request).max();
+        self.stills.push((last.unwrap_or(0), still));
+        self.draw_stills(renderer);
         self.say_saving();
         Ok(())
+    }
+
+    /// Have the pictures drawn that wait for nothing more.
+    pub(super) fn draw_stills(&mut self, renderer: &Renderer) {
+        // mpv answers in the order it was asked in.
+        let answered = self.answered;
+        for (_, still) in self.stills.extract_if(.., |(last, _)| *last <= answered) {
+            renderer.draw(still);
+        }
     }
 
     /// Files on their way that nobody has stopped.

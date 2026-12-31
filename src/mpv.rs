@@ -281,6 +281,15 @@ impl Mpv {
         Ok(())
     }
 
+    /// Ask to be told before an item closes, while its properties are there.
+    /// The event loop continues the hook.
+    pub fn hook_closing(&self) -> Result<(), Error> {
+        let name = c"on_unload";
+        // SAFETY: live handle, static hook name.
+        let code = unsafe { ffi::mpv_hook_add(self.raw(), HOOK_UNLOAD, name.as_ptr(), 0) };
+        check(code, || name.to_string_lossy().into_owned())
+    }
+
     pub fn continue_hook(&self, id: u64) {
         // SAFETY: id came from this handle and is consumed once.
         unsafe { ffi::mpv_hook_continue(self.raw(), id) };
@@ -347,6 +356,7 @@ impl Mpv {
                     HOOK_LOAD => Event::Loading(id),
                     HOOK_FAILED => Event::NotOpened(id),
                     HOOK_GIVEN_UP => Event::GivenUp(id),
+                    HOOK_UNLOAD => Event::Closing(id),
                     _ => Event::Preloaded(id),
                 }
             }
@@ -436,6 +446,7 @@ const HOOK_LOAD: u64 = 1;
 const HOOK_FAILED: u64 = 2;
 const HOOK_GIVEN_UP: u64 = 3;
 const HOOK_PRELOADED: u64 = 0;
+const HOOK_UNLOAD: u64 = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub enum PropKind {
@@ -472,6 +483,8 @@ pub enum Event {
     /// Nothing more is tried, and the log tells why.
     GivenUp(u64),
     Preloaded(u64),
+    /// It ends, and all that is known of it can still be read.
+    Closing(u64),
     Shutdown,
     StartFile,
     FileLoaded,

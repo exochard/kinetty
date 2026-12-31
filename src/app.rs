@@ -405,6 +405,12 @@ pub struct App {
     /// Pictures and clips on their way to a file, and what was last said of it.
     saving: Vec<Saving>,
     saving_said: Option<String>,
+    /// Pictures to draw once mpv has answered this request and all before it.
+    stills: Vec<(u64, render::Still)>,
+    /// The latest request mpv has answered.
+    answered: u64,
+    /// Knows the disks that do not answer.
+    disk: crate::disk::Disk,
     /// The player ends once they are there, or at once.
     /// Has whether the film stood still before.
     leaving: Option<bool>,
@@ -582,6 +588,9 @@ impl App {
             saving_said: None,
             leaving: None,
             likely: RefCell::default(),
+            stills: Vec::new(),
+            answered: 0,
+            disk: Default::default(),
             hurried: false,
             held: None,
             pausing: None,
@@ -1052,7 +1061,11 @@ impl App {
                     .get_or_insert((EndKind::Cancelled, Some("the terminal went away".into())));
                 true
             }
-            AppEvent::Engine(e) => self.on_engine(e, io),
+            AppEvent::Engine(e) => {
+                let dirty = self.on_engine(e, io);
+                self.draw_stills(io.renderer);
+                dirty
+            }
             AppEvent::Thumb(t) if matches!(t.ask.what, What::End(_) | What::Strip(_)) => {
                 t.source == self.media.path && self.clip_picture(t)
             }

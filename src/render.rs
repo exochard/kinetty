@@ -126,9 +126,16 @@ pub struct Stats {
 }
 
 /// The picture on the screen once more, at a size of its own.
-struct Still {
+pub struct Still {
     size: (u32, u32),
     answer: Sender<Result<Vec<u8>, String>>,
+}
+
+/// A picture to draw as opaque RGBA of this size, and where it arrives. That
+/// hangs up when nobody will draw it.
+pub fn still(size: (u32, u32)) -> (Still, Receiver<Result<Vec<u8>, String>>) {
+    let (answer, picture) = mpsc::channel();
+    (Still { size, answer }, picture)
 }
 
 pub struct Renderer {
@@ -207,13 +214,10 @@ impl Renderer {
         self.signal.notify();
     }
 
-    /// Draw the picture on the screen as opaque RGBA of this size, for the
-    /// receiver. It hangs up when the renderer is gone.
-    pub fn still(&self, size: (u32, u32)) -> Receiver<Result<Vec<u8>, String>> {
-        let (answer, picture) = mpsc::channel();
-        let _ = self.stills.send(Still { size, answer });
+    /// Draw the picture on the screen for whoever waits for this still.
+    pub fn draw(&self, still: Still) {
+        let _ = self.stills.send(still);
         self.signal.notify();
-        picture
     }
 
     /// Stop the thread and free the render context. Must run before the

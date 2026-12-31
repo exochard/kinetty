@@ -4,6 +4,7 @@ use super::{App, Io, MenuKind, Tone};
 use crate::actions::ActionId;
 use crate::command::{self, ChapterPick, Choice, Command, Editor, Panel, SeekTarget, TrackPick};
 use crate::dialogue::Then;
+use crate::disk::Patience;
 use crate::engine::{Slot, Track};
 use crate::navigation::Prefix;
 use crate::playlist;
@@ -213,7 +214,18 @@ impl App {
     pub(super) fn complete_prompt(&mut self) {
         let Some(mut ed) = self.ui.prompt.take() else { return };
         let choices = match command::argument(&ed.text) {
-            Some((name, arg)) if command::completes(name) => Some(self.choices(name, arg)),
+            Some((name, arg)) if command::completes(name) => {
+                let Some(choices) = self.choices(name, arg) else {
+                    let silent = Choice {
+                        word: String::new(),
+                        label: self.silent(arg),
+                    };
+                    self.ui.choices = Some((ed.text.clone(), vec![silent]));
+                    self.ui.prompt = Some(ed);
+                    return;
+                };
+                Some(choices)
+            }
             _ => None,
         };
         match choices {
@@ -226,8 +238,9 @@ impl App {
         self.ui.prompt = Some(ed);
     }
 
-    /// What a command could take. Only the names of files come from the disk.
-    fn choices(&self, command: &str, arg: &str) -> Vec<Choice> {
+    /// What a command could take. Only the names of files come from the disk,
+    /// and there are none when it does not answer.
+    fn choices(&self, command: &str, arg: &str) -> Option<Vec<Choice>> {
         let words = |words: &[&str]| words.iter().map(|word| Choice::from(*word)).collect::<Vec<_>>();
         let tracks = |slot: Slot| {
             let track = |track: &Track| {
@@ -263,7 +276,13 @@ impl App {
             };
             self.offered(slot).map(track).collect::<Vec<_>>()
         };
-        match command {
+        let files = |kind: Kind| {
+            let typed = arg.to_owned();
+            let place = crate::save::about(arg);
+            self.disk
+                .ask(place, Patience::Look, move || crate::save::names_after(kind, &typed))
+        };
+        Some(match command {
             "audio" => [tracks(Slot::Audio), words(&["next"])].concat(),
             "sub" => [tracks(Slot::Subtitles), words(&["next", "off"])].concat(),
             "sub2" => [tracks(Slot::Second), words(&["next", "off"])].concat(),
@@ -278,10 +297,10 @@ impl App {
                 let names = self.settings.profiles.iter();
                 names.map(|name| Choice::from(name.as_str())).collect()
             }
-            "write" => crate::save::names_after(Kind::Picture, arg),
-            "clip" => crate::save::names_after(Kind::Clip, arg),
+            "write" => files(Kind::Picture)?,
+            "clip" => files(Kind::Clip)?,
             _ => Vec::new(),
-        }
+        })
     }
 
     /// What a command that changes a value starts from.
@@ -421,8 +440,16 @@ impl App {
     pub(super) fn execute(&mut self, cmd: Command, target: Option<f64>, io: &mut Io<'_>) {
         let saves = matches!(cmd, Command::Write(..) | Command::Clip(..));
         let wrong = |e: String| if saves { format!("Not saved: {e}") } else { e };
-        let preview = match self.preview_command(cmd.clone()) {
-            Ok((_, t)) => t,
+        // A preview does not wait for a slow disk. Whoever wants a file does.
+        let preview = match &cmd {
+            Command::Write(..) => Ok(None),
+            Command::Clip(name, over) if !name.is_empty() => self
+                .can_clip()
+                .and_then(|_| self.wanted_file(Kind::Clip, name, &[], *over).map(|_| None)),
+            _ => self.preview_command(cmd.clone()).map(|(_, t)| t),
+        };
+        let preview = match preview {
+            Ok(t) => t,
             Err(e) => {
                 self.say(Tone::Error, wrong(e));
                 return;
