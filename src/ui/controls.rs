@@ -11,6 +11,7 @@ use super::{
 use crate::actions::ActionId;
 use crate::app::{App, MenuKind, Tone};
 use crate::engine::{Slot, TrackKind};
+use crate::save::{SILENT, fit_said};
 use crate::text::{clock, fit, letters, width};
 
 fn prompt_spans(ed: &crate::command::Editor, cols: usize, ascii: bool, searching: bool) -> Spans {
@@ -504,7 +505,17 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, mut c: 
         push(&mut l.items, c.right() - w, y, vec![(text, Role::Accent)], None, true);
         c.w -= w + 2;
     }
-    let spans = prompt_spans(ed, c.w.saturating_sub(1).into(), g.ell, app.ui.searching);
+    let found = app.ui.choices.as_ref().filter(|(text, _)| *text == ed.text);
+    let silent = match found {
+        _ if app.ui.searching => false,
+        Some((_, choices)) => choices.iter().any(|choice| choice.label.ends_with(SILENT)),
+        None => app.preview(&ed.text).is_err_and(|e| e.ends_with(SILENT)),
+    };
+    // What is typed may fill the line. These words are to stand beside it, with
+    // the gap and the sign that a path was cut.
+    let kept = if silent { width(SILENT) + 4 } else { 0 };
+    let line = usize::from(c.w).saturating_sub(1 + kept);
+    let spans = prompt_spans(ed, line, g.ell, app.ui.searching);
     let x = push(&mut l.items, c.x, y, spans, None, true);
     // Right after what is typed, where the eyes are.
     let x = x + 2;
@@ -513,14 +524,13 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, mut c: 
     let wrong = app.ui.message.as_ref().filter(|m| m.tone == Tone::Error);
     let tab: Spans = vec![("   Tab ".into(), Role::Accent), ("complete".into(), Role::Muted)];
     let more = tab.iter().map(|(t, _)| width(t)).sum::<usize>();
-    let found = app.ui.choices.as_ref().filter(|(text, _)| *text == ed.text);
     if let Some((_, choices)) = found.filter(|_| room >= 6 && !app.ui.searching) {
         let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
         let text = match labels.as_slice() {
             [] => "no match".into(),
             labels => labels.join("  "),
         };
-        hint.push((fit(&own(g, text), room, g.ell), Role::Muted));
+        hint.push((fit_said(&own(g, text), room, g.ell), Role::Muted));
     } else if let Some(wrong) = wrong.filter(|_| room >= 6) {
         hint.push((fit(&own(g, wrong.text.clone()), room, g.ell), Role::Danger));
     } else if !app.ui.searching && room >= 6 {
@@ -547,7 +557,7 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, mut c: 
                 let usage = found.first().map(|c| c.usage).unwrap_or("");
                 let short = ed.text.split_whitespace().count() < 2;
                 let msg = if short { usage.to_string() } else { e };
-                hint.push((fit(&own(g, msg), room, g.ell), Role::Muted));
+                hint.push((fit_said(&own(g, msg), room, g.ell), Role::Muted));
             }
         }
     }

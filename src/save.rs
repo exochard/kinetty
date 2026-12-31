@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::command::Choice;
 use crate::png;
-use crate::text::{clean, clock_name, fit_end, from_home, to_path};
+use crate::text::{clean, clock_name, fit, fit_end, from_home, to_path};
 
 const CLOSED: &str = "the player was closed";
 
@@ -107,9 +107,19 @@ pub fn about(typed: &str) -> PathBuf {
     std::path::absolute(here).unwrap_or(way)
 }
 
+/// What is said of a silent disk, behind the path.
+pub const SILENT: &str = " does not answer";
+
 /// Says that a disk is silent.
 pub fn silent(typed: &str, (room, ascii): (usize, bool)) -> String {
-    format!("{} does not answer", fit_end(&from_home(&about(typed)), room, ascii))
+    format!("{}{SILENT}", fit_end(&from_home(&about(typed)), room, ascii))
+}
+
+/// Cut to at most `room` columns, at the path where the words behind it tell
+/// that its disk is silent.
+pub fn fit_said(said: &str, room: usize, ascii: bool) -> String {
+    let cut = if said.ends_with(SILENT) { fit_end } else { fit };
+    cut(said, room, ascii)
 }
 
 /// How a typed path could go on: folders, and files of this kind. Names that
@@ -456,6 +466,20 @@ fn said(e: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_disk_is_said_before_the_way_to_it() {
+        let said = format!("/a/long/way/pic{SILENT}");
+        for (room, ascii, shown) in [
+            (40, false, "/a/long/way/pic does not answer"),
+            (22, false, "…y/pic does not answer"),
+            (17, false, "… does not answer"),
+            (19, true, "... does not answer"),
+        ] {
+            assert_eq!(fit_said(&said, room, ascii), shown);
+        }
+        assert_eq!(fit_said("no folder /a/long/way", 12, false), "no folder /…");
+    }
 
     #[test]
     fn a_picture_is_named_after_the_film_and_the_time() {
