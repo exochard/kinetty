@@ -397,16 +397,22 @@ fn a_disk_that_never_answers_does_not_hold_the_keys() {
     let dir = scratch("dead-disk");
     // Alone it fills the line, where the words are to stand all the same.
     let folder = dir.join("a-way-as-long-as-the-line-".repeat(6)).join("gone");
+    // The disk goes first when this fails: a player that waits for it cannot end.
+    let mut t = paused("dead-disk-tty", &["--start", "10", &clip(30)], 160, 45);
     let Some(disk) = Dead::disk(&folder) else {
         eprintln!("no disk to test with: fusermount3 is missing or refused");
         return;
     };
-    let mut t = paused("dead-disk-tty", &["--start", "10", &clip(30)], 160, 45);
     // Typing the way to it, asking what is there, and saving to it.
     let start = Instant::now();
     t.send(format!(":w {}/pic", folder.display()).as_bytes());
     t.sees("does not answer");
     t.send(b"\t");
+    t.sees("does not answer");
+    // In a small window what is typed goes first.
+    t.resize(30, 20);
+    t.sees("/gone/pic");
+    t.resize(160, 45);
     t.sees("does not answer");
     // A disk that only takes long to start is waited for.
     let wanted = Instant::now();

@@ -253,6 +253,13 @@ pub fn given(address: &str) {
         return;
     }
     let mut shown = among_words(address);
+    // The login ends where a path or a query begins, when it has its `@` before
+    // that. Else what stands behind the last one may be the end of a key.
+    let head = user.find(['/', '?', '#']).map_or(user, |end| &user[..end]);
+    if head.len() < user.len() && head.contains('@') {
+        given(&address[..start + head.len()]);
+    }
+    let asks = user.contains('?');
     let odd =
         secret.contains(|c: char| c.is_whitespace() || "?#:".contains(c)) || secret.contains("//") || marked(user);
     if shown == address && !odd && !bare {
@@ -260,15 +267,23 @@ pub fn given(address: &str) {
     }
     if odd || shown.contains('@') {
         shown = format!("{scheme}…");
-        redact_address(behind, &mut shown);
+        if !asks {
+            redact_address(behind, &mut shown);
+        }
     }
     let mut hidden = vec![(address.to_owned(), shown), (format!("{user}@"), "…".into())];
-    let mut hide = |text: &str| hidden.push((text.into(), "…".into()));
+    let mut hide = |text: &str| {
+        if !text.is_empty() {
+            hidden.push((text.into(), "…".into()));
+        }
+    };
     // A piece without a user stands in other words as well when it is short, and
     // in times when it is a number.
     let telling = |secret: &str| secret.chars().count() > 2 && !port(secret);
-    // Said without the host.
-    if telling(secret) {
+    // Said without the host. `me:12` stands in times, and `nas:80/` before every
+    // path of a server.
+    let begins_a_path = secret.ends_with('/') && secret.split_once('/').is_some_and(|(beside, _)| port(beside));
+    if !begins_a_path && (secret.len() > 2 || !port(secret)) {
         hide(user);
     }
     // To whoever cuts the address where a path begins, the password ends there
@@ -307,7 +322,10 @@ pub fn given(address: &str) {
         // The ending may begin in the name of the user or in the password.
         let shows = |secret: &str| if piece > colon { telling(secret) } else { !port(secret) };
         if name.contains('@') || name.get((colon + 1).saturating_sub(piece)..).is_some_and(shows) {
-            hide(&clean(&unescape(name)));
+            let name = clean(&unescape(name));
+            if piece <= colon || telling(&name) {
+                hide(&name);
+            }
         }
     }
     let mut known = GIVEN.write().unwrap_or_else(|e| e.into_inner());
@@ -1247,7 +1265,7 @@ mod tests {
         for (address, shown) in [
             ("http://me:12 ZZ ZZ@cam", "http://…cam"),
             ("http://me:12 ZZ  ZZ@cam/live", "http://…cam/live"),
-            ("rtsp://me:ZZ: ZZ?ZZ@ZZ @cam/live", "rtsp://…cam/live"),
+            ("rtsp://me:ZZ: ZZ?ZZ@ZZ @cam/live", "rtsp://…"),
             ("me:ZZ ZZ@cam/live", "…cam/live"),
             ("me:12 ZZ@cam.example", "…cam.example"),
             ("me:ZZ/ZZ ZZ@10.0.0.1/a.mkv", "…10.0.0.1/a.mkv"),
@@ -1257,9 +1275,9 @@ mod tests {
             ("http://me:ZZ.ZZ/ZZ.ZZ@cam", "http://cam"),
             ("http://me:#ZZ@nas", "http://…nas"),
             ("http://me:2024#ZZ@192.168.1.10", "http://…192.168.1.10"),
-            ("http://me:?ZZ@nas.local:8080/", "http://…nas.local:8080/"),
+            ("http://me:?ZZ@nas.local:8080/", "http://…"),
             ("http://me:ZZ ZZ://@cam", "http://…cam"),
-            ("http://me:80/ ZZ?=ZZ@cam", "http://…cam"),
+            ("http://me:80/ ZZ?=ZZ@cam", "http://…"),
             ("me:ZZ@nas", "…nas"),
             ("http://proxy.example/http:/me:ZZ@nas", "http://…nas"),
             ("http://proxy/http:/me:ZZ ZZ@nas", "http://…nas"),
@@ -1350,6 +1368,45 @@ mod tests {
             assert_eq!(redact(text), text);
         }
         assert!(!address_name("/lists/http:/me:ZZ@nas").contains("ZZ"));
+    }
+
+    #[test]
+    fn what_stands_behind_a_query_is_no_host() {
+        for address in [
+            "https://cam:8080/live?token=ZZ@ZZ",
+            "https://cam.example:8080/live?token=ZZ@ZZ",
+            "https://cam:8080?token=ZZ@ZZ",
+            "https://cam.example/live?t=12:30&token=ZZ@ZZ",
+            "https://ann:ZZ@cam.example/live?token=ZZ@ZZ",
+        ] {
+            given(address);
+            for text in [address.to_owned(), format!("Opening '{address}' failed")] {
+                assert!(!redact(&text).contains("ZZ"), "{}", redact(&text));
+            }
+        }
+        assert!(!redact("Invalid login 'ann:ZZ'").contains("ZZ"));
+    }
+
+    #[test]
+    fn a_login_of_a_few_signs_hides_without_its_host() {
+        given("http://admin:1234@cam/live");
+        given("http://root:zz@cam/live");
+        assert_eq!(redact("no login 'admin:1234', 'root:zz'"), "no login '…', '…'");
+    }
+
+    #[test]
+    fn an_address_takes_no_other_words_along() {
+        given("http://barn.example:8097/@me/film.mkv");
+        given("http://barn:8097/users/@me/film.mkv");
+        given("http://me:top/%00.xyz@cam");
+        given("http://me:top/%00a.xyz@cam");
+        for text in [
+            "http://barn.example:8097/other.mkv",
+            "http://barn:8097/users/other.mkv",
+            "a b c",
+        ] {
+            assert_eq!(redact(text), text);
+        }
     }
 
     #[test]

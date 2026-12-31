@@ -512,8 +512,9 @@ fn layout_prompt(app: &App, l: &mut Layout, ed: &crate::command::Editor, mut c: 
         None => app.preview(&ed.text).is_err_and(|e| e.ends_with(SILENT)),
     };
     // What is typed may fill the line. These words are to stand beside it, with
-    // the gap and the sign that a path was cut.
-    let kept = if silent { width(SILENT) + 4 } else { 0 };
+    // the gap and the sign that a path was cut, unless they took most of it.
+    let kept = width(SILENT) + 4;
+    let kept = if silent && usize::from(c.w) > 2 * kept { kept } else { 0 };
     let line = usize::from(c.w).saturating_sub(1 + kept);
     let spans = prompt_spans(ed, line, g.ell, app.ui.searching);
     let x = push(&mut l.items, c.x, y, spans, None, true);
