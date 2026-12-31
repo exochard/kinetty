@@ -317,6 +317,19 @@ fn the_key_to_skip_comes_with_the_status_line() {
     std::thread::sleep(Duration::from_millis(700));
     assert!(row(&t).contains("frobnicate"), "{}", row(&t));
     t.sees("Tab skip opening");
+    // One that takes its place at once does not end it either.
+    let offers = |t: &Term| {
+        let log = std::fs::read_to_string(&t.trace).unwrap();
+        log.lines().filter(|l| *l == "say Tab skip opening").count()
+    };
+    t.send(b":15\r");
+    t.see("nothing at last", |s| s[39].is_empty());
+    let before = offers(&t);
+    t.send(b":0\r");
+    wait_for_trace(&t.trace, "say Tab skip opening", before + 1);
+    t.send(b":frobnicate\r");
+    t.sees("frobnicate");
+    t.sees("Tab skip opening");
     t.send(b"q");
     assert_eq!(t.wait_exit(), Some(0));
 }
