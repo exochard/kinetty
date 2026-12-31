@@ -267,6 +267,10 @@ pub fn given(address: &str) {
     // A piece without a user stands in other words as well when it is short, and
     // in times when it is a number.
     let telling = |secret: &str| secret.chars().count() > 2 && !port(secret);
+    // Said without the host.
+    if telling(secret) {
+        hide(user);
+    }
     // To whoever cuts the address where a path begins, the password ends there
     // or is a port.
     let cut = user.find(['/', '?', '#']).map_or(at, |end| start + end);
@@ -1299,6 +1303,7 @@ mod tests {
             ("http://me:zzqwk.é/x@cam", "'me:zzqwk.xn--9ca' is no host"),
             ("http://me:Qzzwk.é?x@cam", "'me:Qzzwk.xn--9ca' is no host"),
             ("http://me:Qzzwl.2024é/x@cam", "'me:Qzzwl.xn--2024-epa' is no host"),
+            ("http://mia:zzqwp@cam/live", "Invalid login 'mia:zzqwp'"),
             ("http://me:é zzqwm/x@cam", "Host 'xn--me: zzqwm-d7a' is none"),
             ("http://me:zzqwn:12#x@cam", "'me:zzqwn:12' is no host"),
             ("http://me:zzqwo:/x@cam", "no port: 'zzqwo:'"),
