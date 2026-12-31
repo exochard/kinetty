@@ -144,6 +144,7 @@ impl Gate {
     pub fn loading(&mut self, mpv: &Mpv) -> Option<String> {
         self.current = None;
         let path = mpv.property("path")?;
+        crate::text::given(&path);
         let (origin, list) = self.rules.place(mpv, &path);
         let only = self.rules.typed_pages && only_for_ytdlp(&path);
         // Files on this machine are none of a server's business.

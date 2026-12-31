@@ -399,3 +399,36 @@ fn the_shell_keeps_its_screen_until_there_is_a_picture() {
         assert!(!t.output().contains("\x1b[2J"), "{:?}", t.output());
     }
 }
+
+#[test]
+fn a_password_shows_nowhere_when_its_address_does_not_open() {
+    let dir = scratch("login");
+    let list = dir.join("list.m3u");
+    std::fs::write(&list, "http://me:12 zz9/zz9 zz9@cam.invalid\n").unwrap();
+    for address in [
+        "http://me:zz9@cam.invalid",
+        "http://me:zz9@cam.invalid/live",
+        "http://me:zz9/zz9@cam.invalid",
+        "me:12 zz9 zz9@cam.invalid/live",
+        "http://me:12 zz9 zz9@cam.invalid",
+        "http://me:12 zz9/zz9 zz9@cam.invalid",
+        "http://me:#zz9@cam",
+        "http://me:2024#zz9@cam",
+        "http://me:pä9zz9/zz9@cam.invalid",
+        "me:zz9@cam",
+        list.to_str().unwrap(),
+        "http://me:zz9%20zz9.zz9@cam.invalid",
+    ] {
+        let mut t = Term::spawn("spaced", true, &args(&[address]), Stdio::null(), &[]);
+        assert_eq!(t.wait_exit(), Some(1));
+        let trace = std::fs::read_to_string(&t.trace).unwrap_or_default();
+        let told = t.stderr();
+        assert!(
+            told.contains("no such file") || told.contains("Playback failed: "),
+            "{told}"
+        );
+        for seen in [told, t.output(), trace] {
+            assert!(!seen.contains("zz9"), "{address} shows: {seen}");
+        }
+    }
+}

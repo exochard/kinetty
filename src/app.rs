@@ -223,6 +223,9 @@ impl Context {
     }
 
     pub fn from_manifest(mut m: Manifest) -> Result<Self, String> {
+        let captions = m.sub_files.iter().map(|captions| &captions.path);
+        let named = [&m.source].into_iter().chain(&m.audio_files).chain(captions);
+        named.for_each(|address| crate::text::given(address));
         // These open beside the video, past the check its own address gets.
         m.audio_files.retain_mut(|sound| match opening::track(sound) {
             Some(path) => {

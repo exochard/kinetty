@@ -102,6 +102,8 @@ struct Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let media = cli.media.iter().map(|media| text::from_bytes(media.as_bytes()));
+    media.for_each(|media| text::given(&media));
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
