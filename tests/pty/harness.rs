@@ -17,7 +17,7 @@ pub(super) const SOURCE: &str = "av://lavfi:testsrc2=size=320x180:rate=25:durati
 pub(super) fn clip(seconds: u32) -> String {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fixture-{seconds}s.mkv"));
     if !path.exists() {
-        let tag = format!("{:?}", std::thread::current().id()).replace(['(', ')'], "");
+        let tag = format!("{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], "");
         let chapters = path.with_extension(format!("ffmeta-{tag}"));
         std::fs::write(
             &chapters,
