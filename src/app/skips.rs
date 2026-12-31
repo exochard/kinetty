@@ -93,6 +93,7 @@ impl App {
         self.reveal();
         if self.settings.ui.controls == Controls::Hidden {
             self.say(Tone::Info, offer);
+            self.offer_stands = self.ui.message.as_ref().map(|m| m.until);
         }
         true
     }

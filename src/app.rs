@@ -443,6 +443,8 @@ pub struct App {
     pub skipped: Vec<bool>,
     /// The part under the play head when its key was last on offer.
     offered: Option<usize>,
+    /// Until when the message with that offer stands.
+    offer_stands: Option<Instant>,
     /// The automatic skip waiting for mpv's answer: request id and label.
     auto_skip_seek: Option<(u64, String)>,
     pub renderer_stats: Arc<render::Stats>,
@@ -650,6 +652,7 @@ impl App {
             ctx,
             skipped,
             offered: None,
+            offer_stands: None,
             auto_skip_seek: None,
             renderer_stats,
             pictures: 0,
@@ -937,6 +940,13 @@ impl App {
         }
         // Automatic skips happen once per range and per session.
         let part = self.active_skip().filter(|_| self.ui.clip.is_none());
+        // What took its place before its time puts the offer off.
+        let other = |until: &Instant| self.ui.message.as_ref().is_some_and(|m| m.until != *until);
+        if let Some(until) = self.offer_stands.take_if(|until| now >= *until || other(until))
+            && now < until
+        {
+            self.offered = None;
+        }
         let entered = std::mem::replace(&mut self.offered, part.as_ref().map(|p| p.index));
         if let Some(active) = part {
             let ranges = self.skip_ranges();
