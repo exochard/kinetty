@@ -77,14 +77,14 @@ def memory(pid):
     return int(re.search(r"^Pss:\s+(\d+)", rollup, re.M)[1]) // 1024
 
 
-def play(binary, film, size):
+def play(binary, film, size, controls):
     """Play `film` once. Returns when each number was first seen and what it cost."""
     width, height = size
     with tempfile.TemporaryDirectory() as home:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("SSH_", "TMUX", "ZELLIJ", "KINETTY_"))}
         env.pop("STY", None)
         env |= {"XDG_CONFIG_HOME": home, "XDG_STATE_HOME": home, "TERM": "xterm-kitty"}
-        command = [binary, "--no-history", "--set", 'engine.options.ao="null"', "--set", 'ui.controls="hidden"']
+        command = [binary, "--no-history", "--set", 'engine.options.ao="null"', "--set", f'ui.controls="{controls}"']
         ours, theirs = pty.openpty()
         fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack("HHHH", height // CELL[1], width // CELL[0], *size))
 
@@ -156,6 +156,7 @@ def main():
     parser.add_argument("--fps", type=int, default=60)
     parser.add_argument("--seconds", type=int, default=6)
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--controls", choices=["hidden", "always"], default="hidden", help="whether they stand on the film")
     given = parser.parse_args()
     wide, high = map(int, given.clip.split("x"))
     window = tuple(map(int, given.window.split("x")))
@@ -166,7 +167,7 @@ def main():
     # Builds take turns, so that a busy minute does not fall on one of them alone.
     for _ in range(given.runs):
         for binary in given.binary:
-            run = play(binary.resolve(), film, window)
+            run = play(binary.resolve(), film, window, given.controls)
             seen = run["seen"]
             order = sorted(seen)
             gaps = [1000 * (seen[b] - seen[a]) for a, b in zip(order, order[1:])]
