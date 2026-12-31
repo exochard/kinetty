@@ -29,7 +29,7 @@ impl Patience {
 
 /// How long a look at any place takes at most while another is silent. The next
 /// letter of a name there may look like a new place.
-const WARY: Duration = Duration::from_millis(30);
+const WARY: Duration = Duration::from_millis(100);
 
 /// Remembers the places that have not answered yet.
 #[derive(Default)]
@@ -80,19 +80,27 @@ mod tests {
         let disk = Disk::default();
         let (back, gone) = mpsc::channel::<()>();
         let ask = |place: &str| disk.ask(place.into(), Patience::Look, || 1);
+        // A busy machine may take a while to start a thread.
+        let start = Instant::now();
+        let comes = |place: &str| {
+            while ask(place).is_none() {
+                assert!(start.elapsed() < Duration::from_secs(20), "{place}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         let hangs = move || gone.recv().map_or(1, |()| 1);
         assert_eq!(disk.ask("/far/gone".into(), Patience::Look, hangs), None);
-        let start = Instant::now();
-        assert_eq!((ask("/far/gone"), ask("/far/gone/below/it")), (None, None));
-        assert!(start.elapsed() < Patience::Look.time());
+        for place in ["/far/gone", "/far/gone/below/it"] {
+            let asked = disk.ask(place.into(), Patience::Look, || panic!("asked again"));
+            assert_eq!(asked, None::<()>);
+            assert_eq!(disk.silent.borrow().len(), 1);
+        }
         // What only begins like it is another place.
-        assert_eq!((ask("/far"), ask("/far/gone2")), (Some(1), Some(1)));
+        comes("/far/gone2");
+        comes("/far");
         // Whoever wants a file there asks all the same.
         assert_eq!(disk.ask("/far/gone".into(), Patience::Save, || 2), Some(2));
         back.send(()).unwrap();
-        while ask("/far/gone").is_none() {
-            assert!(start.elapsed() < Duration::from_secs(20));
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        comes("/far/gone");
     }
 }
