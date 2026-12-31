@@ -415,6 +415,7 @@ fn a_password_shows_nowhere_when_its_address_does_not_open() {
         "http://me:#zz9@cam",
         "http://me:2024#zz9@cam",
         "http://me:pä9zz9/zz9@cam.invalid",
+        "http://me:Azz9.é?x@cam.invalid",
         "me:zz9@cam",
         list.to_str().unwrap(),
         "http://me:zz9%20zz9.zz9@cam.invalid",

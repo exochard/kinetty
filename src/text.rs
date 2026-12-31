@@ -248,7 +248,7 @@ pub fn given(address: &str) {
         || scheme.eq_ignore_ascii_case("file://")
         || address.starts_with("mailto:")
         || bare && title
-        || (bare || served) && names_a_file(behind)
+        || (bare || served) && (names_a_file(behind) || behind.starts_with(char::is_whitespace))
     {
         return;
     }
@@ -277,10 +277,14 @@ pub fn given(address: &str) {
             hide(begun);
         }
         // Python writes each part of a host it cannot read in the letters of
-        // domains: small ones, and the others behind them. None is longer.
+        // domains: small ones, and the others behind them. A part without others
+        // stays as it is. No host is longer.
         if !host.is_ascii() && host.len() < 254 {
-            for part in host.split('.') {
-                let part: String = part.to_lowercase().chars().filter(char::is_ascii).collect();
+            for part in host.split('.').skip_while(|part| !part.contains(':')) {
+                let part = match part.is_ascii() {
+                    true => part.to_owned(),
+                    false => part.to_lowercase().chars().filter(char::is_ascii).collect(),
+                };
                 let secret = part.split_once(':').map_or(&*part, |(_, secret)| secret);
                 if telling(secret) {
                     hide(&part);
@@ -1293,6 +1297,8 @@ mod tests {
         for (address, said) in [
             ("http://me:pässZZqw#1@cam", "'xn--me:psszzqw-jcb' is no host"),
             ("http://me:zzqwk.é/x@cam", "'me:zzqwk.xn--9ca' is no host"),
+            ("http://me:Qzzwk.é?x@cam", "'me:Qzzwk.xn--9ca' is no host"),
+            ("http://me:Qzzwl.2024é/x@cam", "'me:Qzzwl.xn--2024-epa' is no host"),
             ("http://me:é zzqwm/x@cam", "Host 'xn--me: zzqwm-d7a' is none"),
             ("http://me:zzqwn:12#x@cam", "'me:zzqwn:12' is no host"),
             ("http://me:zzqwo:/x@cam", "no port: 'zzqwo:'"),
@@ -1311,6 +1317,8 @@ mod tests {
             "Chapter 1: Me @ Large.m4b",
             "Episode 2: Live @ Pompeii",
             "Meeting 12:30 @ office",
+            "Re:Zero @ 1080p",
+            "http://hut:8096/Videos/Talk @ Google/01.mkv",
             "ytdl://ytsearch:Boiler Room @ Berlin",
             "http://shed.example:8098/My Films/Act 1: Rise@Dawn.mkv",
             "./Act 1: Rise@Dawn/film.mkv",
