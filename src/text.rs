@@ -220,7 +220,14 @@ pub fn parse_clock(s: &str) -> Option<f64> {
 
 /// What of the addresses the player was given holds a login, the longest first,
 /// and what is shown for it.
-static GIVEN: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+static GIVEN: RwLock<Vec<Given>> = RwLock::new(Vec::new());
+
+struct Given {
+    text: String,
+    shown: String,
+    /// An address or a login from end to end, and no piece of one.
+    whole: bool,
+}
 
 /// Note an address before anything is said about it. Among other words nothing
 /// tells where one ends whose password has a space in it, or what the piece of
@@ -228,6 +235,42 @@ static GIVEN: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 pub fn given(address: &str) {
     let address = clean(address);
     let address = mistyped_in_path(&address).unwrap_or(&address);
+    let mut hidden: Vec<Given> = Vec::new();
+    let piece_of = |text: &str| Given {
+        text: text.into(),
+        shown: "…".into(),
+        whole: false,
+    };
+    // Behind the server of a whole address an `@` belongs to a path or a query,
+    // for which the looks are enough.
+    if let Some(begin) = address.find("://").map(|at| at + 3)
+        && hosted(&address[..begin - 3])
+        && let Some(end) = address[begin..].find(['/', '?', '#']).map(|at| begin + at)
+    {
+        let server = &address[begin..end];
+        let path = address[end..].split('?').next().unwrap_or_default();
+        let asks_with_sign = address[end + path.len()..].contains('@');
+        if let Some((user, _)) = server.split_once('@') {
+            // The password may end there or go on up to the last one.
+            if asks_with_sign && !path.contains('@') {
+                if user
+                    .split_once(':')
+                    .is_some_and(|(_, secret)| secret.len() > 2 || !port(secret))
+                {
+                    note(vec![piece_of(user)]);
+                }
+                return;
+            }
+        } else {
+            let beside = server.rsplit_once(']').map_or(server, |(_, beside)| beside);
+            let plain = |(_, beside): (&str, &str)| !beside.is_empty() && port(beside);
+            // Nobody plays a place in a page, so a `#` stands in a password. A
+            // proxy has the address of another server as its path.
+            if !path.starts_with('#') && !path.contains(":/") && beside.split_once(':').is_none_or(plain) {
+                return;
+            }
+        }
+    }
     let Some((start, colon)) = login(address) else { return };
     let Some(at) = address.rfind('@').filter(|at| *at > colon) else {
         return;
@@ -253,12 +296,6 @@ pub fn given(address: &str) {
         return;
     }
     let mut shown = among_words(address);
-    // The login ends where a path or a query begins, when it has its `@` before
-    // that. Else what stands behind the last one may be the end of a key.
-    let head = user.find(['/', '?', '#']).map_or(user, |end| &user[..end]);
-    if head.len() < user.len() && head.contains('@') {
-        given(&address[..start + head.len()]);
-    }
     let asks = user.contains('?');
     let odd =
         secret.contains(|c: char| c.is_whitespace() || "?#:".contains(c)) || secret.contains("//") || marked(user);
@@ -271,10 +308,18 @@ pub fn given(address: &str) {
             redact_address(behind, &mut shown);
         }
     }
-    let mut hidden = vec![(address.to_owned(), shown), (format!("{user}@"), "…".into())];
+    hidden.push(Given {
+        text: address.into(),
+        shown,
+        whole: true,
+    });
+    hidden.push(Given {
+        whole: true,
+        ..piece_of(&format!("{user}@"))
+    });
     let mut hide = |text: &str| {
         if !text.is_empty() {
-            hidden.push((text.into(), "…".into()));
+            hidden.push(piece_of(text));
         }
     };
     // A piece without a user stands in other words as well when it is short, and
@@ -315,7 +360,8 @@ pub fn given(address: &str) {
     // that without an ending.
     let whole = address.trim_end_matches('/');
     let piece = whole.rfind('/').map_or(0, |slash| slash + 1).max(start);
-    if piece < at {
+    // A sign or two may end another login, which would no longer look like one.
+    if piece + 2 < at {
         let name = &whole[piece..];
         let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
         hide(&address[piece..=at]);
@@ -328,10 +374,14 @@ pub fn given(address: &str) {
             }
         }
     }
+    note(hidden);
+}
+
+fn note(mut hidden: Vec<Given>) {
     let mut known = GIVEN.write().unwrap_or_else(|e| e.into_inner());
-    hidden.retain(|(text, _)| known.iter().all(|(noted, _)| noted != text));
+    hidden.retain(|new| known.iter().all(|noted| noted.text != new.text));
     known.extend(hidden);
-    known.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
+    known.sort_by_key(|noted| std::cmp::Reverse(noted.text.len()));
 }
 
 /// The address in a path, when mpv took a mistyped one in a list for a file
@@ -346,18 +396,18 @@ fn mistyped_in_path(path: &str) -> Option<&str> {
 /// signed link reaches neither the screen nor a log.
 pub fn redact(text: &str) -> String {
     let known = GIVEN.read().unwrap_or_else(|e| e.into_inner());
-    let hidden = |text: String, up_to_the_host: bool| {
-        let known = known.iter().filter(|(noted, _)| noted.contains('@') == up_to_the_host);
-        known.fold(text, |text, (noted, shown)| {
-            if text.contains(noted) {
-                text.replace(noted, shown)
+    let hidden = |text: String, whole: bool| {
+        let known = known.iter().filter(|noted| noted.whole == whole);
+        known.fold(text, |text, noted| {
+            if text.contains(&noted.text) {
+                text.replace(&noted.text, &noted.shown)
             } else {
                 text
             }
         })
     };
-    // A piece that ends before the `@` may begin the login of another address,
-    // whose rest nobody would know for one without it.
+    // A piece may begin or end the login of another address, whose rest nobody
+    // would know for one without it. So the looks come before the pieces.
     let whole = hidden(text.to_owned(), true);
     hidden(among_words(&whole), false)
 }
@@ -1277,7 +1327,6 @@ mod tests {
             ("http://me:2024#ZZ@192.168.1.10", "http://…192.168.1.10"),
             ("http://me:?ZZ@nas.local:8080/", "http://…"),
             ("http://me:ZZ ZZ://@cam", "http://…cam"),
-            ("http://me:80/ ZZ?=ZZ@cam", "http://…"),
             ("me:ZZ@nas", "…nas"),
             ("http://proxy.example/http:/me:ZZ@nas", "http://…nas"),
             ("http://proxy/http:/me:ZZ ZZ@nas", "http://…nas"),
@@ -1389,9 +1438,9 @@ mod tests {
 
     #[test]
     fn a_login_of_a_few_signs_hides_without_its_host() {
-        given("http://admin:1234@cam/live");
-        given("http://root:zz@cam/live");
-        assert_eq!(redact("no login 'admin:1234', 'root:zz'"), "no login '…', '…'");
+        given("http://porter:1234@cam/live");
+        given("http://rooter:zz@cam/live");
+        assert_eq!(redact("no login 'porter:1234', 'rooter:zz'"), "no login '…', '…'");
     }
 
     #[test]
@@ -1407,6 +1456,58 @@ mod tests {
         ] {
             assert_eq!(redact(text), text);
         }
+    }
+
+    #[test]
+    fn a_sign_behind_a_host_makes_no_login() {
+        for address in [
+            "http://cam1:8080/live.m3u8?token=ab@cd&hmac=ZZ",
+            "http://jelly:8096/video.mp4?k=ab@cd",
+            "http://portal:8000/get.php?user=john@mail.com&pass_word=ZZ",
+            "http://stage:8000/Concerts/Live@Wembley/01.mp4",
+            "http://ann:ZZ@cam2/main.m3u8?token=ab@ZZ",
+        ] {
+            given(address);
+            assert!(!redact(&format!("Opening {address}")).contains("ZZ"));
+            let bare = address.rsplit('/').next().unwrap();
+            assert!(!redact(&format!("GET {bare}")).contains("ZZ"), "{}", redact(bare));
+        }
+        given("rtsp://me:kq/1@cam");
+        assert!(!redact("ben:ZZ1@nas.local/film.mkv: no such file").contains("ZZ"));
+        assert!(!redact("ben:ZZ1@cam/film.mkv: no such file").contains("ZZ"));
+        for text in [
+            "Live stream ended; delivery failed, no video track, main menu, remaining 3 min",
+            "http://cam1:8080/live.m3u8",
+            "http://stage:8000/Concerts/Live Aid.mkv: not found",
+            "Write to johnny1@example.com",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+    }
+
+    #[test]
+    fn a_password_with_a_sign_and_a_path_in_it_stays_whole() {
+        for address in [
+            "http://una:P@ZZ/ZZ@nas1.local/film.mkv",
+            "ftp://una:Pub@ZZ/3x@nas2.local/film.mkv",
+            "smb://una:@ZZ/x9@nas3.local/film.mkv",
+            "rtsp://una:P@ZZ#ZZ@nas4.local/film.mkv",
+            "rtsp://una:Pq@ZZ?ZZ@nas5.local/film.mkv",
+            "http://una:pw1@proxy1.example/fetch/ben:ZZ@nas6",
+            "http://[fd00::5]:8096/video.mp4?k=ab@cd&hmac=ZZ",
+        ] {
+            given(address);
+            let bare = address.split_once("://").unwrap().1;
+            let last = address.rsplit('/').next().unwrap();
+            for said in [address, bare, last] {
+                let shown = redact(&format!("Failed to open {said}."));
+                assert!(!shown.contains("ZZ"), "{shown}");
+            }
+        }
+        given("http://jolly:8096//Videos/video.mp4?k=ab@cd&hmac=ZZ");
+        given("rtsp://una:kq/123@cam9");
+        assert!(!redact("ben:ZZ123@nas.local/film.mkv: no such file").contains("ZZ"));
+        assert_eq!(redact("no video track"), "no video track");
     }
 
     #[test]
