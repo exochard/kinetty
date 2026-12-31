@@ -964,7 +964,7 @@ pub(super) fn ffmpeg(args: &[&str], to: &Path) {
 }
 
 /// A folder on a disk that never answers, as a server that is gone leaves it.
-/// None where nobody may make one, which `CI` does not accept.
+/// None where nobody may make one, which `CI` accepts only in a container.
 pub(super) struct Dead {
     folder: PathBuf,
     /// Holds what the kernel asks of the disk, unread.
@@ -984,10 +984,9 @@ impl Dead {
             .stderr(Stdio::null())
             .status();
         let made = made.is_ok_and(|made| made.success());
-        assert!(
-            made || std::env::var_os("CI").is_none(),
-            "fusermount3 is missing or refused"
-        );
+        // A container has no way to make one.
+        let could = std::env::var_os("CI").is_some() && Path::new("/dev/fuse").exists();
+        assert!(made || !could, "fusermount3 is missing or refused");
         made.then(|| Dead {
             folder: folder.to_owned(),
             _asked: asked,
