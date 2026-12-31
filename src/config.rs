@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 
 use serde::Deserialize;
@@ -137,20 +137,53 @@ fn luma([r, g, b]: Rgb) -> u32 {
     (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000
 }
 
-/// WCAG contrast, from 1 to 21.
-fn contrast(a: Rgb, b: Rgb) -> f64 {
-    let light = |c: Rgb| {
-        let part = |v: u8| {
-            let v = f64::from(v) / 255.0;
-            if v <= 0.03928 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
+/// The light each value of a channel gives, from 0 to 1.
+static LIGHT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|v| {
+        let v = v as f32 / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    })
+});
+
+fn weigh([r, g, b]: [f32; 3]) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// How bright a colour is, as linear light from 0 to 1.
+pub fn light(colour: Rgb) -> f32 {
+    weigh(colour.map(|v| LIGHT[usize::from(v)]))
+}
+
+/// This colour, made at least so bright. It keeps its hue as far as it can and
+/// takes in white for the rest.
+pub fn raise(colour: Rgb, least: f32) -> Rgb {
+    let have = light(colour);
+    if have >= least {
+        return colour;
+    }
+    let most = colour.map(|v| LIGHT[usize::from(v)]).into_iter().fold(0.001, f32::max);
+    let up = (least / have.max(0.001)).min(1.0 / most);
+    let full = colour.map(|v| LIGHT[usize::from(v)] * up);
+    let have = weigh(full);
+    let white = ((least - have) / (1.0 - have)).max(0.0);
+    full.map(|v| {
+        let v = v + (1.0 - v) * white;
+        let v = if v <= 0.00304 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
         };
-        0.2126 * part(c[0]) + 0.7152 * part(c[1]) + 0.0722 * part(c[2]) + 0.05
-    };
-    let (a, b) = (light(a), light(b));
+        (v * 255.0).ceil().min(255.0) as u8
+    })
+}
+
+/// WCAG contrast, from 1 to 21.
+fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let (a, b) = (light(a) + 0.05, light(b) + 0.05);
     if a > b { a / b } else { b / a }
 }
 
@@ -1178,7 +1211,7 @@ mod tests {
             ] {
                 for under in [p.panel, p.row] {
                     // On the cursor row small print may be a little weaker.
-                    let least: f64 = if under == p.row { least - 1.2 } else { least };
+                    let least: f32 = if under == p.row { least - 1.2 } else { least };
                     let got = contrast(c, under);
                     assert!(got >= least, "{name} on {under:?}: {got:.1}");
                 }

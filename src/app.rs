@@ -378,6 +378,11 @@ pub struct Ui {
     pub wave: crate::wave::Wave,
     /// The picture of it on the screen, and the timeline it is on.
     wave_shown: Option<(ratatui::layout::Rect, crate::wave::Swell)>,
+    pub halo: crate::halo::Halo,
+    /// The pictures of it on the screen, as far as that is known.
+    halo_shown: Option<Vec<crate::halo::Shade>>,
+    /// Text stands on the film.
+    on_film: bool,
     pub precision: Option<crate::timeline::Precision>,
     pub clip: Option<crate::clip::Clip>,
     pub thumb_shown: Option<(f64, kitty::Placement)>,
@@ -495,6 +500,9 @@ struct Previews {
     options: Vec<(String, String)>,
     tx: Sender<AppEvent>,
 }
+
+/// How soon the text on the film follows a cut.
+const CUT: Duration = Duration::from_millis(50);
 
 /// How long the shell's screen may stay without a picture to replace it.
 const PATIENCE: Duration = Duration::from_millis(500);
@@ -616,6 +624,9 @@ impl App {
                 layout: Layout::default(),
                 wave: Default::default(),
                 wave_shown: None,
+                halo: Default::default(),
+                halo_shown: None,
+                on_film: false,
                 precision: None,
                 clip: None,
                 thumb_shown: None,
@@ -726,12 +737,16 @@ impl App {
             if !io.session.taken() && (sound_only || self.started.elapsed() >= PATIENCE) {
                 let _ = io.writer.sender().send(Out::Show);
             }
-            let wait = schedule.wait(
+            let mut wait = schedule.wait(
                 Instant::now(),
                 self.media.paused,
                 self.ui.reveal_until,
                 self.ui.message.as_ref().map(|m| m.until),
             );
+            if self.ui.on_film && (!self.media.paused || self.ui.halo.follows()) {
+                // A cut must not leave the text on a picture it does not suit.
+                wait = wait.min(CUT);
+            }
             match io.rx.recv_timeout(wait) {
                 Ok(ev) => schedule.dirty |= self.handle(ev, io),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -783,7 +798,7 @@ impl App {
 
     fn tick(&mut self) -> bool {
         let now = Instant::now();
-        let mut dirty = self.check_saved();
+        let mut dirty = self.check_saved() | self.follow_film(now);
         let mut ended = false;
         while let Some(i) = self.saving.iter().position(Saving::done) {
             ended = true;
@@ -1047,7 +1062,8 @@ impl App {
             }
             AppEvent::Drawn => {
                 self.let_go();
-                false
+                // What stood on an empty screen stands on the film from now on.
+                true
             }
             // The badge counts on where the message does not stand.
             AppEvent::Saved => self.saving_badge().is_some(),

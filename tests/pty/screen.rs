@@ -4,7 +4,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::harness::{
-    LIGHT, PATIENCE, STATION, Term, args, captioned, clip, last_set, manifest, paused, picture, scratch, wait_for_trace,
+    LIGHT, LINK, PATIENCE, SHARED, STATION, Scratch, Term, args, captioned, clip, ffmpeg, last_set, manifest, paused,
+    picture, scratch, wait_for_trace,
 };
 
 #[test]
@@ -627,6 +628,258 @@ fn without_colours_the_row_in_focus_still_stands_out() {
     t.send(b"j");
     t.see("the focus one row on", |_| focus(&t).len() == 1 && focus(&t) > first);
     t.escape();
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+}
+
+/// Half a minute of one colour, or of whatever else libavfilter makes.
+fn plain(dir: &Scratch, name: &str, source: &str) -> String {
+    let film = dir.join(format!("{name}.mkv"));
+    let source = format!("{source}:rate=25:duration=30");
+    ffmpeg(&["-f", "lavfi", "-i", &source, "-c:v", "ffv1", "-g", "25"], &film);
+    film.to_str().unwrap().to_owned()
+}
+
+/// Whether a halo is on the screen: the last picture with one of its ids was
+/// drawn and not taken away.
+fn halo(t: &Term) -> bool {
+    let out = t.output();
+    [8, 9].iter().any(|id| {
+        let drawn = out.rfind(&format!(",i={id},p=1,"));
+        let gone = out.rfind(&format!("a=d,d=I,i={id},"));
+        drawn > gone
+    })
+}
+
+/// The cells with a ground of their own.
+fn painted(t: &Term) -> Vec<(usize, usize)> {
+    let cells = t.cells();
+    let rows = cells.iter().enumerate();
+    let all = rows.flat_map(|(y, row)| row.iter().enumerate().map(move |(x, cell)| ((x, y), cell)));
+    all.filter(|(_, cell)| cell.look.ground.is_some())
+        .map(|(at, _)| at)
+        .collect()
+}
+
+fn light_of(colour: &str) -> f64 {
+    let part = |v: &str| (v.parse::<f64>().unwrap() / 255.0).powf(2.2);
+    let mut parts = colour.split(';').map(part);
+    let mut next = || parts.next().unwrap();
+    0.2126 * next() + 0.7152 * next() + 0.0722 * next()
+}
+
+/// Every word on the screen is light and none has paint behind it.
+fn stands_on_the_film(t: &Term, what: &str) {
+    assert_eq!(painted(t), [], "{what}:\n{}", t.screen().join("\n"));
+    for cell in t.cells().iter().flatten() {
+        let word = cell.text.is_some_and(|c| c.is_alphanumeric());
+        if let (true, Some(colour), None) = (word, &cell.look.text, &cell.look.ground) {
+            assert!(light_of(colour) > 0.42, "{what}: {cell:?}");
+        }
+    }
+}
+
+#[test]
+fn controls_stand_on_the_film_without_paint_in_every_state() {
+    let dir = scratch("on-film");
+    let white = plain(&dir, "white", "color=white:size=320x180");
+    let black = plain(&dir, "black", "color=black:size=320x180");
+    let theme = ["--set", "theme.panel=\"#eeeeee\"", "--set", "theme.text=\"#202020\""];
+    let no_shm: &[(&str, &str)] = &[];
+    std::thread::scope(|s| {
+        for (name, film, env, more) in [
+            ("white", &white, no_shm, &[][..]),
+            ("black", &black, no_shm, &[]),
+            ("light", &white, &[(LIGHT, "1")], &[]),
+            ("own", &white, no_shm, &theme),
+            ("software", &white, &[("KINETTY_RENDERER", "software")], &[]),
+            ("shared", &white, &[(SHARED, "1")], &[]),
+            ("ssh", &white, &[(LINK, "6 40"), ("SSH_CONNECTION", "1")], &[]),
+        ] {
+            let bright = film == &white;
+            s.spawn(move || {
+                let all = [
+                    &["--set", "ui.full_terminal=true", "--set", "ui.hide_after=0.5"],
+                    more,
+                    &[film],
+                ]
+                .concat();
+                let mut t = Term::spawn(name, true, &args(&all), Stdio::null(), env);
+                assert!(t.playing());
+                let steps: [(&[u8], &str); 9] = [
+                    (b" ", "PAUSE"),
+                    (b":0:05\rv:0:20\rvMa", "loop"),
+                    (b":se\t", "settings"),
+                    (b"\x1b", "PAUSE"),
+                    (b":frob\r", "frob"),
+                    (b"/some", "/some"),
+                    (b"\x1b", "PAUSE"),
+                    (b"p", "Esc back"),
+                    (b"\x1b", "PAUSE"),
+                ];
+                for (keys, sees) in steps {
+                    t.send(keys);
+                    let what = format!("{name}, {sees}");
+                    t.sees(sees);
+                    t.see(&format!("{what} with the halo it needs"), |_| halo(&t) == bright);
+                    stands_on_the_film(&t, &what);
+                    if keys == b"\x1b" {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                // Low and narrow windows.
+                for (cols, rows) in [(60, 3), (24, 12), (24, 2), (120, 40)] {
+                    t.resize(cols, rows);
+                    let what = format!("{name}, {cols}x{rows}");
+                    t.see(&what, |s| {
+                        s.len() == usize::from(rows) && s.iter().any(|r| r.contains("PAUSE"))
+                    });
+                    t.see(&format!("{what} with the halo it needs"), |_| halo(&t) == bright);
+                    stands_on_the_film(&t, &what);
+                }
+                // Without controls nothing is left but a message, and then that goes.
+                t.send(b" ");
+                t.see("a film alone", |s| s.iter().all(String::is_empty) && !halo(&t));
+                t.send(b":frob\r");
+                t.see("the message alone", |s| {
+                    s.iter().any(|r| r.contains("frob")) && !s.iter().any(|r| r.contains("PLAY"))
+                });
+                stands_on_the_film(&t, &format!("{name}, a message"));
+                t.see("a film alone again", |s| s.iter().all(String::is_empty) && !halo(&t));
+                t.send(b"q");
+                assert_eq!(t.wait_exit(), Some(0), "{name}");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_halo_comes_with_a_bright_scene_and_goes_with_it() {
+    let dir = scratch("halo-cuts");
+    // Bright and dark by turns, two seconds each.
+    let source = "color=white:size=320x180:rate=25,drawbox=color=black:t=fill:enable='lt(mod(t,4),2)'";
+    let film = dir.join("turns.mkv");
+    ffmpeg(
+        &["-f", "lavfi", "-i", source, "-t", "30", "-c:v", "ffv1", "-g", "25"],
+        &film,
+    );
+    let all = ["--set", "ui.full_terminal=true", film.to_str().unwrap()];
+    let mut t = Term::spawn("halo-cuts", true, &args(&all), Stdio::null(), &[]);
+    assert!(t.playing());
+    t.send(b" ");
+    for (at, bright) in [
+        (":0:03\r", true),
+        (":0:05\r", false),
+        (":0:07\r", true),
+        (":0:09\r", false),
+    ] {
+        t.send(at.as_bytes());
+        t.see(&format!("the halo for {at}"), |_| halo(&t) == bright);
+    }
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+}
+
+#[test]
+fn without_a_film_behind_it_text_keeps_the_colours_of_the_terminal() {
+    let dir = scratch("no-film");
+    let sound = dir.join("sound.flac");
+    ffmpeg(&["-f", "lavfi", "-i", "sine=frequency=440:duration=30"], &sound);
+    let mut t = Term::spawn(
+        "no-film",
+        true,
+        &args(&[sound.to_str().unwrap()]),
+        Stdio::null(),
+        &[(LIGHT, "1")],
+    );
+    t.sees("PLAY");
+    t.send(b" ");
+    t.sees("PAUSE");
+    let cells = t.cells();
+    let words = cells
+        .iter()
+        .flatten()
+        .filter(|c| c.text.is_some_and(char::is_alphanumeric));
+    for cell in words {
+        assert!(cell.look.text.as_ref().is_none_or(|c| light_of(c) < 0.25), "{cell:?}");
+    }
+    assert!(!halo(&t));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+}
+
+#[test]
+fn controls_that_were_there_first_change_when_the_film_comes_and_when_it_goes() {
+    let dir = scratch("film-later");
+    let film = plain(&dir, "white", "color=white:size=320x180");
+    let sound = dir.join("sound.flac");
+    ffmpeg(&["-f", "lavfi", "-i", "sine=frequency=440:duration=30"], &sound);
+    let all = ["--set", "ui.full_terminal=true", film.as_str(), sound.to_str().unwrap()];
+    let mut t = Term::spawn("film-later", true, &args(&all), Stdio::null(), &[(LIGHT, "1")]);
+    t.send(b" ");
+    assert!(t.playing());
+    let light = |t: &Term| {
+        let cells = t.cells();
+        let mut words = cells
+            .iter()
+            .flatten()
+            .filter(|c| c.text.is_some_and(char::is_alphanumeric));
+        words.all(|c| c.look.text.as_ref().is_some_and(|c| light_of(c) > 0.42))
+    };
+    t.see("light text with a halo", |s| {
+        s.iter().any(|r| r.contains("PAUSE")) && halo(&t) && light(&t)
+    });
+    t.send(b">");
+    t.sees("sound.flac");
+    // The last picture of the film stays, and so does what suits it.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(halo(&t) && light(&t), "{}", t.screen().join("\n"));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+}
+
+#[test]
+fn a_halo_goes_where_the_film_gives_way() {
+    let dir = scratch("halo-views");
+    let film = plain(&dir, "white", "color=white:size=320x180");
+    let all = ["--set", "ui.full_terminal=true", film.as_str()];
+    let mut t = Term::spawn("halo-views", true, &args(&all), Stdio::null(), &[]);
+    assert!(t.playing());
+    t.send(b" :0:10\r");
+    t.sees("0:10");
+    t.see("a halo", |_| halo(&t));
+    t.send(b"c");
+    t.see("the two ends of a clip", |s| {
+        s.iter().any(|r| r.contains("End")) && !halo(&t)
+    });
+    t.escape();
+    t.see("the halo again", |s| s.iter().any(|r| r.contains("PAUSE")) && halo(&t));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+    // Without colour the picture keeps clear of the controls.
+    let mut t = Term::spawn("halo-plain", true, &args(&all), Stdio::null(), &[("NO_COLOR", "1")]);
+    assert!(t.playing());
+    t.send(b" ");
+    t.sees("PAUSE");
+    assert!(!t.output().contains(",i=8,p=1") && !t.output().contains(",i=9,p=1"));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(), Some(0));
+}
+
+#[test]
+fn beside_the_film_text_keeps_the_colours_of_the_terminal() {
+    let dir = scratch("beside-film");
+    let film = plain(&dir, "tall", "color=white:size=180x320");
+    let all = ["--set", "theme.panel=\"#203040\"", film.as_str()];
+    let mut t = Term::spawn("beside-film", true, &args(&all), Stdio::null(), &[]);
+    assert!(t.playing());
+    t.send(b" ");
+    t.sees("PAUSE");
+    // 450 of 1200 pixels, from column 37.5 on.
+    let film = 37..83;
+    let ground = painted(&t);
+    assert!(ground.iter().all(|(x, _)| !film.contains(x)), "{ground:?}");
+    assert!(ground.iter().any(|(x, _)| *x < 37) && ground.iter().any(|(x, _)| *x > 83));
     t.send(b"q");
     assert_eq!(t.wait_exit(), Some(0));
 }

@@ -37,6 +37,7 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 - `cues.rs` parses SRT, WebVTT and ASS into rows with a start and an end. A row's index identifies it until the track changes.
 - `navigation.rs` holds per-file marks, loop points and the filtered cue list. It finds the line spoken at a given time.
 - `timeline.rs` maps media time to terminal columns and tracks jumps and pending seeks.
+- `halo.rs`: text on the film. `Place::measure` tells how bright the picture is behind each cell, and `Halo` makes of that how dark it has to be there.
 - `wave.rs`: the timeline under a cursor. `Wave` moves its swell on with time and draws it as a small picture in steps of a cell, `Swell`.
 - `schedule.rs` chooses the next redraw and wake-up deadlines.
 - `watch.rs` saves standalone local playback under the XDG state directory. Caller sessions bypass this store.
@@ -61,9 +62,12 @@ kinetty decodes with libmpv in-process and draws each frame into the terminal wi
 ## Invariants
 
 - One writer. No other code writes to the terminal while a session runs, so graphics escapes never interleave with text.
-- Text never blends into the picture. Beside it, text stands on the terminal's own background without any paint. Over it, whole rows are painted in that colour, one step off, because Kitty lets a picture show through cells of exactly the default background.
-- The controls never move or resize the picture. Only a panel does, a clip being cut, where the film gives way to stills, and `NO_COLOR`, where cells cannot cover it.
-- The swell under a cursor is a picture between the cells and their letters, in the colour of the line it stands on. It keeps to the upper half of its own row, where no block character could stand, so nothing makes room for it. It costs nothing at rest: it is sent again only when it looks different, and redraws at its pace end when it has arrived.
+- No cell of the controls over the film is painted, since a halo would lie over the paint. A mark, elsewhere a letter in a block of the accent, is a bright letter there. Kitty lets a picture below its cells show through those of exactly the default background, and the letters stand on that. Beside the film they keep the colours of the terminal, or of a theme that names its own panel. Text over the pictures of a clip is painted one step off the terminal's background, which hides what lies below.
+- Text on the film is always light: `palette::on_film` raises the colours of the theme to a least brightness and keeps their hue. The picture gives way instead. `halo.rs` darkens it around the letters and along the timeline until words have a contrast of 4.5 and the line one of 3, on white as well. A film that is dark enough gets no halo.
+- The render thread measures the picture before it hands it over, since nobody has the pixels afterwards. It looks at sixteen points in each cell of the rows the controls can take: in every picture while they are on the film, four times a second otherwise. The main thread follows the values smoothly, to the end when the film stops, jumps at a cut, and gives a step of darkness back only when the film is darker by more than one. A film that wavers around the middle therefore changes nothing.
+- A halo is a picture with alpha at `HALO_Z`: over the film, under the swell and the letters. Its blocks are a cell wide and a quarter of one high. It goes out when a step changes, not with each picture of the film.
+- The controls never move or resize the picture. Only a panel does, a clip being cut, where the film gives way to stills, and `NO_COLOR`, where nothing darkens it.
+- The swell under a cursor is a picture between the cells and their letters, in the colour of the line it stands on. It keeps to the upper half of its own row, where no block character could stand, so nothing makes room for it. Over a bright film the halo follows its steps, a block into the row above. It costs nothing at rest: it is sent again only when it looks different, and redraws at its pace end when it has arrived.
 - The stills of a clip lie one step below the film, and their markers are text over them. While a clip is cut the writer holds back pictures of the film, except where the clip plays in the place of an end.
 - A preview goes along with the cursor by its placement alone; the pixels are sent once. A picture under way is finished when another is wanted, for a quarter of a second at most. Otherwise a cursor on the move would never see one.
 - A preview decoder counts only what mpv tells after the answer to its own seek. A seek given up for a newer one still reports its end, and by that the old picture would pass for the new.

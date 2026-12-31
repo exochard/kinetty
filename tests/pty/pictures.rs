@@ -36,9 +36,14 @@ fn over_a_slow_link_the_picture_shrinks_until_it_keeps_up() {
         assert!(start.elapsed() < PATIENCE, "still {:?}", picture(&t));
         std::thread::sleep(Duration::from_millis(20));
     }
-    let count = t.output().matches("a=T,").count();
+    // The film alone: a halo may still follow what the sharp picture shows.
+    let films = || {
+        let output = t.output();
+        [",i=1,p=1,", ",i=2,p=1,"].map(|id| output.matches(id).count())
+    };
+    let count = films();
     std::thread::sleep(Duration::from_millis(700));
-    assert_eq!(t.output().matches("a=T,").count(), count, "it is sent once");
+    assert_eq!(films(), count, "it is sent once");
     t.send(b"q");
     assert_eq!(t.wait_exit(), Some(0));
 }

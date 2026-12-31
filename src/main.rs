@@ -12,6 +12,7 @@ mod engine;
 #[cfg(test)]
 mod fuzz;
 mod gl;
+mod halo;
 mod input;
 mod inspector;
 mod kitty;

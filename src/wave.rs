@@ -57,6 +57,8 @@ pub struct Wave {
 pub struct Swell {
     /// The first cell it is in.
     pub cell: usize,
+    /// How many pixels of it are above the row of the timeline.
+    pub above: u32,
     pub size: (u32, u32),
     pub rgba: Vec<u8>,
 }
@@ -100,27 +102,43 @@ impl Wave {
         self.height.now * (-far * far / 2.0).exp()
     }
 
-    /// Draw it on a line whose cells have these colours.
-    pub fn picture(&self, line: &[Rgb], (cw, ch): (u32, u32)) -> Option<Swell> {
+    /// Draw it on a line whose cells have these colours. `dark` is the alpha of
+    /// the halo along the line.
+    pub fn picture(&self, line: &[Rgb], dark: &[u8], (cw, ch): (u32, u32)) -> Option<Swell> {
         let step = |cell: usize| (self.height(cell as f32 + 0.5) * STEPS as f32).round() as u32;
         let first = (0..line.len()).find(|cell| step(*cell) > 0)?;
         let end = (first..line.len()).find(|cell| step(*cell) == 0).unwrap_or(line.len());
         // The line lies in the middle of its cell, and the steps stand on it.
         let floor = (ch / 2).max(1);
-        let (width, height) = ((end - first) as u32 * cw, floor);
+        // The halo along the line ends a block above it. Over the steps it goes
+        // on, as high above each as above the line, and so out of the cell.
+        let block = ch.div_ceil(4);
+        let above = if dark[first..end].iter().any(|dark| *dark > 0) {
+            block
+        } else {
+            0
+        };
+        let (width, height) = ((end - first) as u32 * cw, above + floor);
         // A thin gap after each keeps the cells apart.
         let filled = (cw - (cw / 8).max(1).min(cw - 1)) as usize * 4;
         let mut rgba = vec![0; (width * height * 4) as usize];
         for (i, cell) in (first..end).enumerate() {
-            let top = floor - (step(cell) * floor + STEPS / 2) / STEPS;
+            let top = height - (step(cell) * floor + STEPS / 2) / STEPS;
+            let from = |y: u32| ((y * width + i as u32 * cw) * 4) as usize;
+            for y in top.saturating_sub(block)..(above + block).min(height).min(above * 2) {
+                rgba[from(y)..][..cw as usize * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .fill([0, 0, 0, dark[cell]]);
+            }
             let [r, g, b] = line[cell];
             for y in top..height {
-                let from = ((y * width + i as u32 * cw) * 4) as usize;
-                rgba[from..from + filled].as_chunks_mut::<4>().0.fill([r, g, b, 255]);
+                rgba[from(y)..][..filled].as_chunks_mut::<4>().0.fill([r, g, b, 255]);
             }
         }
         Some(Swell {
             cell: first,
+            above,
             size: (width, height),
             rgba,
         })
@@ -171,9 +189,9 @@ mod tests {
         let (mut wave, mut now) = (Wave::default(), Instant::now());
         let (played, to_come) = ([185, 167, 245], [90, 88, 100]);
         let line: Vec<Rgb> = (0..100).map(|i| if i < 30 { played } else { to_come }).collect();
-        assert!(wave.picture(&line, (10, 20)).is_none());
+        assert!(wave.picture(&line, &[0; 100], (10, 20)).is_none());
         rest(&mut wave, Some(30), &mut now);
-        let Swell { cell, size, rgba } = wave.picture(&line, (10, 20)).unwrap();
+        let Swell { cell, size, rgba, .. } = wave.picture(&line, &[0; 100], (10, 20)).unwrap();
         // It stays in the upper half of its cell.
         assert_eq!((size.1, rgba.len()), (10, (size.0 * size.1 * 4) as usize));
         let pixel = |x: u32, y: u32| &rgba[((y * size.0 + x) * 4) as usize..][..4];
@@ -196,11 +214,19 @@ mod tests {
             (&pixel(middle - 10, 9)[..3], &pixel(middle, 9)[..3]),
             (&played[..], &to_come[..])
         );
+        // Over a bright film the dark along the line rises with it, step by step.
+        let swell = wave.picture(&line, &[200; 100], (10, 20)).unwrap();
+        assert_eq!((swell.above, swell.size), (5, (130, 15)));
+        let dark = |cell: u32| {
+            let at = |y: u32| &swell.rgba[((y * 130 + cell * 10) * 4) as usize..][..4];
+            (0..10).find(|y| at(*y) == [0, 0, 0, 200]).unwrap()
+        };
+        assert!((0..6).all(|cell| dark(cell) >= dark(cell + 1)) && dark(0) > dark(6) && dark(6) == 0);
         // At the ends of the timeline it is cut off, and cells may be tiny.
         for at in [0, 99] {
             rest(&mut wave, Some(at), &mut now);
             for size in [(10, 20), (1, 1), (1, 2)] {
-                let swell = wave.picture(&line, size).unwrap();
+                let swell = wave.picture(&line, &[0; 100], size).unwrap();
                 assert!(swell.cell + (swell.size.0 / size.0) as usize <= 100);
             }
         }

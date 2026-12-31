@@ -4,7 +4,8 @@ use ratatui::style::{Color as TColor, Modifier, Style};
 
 use super::Part;
 use crate::app::App;
-use crate::config::{Color, Palette, Rgb, mix};
+use crate::config::{Color, Palette, Rgb, mix, raise};
+use crate::halo::{MUTED, PLAIN, QUIET, WORDS};
 
 /// Colour roles; the theme maps them to colours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,12 +42,43 @@ pub enum Role {
 
 /// The colour of each cell of the timeline.
 pub fn line_colours(app: &App) -> Vec<Rgb> {
-    let palette = app.palette();
-    let colour = |role: &Role| match style(&palette, false, *role, false).fg {
-        Some(TColor::Rgb(r, g, b)) => [r, g, b],
-        _ => palette.accent,
+    let (palette, layout) = (app.palette(), &app.ui.layout);
+    let bar = layout.bar.unwrap_or_default();
+    let colour = |(col, role): (u16, &Role)| {
+        let film = layout.film().is_some_and(|film| film.contains((col, bar.y).into()));
+        let look = if film {
+            on_film(&palette, *role)
+        } else {
+            style(&palette, false, *role, false)
+        };
+        match look.fg {
+            Some(TColor::Rgb(r, g, b)) => [r, g, b],
+            _ => palette.accent,
+        }
     };
-    app.ui.layout.line.iter().map(colour).collect()
+    (bar.x..).zip(&layout.line).map(colour).collect()
+}
+
+/// On the film text is always light, whatever the terminal is, and has no
+/// ground. A halo darkens the picture where it is too bright for that.
+pub(super) fn on_film(p: &Palette, role: Role) -> Style {
+    let least = match role {
+        Role::Line(Part::Buffered | Part::Rest) | Role::Tick(Part::Buffered | Part::Rest) => QUIET,
+        Role::Text | Role::Heading | Role::Chosen | Role::Mark => PLAIN,
+        Role::Muted | Role::Warning => MUTED,
+        _ => WORDS,
+    };
+    let bright = |c: TColor| match c {
+        TColor::Rgb(r, g, b) => {
+            let [r, g, b] = raise([r, g, b], least);
+            TColor::Rgb(r, g, b)
+        }
+        other => other,
+    };
+    // The block a mark has elsewhere would lie under the halo.
+    let role = if role == Role::Mark { Role::Heading } else { role };
+    let look = style(p, false, role, false);
+    look.fg(look.fg.map_or(TColor::Reset, bright))
 }
 
 pub(super) fn style(p: &Palette, nc: bool, role: Role, panel: bool) -> Style {

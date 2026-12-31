@@ -355,11 +355,14 @@ fn layout_precise(app: &App, l: &mut Layout, p: crate::timeline::Precision, c: P
     push(&mut l.items, c.x, c.y + 1, spans, None, true);
 }
 
+/// The row of the film's name: as far from the picture as what stands below it.
+pub(super) fn plate_top(l: &Layout) -> u16 {
+    l.video_cells.map_or(0, |cells| cells.y).saturating_sub(3)
+}
+
 /// The film's name and its tracks, centred over the picture.
 pub(super) fn layout_plate(app: &App, l: &mut Layout, columns: Rect, c: Place, g: &Glyph) {
-    // As far from the picture as what stands below it.
-    let top = l.video_cells.map_or(0, |cells| cells.y);
-    let y = top.saturating_sub(3);
+    let y = plate_top(l);
     let tracks = Some(Hit::Button(ActionId::Tracks));
     let name = |slot| {
         let track = app.media.track(slot)?;

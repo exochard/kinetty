@@ -195,7 +195,7 @@ Without a GPU renderer mpv scales in software, which softens the picture. `sharp
 
 Software decoding uses four threads below 4K. UHD and tracks with unknown dimensions use mpv’s automatic thread selection. Set `vd-lavc-threads` under `[engine.options]` to override this per-file choice.
 
-Playback fits the entire picture by default, keeping its aspect ratio as you resize. The controls use the space a wide film leaves free. Where there is none they cover its lowest rows and never change its size. With `NO_COLOR` set, three rows below and one above are kept free of the picture. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
+Playback fits the entire picture by default, keeping its aspect ratio as you resize. The controls use the space a wide film leaves free. Where there is none they stand on its lowest rows and never change its size. Their text is light there, and a film too bright for it gets darker around the letters, only as much as they need. With `NO_COLOR` set, three rows below and one above are kept free of the picture. Press `f` or double-click to fill the terminal by cropping the edges. Press again to fit. Set `full_terminal = true` under `[ui]` to start in fill mode.
 
 In a small window the captions grow until they are about as tall as the terminal's own text. The size you choose counts from there. A `sub-scale` or `sub-font-size` under `[engine.options]` turns this off.
 
@@ -210,7 +210,7 @@ The settings panel saves its choices the same way: theme, characters, controls, 
 
 A colour file at `~/.config/kinetty/themes/NAME.toml` takes precedence over a bundled palette of the same name. `NO_COLOR` uses reverse video for focus.
 
-The default look stands on the terminal's own background, takes its text colour and adds one violet accent. It follows a light terminal too. Amber marks waiting, red an error. A theme or a single colour under `[theme]` replaces any of them; `"terminal"` leaves that one to the terminal.
+The default look stands on the terminal's own background, takes its text colour and adds one violet accent. It follows a light terminal too. On the film every colour is made bright enough to read and keeps its hue. Amber marks waiting, red an error. A theme or a single colour under `[theme]` replaces any of them; `"terminal"` leaves that one to the terminal.
 
 `:reload` reads the file again and applies what changed to the playing item. Volume and captions you adjusted by hand stay unless the file asks for something new. Options under `[engine]` need a restart. A broken file keeps the working settings and names the key and line.
 

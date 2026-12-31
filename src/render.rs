@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::gl::{Api, Surface};
+use crate::halo::Behind;
 use crate::kitty::{self, Frame, FramePixels, Placement, SharedFrame, Stretch, Transport};
 use crate::link::Plan;
 use crate::mpv::{Mpv, RenderContext};
@@ -22,9 +23,14 @@ pub const THUMB_ID: u32 = 3;
 pub const CLIP_IDS: [u32; 3] = [4, 5, 6];
 /// The swell of the timeline.
 pub const WAVE_ID: u32 = 7;
-pub const IMAGE_IDS: [u32; 7] = [1, 2, THUMB_ID, 4, 5, 6, WAVE_ID];
-/// Below cell backgrounds, so panels drawn over the video hide it.
+/// The halos behind the title and the controls, where they are on the film.
+pub const HALO_IDS: [u32; 2] = [8, 9];
+pub const IMAGE_IDS: [u32; 9] = [1, 2, THUMB_ID, 4, 5, 6, WAVE_ID, 8, 9];
+/// Below cell backgrounds, so what is painted over the video hides it.
 pub const VIDEO_Z: i32 = -1_073_741_825;
+/// Over the film and under the swell, which is under the letters.
+pub const HALO_Z: i32 = -2;
+pub const WAVE_Z: i32 = -1;
 
 /// The rectangle the main loop wants video drawn into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -113,6 +119,8 @@ pub struct Stats {
     /// The GPU renderer cannot draw and waits for `released` before it goes.
     pub gpu_failed: AtomicBool,
     pub released: AtomicBool,
+    /// How bright the film is behind the controls.
+    pub behind: Mutex<Behind>,
     /// Why the GPU renderer could not start, when it could not.
     pub gpu_failure: Mutex<Option<String>>,
 }
@@ -377,7 +385,8 @@ fn render_loop(
         };
         stats.drawing.store(false, Ordering::SeqCst);
         let pixels = match fault(&ctx, &stats).map_or(pixels, Err) {
-            Ok(p) => {
+            Ok(mut p) => {
+                measure(&stats, &mut p, &shape, &t);
                 if failures >= FAILURES_BEFORE_REPORT {
                     *stats.failure.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
@@ -461,6 +470,21 @@ fn render_loop(
             first();
         }
     }
+}
+
+/// Measure what is behind the controls, if they need it.
+fn measure(stats: &Stats, pixels: &mut FramePixels, shape: &Shape, target: &Target) {
+    let behind = || stats.behind.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let Some(place) = behind().due(now) else {
+        return behind().miss();
+    };
+    let bytes = match pixels {
+        FramePixels::Shared(shm) => &*shm.bytes(),
+        FramePixels::Bytes(bytes) | FramePixels::Png(bytes) | FramePixels::Clear(bytes) => bytes,
+    };
+    let seen = place.measure(bytes, (shape.width, shape.height), target);
+    behind().put(&place, seen, now);
 }
 
 enum Fault {

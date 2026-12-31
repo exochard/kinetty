@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use super::{App, Io, Tone};
 use crate::config;
 use crate::engine::{Slot, Track};
+use crate::halo;
 use crate::kitty::{self, Frame, FramePixels};
 use crate::render::{self, Target};
 use crate::session::EndKind;
@@ -65,6 +66,7 @@ impl App {
         io.writer.release();
         self.redraw_clip();
         self.ui.wave_shown = None;
+        self.ui.halo_shown = None;
         io.renderer.redraw();
         // One that waits for its first picture starts with that.
         if self.held.is_none() {
@@ -99,6 +101,7 @@ impl App {
                 self.update_thumb(None, 0, io);
                 self.redraw_clip();
                 self.ui.wave_shown = None;
+                self.ui.halo_shown = None;
             }
             self.ui.size = s;
         }
@@ -152,6 +155,64 @@ impl App {
         }
     }
 
+    /// Take in how bright the film is by now. Returns whether the halo changes.
+    pub(super) fn follow_film(&mut self, now: Instant) -> bool {
+        let behind = self.renderer_stats.behind.lock().unwrap_or_else(|e| e.into_inner());
+        self.ui.halo.follow(&behind, now) && self.ui.on_film
+    }
+
+    /// Darken the film behind the text on it, where that needs it.
+    fn draw_halo(&mut self, io: &mut Io<'_>) {
+        let layout = &self.ui.layout;
+        let place = halo::Place {
+            rows: layout.rows_on_film.clone(),
+            cols: self.ui.size.cols,
+            paper: self.palette().panel,
+        };
+        let stand = layout.stand();
+        let shown = !stand.words.is_empty() || stand.line.is_some();
+        let missed = {
+            let mut behind = self.renderer_stats.behind.lock().unwrap_or_else(|e| e.into_inner());
+            behind.at(place, shown)
+        };
+        // A film that stands still sends no other picture.
+        if missed && self.media.paused {
+            io.renderer.redraw();
+        }
+        self.ui.on_film = shown;
+        self.ui.halo.stand(stand);
+        if !self.ui.halo.redrawn() && self.ui.halo_shown.is_some() {
+            return;
+        }
+        let shades = self.ui.halo.shades((self.ui.size.cell_w(), self.ui.size.cell_h()));
+        for (i, id) in render::HALO_IDS.into_iter().enumerate() {
+            let shade = shades.get(i);
+            if self.ui.halo_shown.as_ref().is_some_and(|shown| shown.get(i) == shade) {
+                continue;
+            }
+            let Some(shade) = shade else {
+                io.writer.remove(&[id]);
+                continue;
+            };
+            io.writer.frames().put(Frame {
+                width: shade.size.0,
+                height: shade.size.1,
+                pixels: FramePixels::Clear(shade.rgba.clone()),
+                place: kitty::Placement {
+                    col: shade.cells.x,
+                    row: shade.cells.y,
+                    ..Default::default()
+                },
+                stretch: None,
+                png: None,
+                z: render::HALO_Z,
+                image_id: id,
+                transient: false,
+            });
+        }
+        self.ui.halo_shown = Some(shades);
+    }
+
     /// Bring the swell of the timeline to the cursor. Returns whether it is
     /// still on its way.
     fn draw_wave(&mut self, now: Instant, io: &mut Io<'_>) -> bool {
@@ -164,7 +225,8 @@ impl App {
                 moves = self.ui.wave.step(self.ui.layout.cursor, now);
                 if !self.ui.wave.at_rest() {
                     let line = ui::line_colours(self);
-                    swell = self.ui.wave.picture(&line, cell).map(|swell| (bar, swell));
+                    let dark: Vec<u8> = (bar.x..bar.right()).map(|col| self.ui.halo.at_line(col)).collect();
+                    swell = self.ui.wave.picture(&line, &dark, cell).map(|swell| (bar, swell));
                 }
             }
             None => self.ui.wave = Default::default(),
@@ -183,13 +245,14 @@ impl App {
             pixels: FramePixels::Clear(picture.rgba.clone()),
             place: kitty::Placement {
                 col: bar.x + picture.cell as u16,
-                row: bar.y,
+                row: bar.y - u16::from(picture.above > 0),
+                y_off: if picture.above > 0 { cell.1 - picture.above } else { 0 },
                 ..Default::default()
             },
             stretch: None,
             png: None,
             // Under the letters and the play head.
-            z: -1,
+            z: render::WAVE_Z,
             image_id: render::WAVE_ID,
             transient: false,
         });
@@ -224,6 +287,7 @@ impl App {
                 self.relayout(now);
             }
         }
+        self.draw_halo(io);
         let moves = self.draw_wave(now, io);
         self.fit_captions();
         // Respect explicit placement and authored ASS styling. Move only

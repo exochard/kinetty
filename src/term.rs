@@ -526,13 +526,17 @@ impl Slots {
         self.link.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The frames to write now, and whether one has to wait for the link.
-    fn take(&self, free: bool) -> (Vec<Frame>, bool) {
+    /// The frames to write now, and whether one has to wait for the link. Those
+    /// that stand still can also `wait_for_film`; each of them is sent only once.
+    fn take(&self, free: bool, wait_for_film: bool) -> (Vec<Frame>, bool) {
         self.woken.store(false, Ordering::SeqCst);
         let mut video = self.video.lock().unwrap_or_else(|e| e.into_inner());
         let mut stills = self.stills.lock().unwrap_or_else(|e| e.into_inner());
         if self.no_film.load(Ordering::SeqCst) {
             *video = None;
+        }
+        if wait_for_film && video.is_none() {
+            return (Vec::new(), false);
         }
         if !free {
             return (Vec::new(), video.is_some() || !stills.is_empty());
@@ -886,16 +890,16 @@ fn write_loop(tty: Output, rx: Receiver<Out>, slots: &Slots, taken: &AtomicBool)
         }
         let held = slots.held.load(Ordering::SeqCst);
         let free = held || slots.link().free(Instant::now());
+        // Until there is something to see, the shell keeps its screen and what
+        // was drawn waits here.
+        let enter = !taken.load(Ordering::SeqCst);
         let mut frames;
-        (frames, waits) = slots.take(free);
+        (frames, waits) = slots.take(free, enter && !show && !held);
         if held {
             frames.clear();
             buf.clear();
             show = false;
         }
-        // Until there is something to see, the shell keeps its screen and what
-        // was drawn waits here.
-        let enter = !taken.load(Ordering::SeqCst);
         if enter && !show && !frames.iter().any(Frame::films) {
             for s in syncs {
                 let _ = s.send(());
@@ -1092,7 +1096,7 @@ mod tests {
         assert!(writer.frames().put(frame(10, 2)));
         writer.remove(&[crate::render::THUMB_ID]);
         // The writer puts text first, so a preview left here would come back.
-        let (left, _) = slots.take(true);
+        let (left, _) = slots.take(true, false);
         assert_eq!(left.iter().map(|f| f.z).collect::<Vec<_>>(), [-5]);
         let sent: Vec<Out> = rx.try_iter().collect();
         assert!(matches!(&sent[1], Out::Text(t) if t.starts_with(b"\x1b_Ga=d")));
@@ -1206,9 +1210,9 @@ mod tests {
         assert_eq!(sender.video_buffer(4), vec![48; 4]);
         assert_eq!(sender.video_buffer(8), vec![0; 8]);
         // The link is full: both wait.
-        let (now, waits) = sender.slots.take(false);
+        let (now, waits) = sender.slots.take(false, false);
         assert!(waits && now.is_empty());
-        let (held, waits) = sender.slots.take(true);
+        let (held, waits) = sender.slots.take(true, false);
         assert!(!waits);
         assert_eq!(held.len(), 2);
         let video = held.iter().find(|f| f.z < 0).unwrap();

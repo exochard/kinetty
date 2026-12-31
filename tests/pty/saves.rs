@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use super::harness::{
-    PATIENCE, SHELL_JOB, Term, args, brightness, clip, ffmpeg, mp4s, paused, scratch, termios, wait_for_trace,
+    Cell, PATIENCE, SHELL_JOB, Term, args, brightness, clip, ffmpeg, mp4s, paused, scratch, termios, wait_for_trace,
 };
 
 #[test]
@@ -138,7 +138,13 @@ fn leaving_waits_for_a_clip_and_leaves_nothing_of_one_given_up() {
     for (name, leave) in [("whole", &b"q"[..]), ("none", b"q"), ("cut", b"\x03"), ("stay", b"q")] {
         let trace = dir.join(format!("trace-{name}"));
         let env = [("KINETTY_TRACE", trace.to_str().unwrap())];
-        let mut t = Term::spawn(name, true, &args(&[film.to_str().unwrap()]), Stdio::null(), &env);
+        let mut t = Term::spawn(
+            name,
+            true,
+            &args(&["--set", "ui.full_terminal=true", film.to_str().unwrap()]),
+            Stdio::null(),
+            &env,
+        );
         assert!(t.playing());
         t.send(b" :0\rv:59\rv");
         t.send(format!(":clip {}/{name}\r\r", dir.display()).as_bytes());
@@ -147,6 +153,8 @@ fn leaving_waits_for_a_clip_and_leaves_nothing_of_one_given_up() {
         t.send(leave);
         if name == "none" {
             t.sees("q leaves without it");
+            let painted = |c: &Cell| c.look.ground.is_some();
+            assert!(!t.cells().iter().flatten().any(painted), "the question has a bar");
             t.send(b"q");
         }
         if name == "stay" {

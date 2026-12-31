@@ -2,23 +2,29 @@
 //! items; [`draw`] paints exactly that list and [`Layout::hit`] answers mouse
 //! clicks from it, so what is drawn is what is clickable.
 
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 
 use self::clip::layout_clip;
-use self::controls::{layout_foot, layout_one_row, layout_plate, layout_state, layout_timeline, status_note};
+use self::controls::{
+    layout_foot, layout_one_row, layout_plate, layout_state, layout_timeline, plate_top, status_note,
+};
 use self::menu::layout_menu;
-use self::palette::{Role, style};
+use self::palette::{Role, on_film, style};
 use crate::actions::ActionId;
 use crate::app::App;
 use crate::config::{Glyphs, TimeFormat};
+use crate::halo::Stand;
 use crate::kitty::Placement;
 use crate::term::Size;
-use crate::text::{clock, width};
+use crate::text::{clock, letters, width};
 
 pub use self::clip::{ClipPlace, clip_fits};
 pub use self::controls::skip_offer;
@@ -87,6 +93,10 @@ pub struct Layout {
     menu_rows: usize,
     pub video_cells: Option<Rect>,
     pub clip: Option<ClipPlace>,
+    /// The rows where controls stand on the film, or would.
+    pub rows_on_film: Vec<u16>,
+    /// A film was on the screen when this was laid out.
+    has_film: bool,
 }
 
 impl Layout {
@@ -148,6 +158,68 @@ impl Layout {
             ((px.0 + px.2).div_ceil(cw) - left) as u16,
             ((px.1 + px.3).div_ceil(ch) - top) as u16,
         ));
+    }
+
+    /// The cells of the film that controls can stand on. The pictures of a
+    /// clip have none.
+    fn film(&self) -> Option<Rect> {
+        self.video_cells.filter(|_| self.has_film && self.clip.is_none())
+    }
+
+    /// The letters on the film.
+    pub fn stand(&self) -> Stand {
+        let film = self
+            .film()
+            .filter(|_| !self.rows_on_film.is_empty())
+            .unwrap_or_default();
+        let mut stand = Stand {
+            film,
+            ..Stand::default()
+        };
+        let clip = |r: Rect| {
+            let r = r.intersection(film);
+            (r.x, r.right(), r.y)
+        };
+        stand.line = self.bar.filter(|bar| bar.intersects(film)).map(clip);
+        let mut cells = std::collections::BTreeSet::new();
+        for item in self.items.iter().filter(|i| i.panel && i.rect.intersects(film)) {
+            let mut x = item.rect.x;
+            if self.bar.is_some_and(|bar| bar.y == item.rect.y) {
+                for (text, role) in &item.spans {
+                    for (sign, wide) in letters(text) {
+                        // What comes later in the list stands on what came before.
+                        stand.gaps.retain(|gap| *gap != x);
+                        if sign == " " {
+                            stand.gaps.push(x);
+                        }
+                        if matches!(role, Role::Head | Role::Tick(_) | Role::Chosen | Role::Mark) {
+                            stand.signs.push(x);
+                        }
+                        x += wide as u16;
+                    }
+                }
+                continue;
+            }
+            for (letter, wide) in item.spans.iter().flat_map(|(text, _)| letters(text)) {
+                let next = x + wide as u16;
+                if !letter.trim().is_empty() {
+                    cells.extend(
+                        (x..next)
+                            .filter(|x| film.contains((*x, item.rect.y).into()))
+                            .map(|x| (item.rect.y, x)),
+                    );
+                }
+                x = next;
+            }
+        }
+        for (row, x) in cells {
+            match stand.words.last_mut() {
+                // Words with one space between them are one.
+                Some((_, end, last)) if *last == row && x <= *end + 1 => *end = x + 1,
+                _ => stand.words.push((x, x + 1, row)),
+            }
+        }
+        stand
     }
 
     /// Whether a picture may lie under some of these cells.
@@ -384,7 +456,7 @@ pub fn layout(app: &App, now: Instant) -> Layout {
     }
     let (mut area, pane, beside) = share(app);
     let columns = Rect::new(area.x, 0, if beside { area.width } else { cols }, rows);
-    // Without colour the cells of the controls cannot cover a picture.
+    // Without colour nothing darkens the picture behind the controls.
     if app.ui.no_color {
         let (above, below) = match rows {
             12.. => (1, 3),
@@ -407,6 +479,13 @@ pub fn layout(app: &App, now: Instant) -> Layout {
         l.video_cells.map_or(rows, |cells| cells.bottom())
     };
     let c = Place::under(columns, end);
+    // Sound alone, or a film that has yet to begin, leaves the screen empty.
+    l.has_film = app.renderer_stats.frames.load(Ordering::Relaxed) > 0;
+    if !app.ui.no_color {
+        let title = plate_top(&l);
+        let rows = (title..title + 1).chain(c.y.saturating_sub(2)..rows);
+        l.rows_on_film = rows.filter(|y| l.over_picture(Rect::new(0, *y, cols, 1))).collect();
+    }
     if rows < 6 {
         layout_one_row(app, &mut l, visible, t, note, g);
     } else if visible {
@@ -520,20 +599,30 @@ pub fn draw(f: &mut Frame, app: &App, l: &Layout) {
         if r.width == 0 || r.height == 0 {
             continue;
         }
-        // Text stands on the terminal itself, except where a picture is.
-        let panel = item.panel && (!palette.own || l.over_picture(r));
-        if item.spans.is_empty() {
-            if panel {
-                f.render_widget(Block::default().style(style(Role::Text, true)), r);
-            }
-            continue;
+        // Text stands on the terminal itself, except where the pictures of a
+        // clip are. What of it is on the film gets no paint either.
+        let panel = item.panel && (!palette.own || l.clip.is_some() && l.over_picture(r));
+        let film = l
+            .film()
+            .map(|film| film.intersection(r))
+            .filter(|film| item.panel && !nc && !film.is_empty());
+        if panel && item.spans.is_empty() {
+            f.render_widget(Block::default().style(style(Role::Text, true)), r);
         }
-        let spans: Vec<Span> = item
-            .spans
-            .iter()
-            .map(|(t, role)| Span::styled(t.clone(), style(*role, panel)))
-            .collect();
-        f.render_widget(Paragraph::new(Line::from(spans)), r);
+        let line = |look: &dyn Fn(Role) -> Style| {
+            let spans = item.spans.iter().map(|(t, role)| Span::styled(t.clone(), look(*role)));
+            Paragraph::new(Line::from(spans.collect::<Vec<_>>()))
+        };
+        if !item.spans.is_empty() {
+            f.render_widget(line(&|role| style(role, panel)), r);
+        }
+        if let Some(film) = film {
+            let mut cells = Buffer::empty(r);
+            line(&|role| on_film(&palette, role)).render(r, &mut cells);
+            for at in film.positions() {
+                f.buffer_mut()[at] = cells[at].clone();
+            }
+        }
     }
 }
 
