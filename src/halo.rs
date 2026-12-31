@@ -300,8 +300,21 @@ impl Halo {
     /// How dark it is at a cell of the timeline, as alpha.
     pub fn at_line(&self, col: u16) -> u8 {
         let from = self.stand.line.map_or(0, |(from, ..)| from);
-        let step = col.checked_sub(from).and_then(|i| self.line.get(usize::from(i)));
-        (u16::from(*step.unwrap_or(&0)) * 255 / u16::from(STEPS)) as u8
+        let dark = col.checked_sub(from).map_or(0.0, |i| self.along(usize::from(i)));
+        (dark * 255.0).round() as u8
+    }
+
+    /// How dark it is at the n-th cell of the timeline, from 0 to 1. Towards
+    /// both ends it goes down in steps, and the line ends on the clear film.
+    fn along(&self, n: usize) -> f32 {
+        let step = self.line.get(n).map_or(0.0, |step| f32::from(*step) / f32::from(STEPS));
+        let part = match n.min(self.line.len().saturating_sub(n + 1)) {
+            0 => 0.0,
+            1 => 0.33,
+            2 => 0.66,
+            _ => 1.0,
+        };
+        step * part
     }
 
     /// The halos as pictures, for cells of this size: one for each group of
@@ -377,14 +390,13 @@ impl Halo {
             }
         }
         if let Some((from, end, row)) = self.stand.line.filter(|(.., row)| (first..=last).contains(row)) {
-            let step = |i: usize| f32::from(self.line[i]) / f32::from(STEPS);
             for &col in self.stand.signs.iter().filter(|col| (from..end).contains(col)) {
-                (0..4).for_each(|i| put(&mut dark, col.into(), row, i, step(usize::from(col - from))));
+                (0..4).for_each(|i| put(&mut dark, col.into(), row, i, self.along(usize::from(col - from))));
             }
             // The line lies in the middle of its cell.
             for i in 1..3 {
                 let drawn = (from..end).filter(|col| !self.stand.gaps.contains(col));
-                drawn.for_each(|col| put(&mut dark, col.into(), row, i, step(usize::from(col - from))));
+                drawn.for_each(|col| put(&mut dark, col.into(), row, i, self.along(usize::from(col - from))));
             }
         }
         // Only the cells with something in them are sent.
@@ -511,6 +523,14 @@ mod tests {
             (0..4).all(|block| alpha(shade, 20, 8, block) > 0.0),
             "the head sticks out"
         );
+        // Towards both ends of the line it goes down in steps to nothing.
+        let end: Vec<f32> = (0..4).map(|n| alpha(shade, 37 - n, 8, 1)).collect();
+        assert!(
+            end[0] == 0.0 && end[1] > 0.0 && end[1] < end[2] && end[2] < end[3],
+            "{end:?}"
+        );
+        let start: Vec<f32> = (0..4).map(|n| alpha(shade, 2 + n, 8, 1)).collect();
+        assert_eq!(start, end);
         // A block has one colour, up to its edges.
         let row = &shade.rgba[..shade.size.0 as usize * 4];
         assert!(row.chunks(40).all(|cell| cell.chunks(4).all(|p| p == &cell[..4])));
