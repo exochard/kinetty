@@ -220,7 +220,21 @@ pub fn parse_clock(s: &str) -> Option<f64> {
 
 /// What of the addresses the player was given holds a login, the longest first,
 /// and what is shown for it.
+#[cfg(not(test))]
 static GIVEN: RwLock<Vec<Given>> = RwLock::new(Vec::new());
+
+// Tests share a process, and each runs on a thread of its own.
+#[cfg(test)]
+thread_local! {
+    static GIVEN: &'static RwLock<Vec<Given>> = Box::leak(Box::default());
+}
+
+fn given_so_far() -> &'static RwLock<Vec<Given>> {
+    #[cfg(not(test))]
+    return &GIVEN;
+    #[cfg(test)]
+    GIVEN.with(|given| *given)
+}
 
 struct Given {
     text: String,
@@ -378,7 +392,7 @@ pub fn given(address: &str) {
 }
 
 fn note(mut hidden: Vec<Given>) {
-    let mut known = GIVEN.write().unwrap_or_else(|e| e.into_inner());
+    let mut known = given_so_far().write().unwrap_or_else(|e| e.into_inner());
     hidden.retain(|new| known.iter().all(|noted| noted.text != new.text));
     known.extend(hidden);
     known.sort_by_key(|noted| std::cmp::Reverse(noted.text.len()));
@@ -395,7 +409,7 @@ fn mistyped_in_path(path: &str) -> Option<&str> {
 /// Cut credentials and query strings out of the addresses in a message, so a
 /// signed link reaches neither the screen nor a log.
 pub fn redact(text: &str) -> String {
-    let known = GIVEN.read().unwrap_or_else(|e| e.into_inner());
+    let known = given_so_far().read().unwrap_or_else(|e| e.into_inner());
     let hidden = |text: String, whole: bool| {
         let known = known.iter().filter(|noted| noted.whole == whole);
         known.fold(text, |text, noted| {
@@ -1438,9 +1452,9 @@ mod tests {
 
     #[test]
     fn a_login_of_a_few_signs_hides_without_its_host() {
-        given("http://porter:1234@cam/live");
-        given("http://rooter:zz@cam/live");
-        assert_eq!(redact("no login 'porter:1234', 'rooter:zz'"), "no login '…', '…'");
+        given("http://admin:1234@cam/live");
+        given("http://root:zz@cam/live");
+        assert_eq!(redact("no login 'admin:1234', 'root:zz'"), "no login '…', '…'");
     }
 
     #[test]
